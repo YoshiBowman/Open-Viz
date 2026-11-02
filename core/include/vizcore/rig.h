@@ -38,8 +38,10 @@ namespace viz {
 // which side of a moving head is its front to whoever draws it, and the front decides which way
 // tilt is positive), or start it from another angle. PanInvert and TiltInvert mirror the axis about
 // the middle of its range, as MVR's own per-fixture DMXInvertPan does, and combine with that;
-// PanOffset and TiltOffset, in degrees, are added to where the axis would stand. An entry may
-// carry these without a File: they then apply to the rig file's own type.
+// PanOffset and TiltOffset, in degrees, are added to where the axis would stand. PixelInvert and
+// PixelSwap are the pixel order its fixtures are set to (see PixelOrder), as their own menus would
+// be set alike; a fixture may have its own in the edits. An entry may carry any of these without
+// a File: they then apply to the rig file's own type.
 struct TypeSwap {
     std::string type;                                          // the rig file's GDTFSpec, as written there
     std::string file;                                          // a file name in the fixture library, with its ending; empty: no stand-in
@@ -49,9 +51,12 @@ struct TypeSwap {
     double pan_offset = 0.0;                                   // degrees
     double tilt_offset = 0.0;
     DimmerCurve dimmer = DimmerCurve::Linear;                  // how its dimmer's level becomes light
+    PixelOrder pixels;                                         // how its fixtures order their pixels
 
     bool stands_in() const { return !file.empty(); }
-    bool corrects() const { return invert_pan || invert_tilt || pan_offset != 0.0 || tilt_offset != 0.0 || dimmer != DimmerCurve::Linear; }
+    bool corrects() const {
+        return invert_pan || invert_tilt || pan_offset != 0.0 || tilt_offset != 0.0 || dimmer != DimmerCurve::Linear || !pixels.empty();
+    }
     VIZCORE_API const std::string* mode_for(std::string_view mode) const;    // null if the mode has no counterpart
     VIZCORE_API const std::string* mode_back(std::string_view mode) const;   // the other way, for an export
 };
@@ -75,6 +80,8 @@ struct TypeSwaps {
     VIZCORE_API void correct(std::string_view gdtf_spec, bool invert_pan, bool invert_tilt, double pan_offset, double tilt_offset);
     // Sets a type's dimmer curve and leaves the rest as it is.
     VIZCORE_API void set_dimmer_curve(std::string_view gdtf_spec, DimmerCurve curve);
+    // Sets the pixel order of a type's fixtures and leaves the rest as it is.
+    VIZCORE_API void set_pixel_order(std::string_view gdtf_spec, PixelOrder order);
     bool empty() const { return swaps.empty(); }
 };
 
@@ -133,6 +140,8 @@ struct RigFixture {
     double pan_offset = 0.0;
     double tilt_offset = 0.0;
     DimmerCurve dimmer = DimmerCurve::Linear;    // its type's dimmer curve in this show
+    PixelOrder pixels;            // how it orders its pixels: its own setting, else its type's in this show
+    bool own_pixels = false;      // the setting is its own (an edit), not its type's
     bool own_invert_pan = false;  // the fixture's own inversion alone, as the file or an edit has it
     bool own_invert_tilt = false;
 

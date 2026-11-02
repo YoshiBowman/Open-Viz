@@ -203,6 +203,8 @@ namespace
 		bChanged = bChanged || Fixture.bInvertPan != Wanted.own_invert_pan || Fixture.bInvertTilt != Wanted.own_invert_tilt || Fixture.bTypeInvertPan != bTypePan ||
 			Fixture.bTypeInvertTilt != bTypeTilt || Fixture.PanOffset != Wanted.pan_offset || Fixture.TiltOffset != Wanted.tilt_offset || Fixture.TypeDimmerCurve != Curve;
 		Fixture.TypeDimmerCurve = Curve;
+		bChanged = bChanged || Fixture.GetPixelOrder() != Wanted.pixels;
+		Fixture.SetPixelOrder(Wanted.pixels, Wanted.own_pixels);
 		Fixture.bInvertPan = Wanted.own_invert_pan;
 		Fixture.bInvertTilt = Wanted.own_invert_tilt;
 		Fixture.bTypeInvertPan = bTypePan;
@@ -792,6 +794,10 @@ FString LvRig::DescribeEdits(const TArray<ALvFixtureActor*>& Fixtures, const TAr
 			Entry.address = Fixture->Address;
 			Entry.invert_pan = Fixture->bInvertPan;
 			Entry.invert_tilt = Fixture->bInvertTilt;
+			if (Fixture->HasOwnPixelOrder())
+			{
+				Entry.pixels = Fixture->GetPixelOrder();
+			}
 			Edits.added.push_back(MoveTemp(Entry));
 			continue;
 		}
@@ -817,7 +823,7 @@ FString LvRig::DescribeEdits(const TArray<ALvFixtureActor*>& Fixtures, const TAr
 		{
 			Edit.mode = LvToStd(Fixture->Mode);
 		}
-		// Its own pan and tilt inversion can be changed here; its name and number only in Openviz, and are kept as they stand.
+		// Its own pan and tilt inversion can be changed here; its name, number and pixel order only in Openviz, and are kept as they stand.
 		if (Fixture->bInvertPan != Fixture->bSourceInvertPan)
 		{
 			Edit.invert_pan = Fixture->bInvertPan;
@@ -833,6 +839,10 @@ FString LvRig::DescribeEdits(const TArray<ALvFixtureActor*>& Fixtures, const TAr
 		if (Fixture->ShowFixtureId != Fixture->SourceFixtureId)
 		{
 			Edit.fixture_id = LvToStd(Fixture->ShowFixtureId);
+		}
+		if (Fixture->HasOwnPixelOrder())
+		{
+			Edit.pixels = Fixture->GetPixelOrder();    // set in Openviz only, and kept as it stands
 		}
 		if (!Edit.empty())
 		{

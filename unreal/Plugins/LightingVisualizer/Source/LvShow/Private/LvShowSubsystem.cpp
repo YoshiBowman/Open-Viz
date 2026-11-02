@@ -29,6 +29,7 @@
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "LvStage.h"
+#include "RenderCore.h"
 #include "LvCoordinates.h"
 #include "vizcore/dmx_recording.h"
 #include "vizcore/movie.h"
@@ -151,6 +152,10 @@ namespace
 		To.Roll = 0.0;
 		return To;
 	}
+
+	// How far back the orthographic camera stands from the middle of its view: what is ten metres
+	// nearer than that middle looks 2 percent larger, which is as near to parallel as the eye tells.
+	constexpr double kOrthoDistance = 50000.0;
 }
 
 FLvShowReadyToEdit& ULvShowSubsystem::OnReadyToEdit()
@@ -236,6 +241,8 @@ void ULvShowSubsystem::Start(UWorld& InWorld)
 	}
 	// PosiStageNet as Openviz's receiver passes it on: set pieces given a tracker follow it while watching.
 	bMeterOnStart = IntOption(TEXT("LvMeter="), 0) != 0 && !bEditing;
+	FString Projection;
+	bOrthoOnStart = FParse::Value(CommandLine, TEXT("LvProjection="), Projection) && Projection == TEXT("orthographic") && !bEditing;
 	const int32 PsnPort = IntOption(TEXT("LvPsnPort="), 0);
 	if (PsnPort > 0 && !bEditing)
 	{
@@ -2224,38 +2231,13 @@ void ULvShowSubsystem::UpdateCamera()
 	{
 		SetMeter(TEXT("toggle"));
 	}
-	if (bPlan)
+	if (Controller->WasInputKeyJustPressed(EKeys::O))
 	{
-		// A flat view is slid and zoomed, not flown: the wheel narrows and widens the lens, W A S D
-		// and the middle button slide the picture. Turning the view would lean it, so it is left alone.
-		bGliding = false;
-		const FRotationMatrix Plane(Controller->GetControlRotation());
-		const double Across = 2.0 * PlanDistance * FMath::Tan(FMath::DegreesToRadians(PlanFov * 0.5));    // what the picture spans, side to side
-		if (Controller->WasInputKeyJustPressed(EKeys::MouseScrollUp) || Controller->WasInputKeyJustPressed(EKeys::MouseScrollDown))
-		{
-			PlanFov = FMath::Clamp(PlanFov * (Controller->WasInputKeyJustPressed(EKeys::MouseScrollUp) ? 0.87f : 1.15f), 0.3f, 60.0f);
-			if (Controller->PlayerCameraManager)
-			{
-				Controller->PlayerCameraManager->SetFOV(PlanFov);
-			}
-		}
-		float SlideX = 0.0f;
-		float SlideY = 0.0f;
-		Controller->GetInputMouseDelta(SlideX, SlideY);
-		FVector Slide = FVector::ZeroVector;
-		if (Controller->IsInputKeyDown(EKeys::MiddleMouseButton))
-		{
-			Slide += (Plane.GetUnitAxis(EAxis::Y) * -SlideX + Plane.GetUnitAxis(EAxis::Z) * -SlideY) * (Across / 400.0);
-		}
-		const double Step = Across * 0.6 * GetWorld()->GetDeltaSeconds() * (Controller->IsInputKeyDown(EKeys::LeftShift) || Controller->IsInputKeyDown(EKeys::RightShift) ? 3.0 : 1.0);
-		Slide += Plane.GetUnitAxis(EAxis::Y) * (((Controller->IsInputKeyDown(EKeys::D) ? 1.0 : 0.0) - (Controller->IsInputKeyDown(EKeys::A) ? 1.0 : 0.0)) * Step);
-		Slide += Plane.GetUnitAxis(EAxis::Z) * (((Controller->IsInputKeyDown(EKeys::W) ? 1.0 : 0.0) - (Controller->IsInputKeyDown(EKeys::S) ? 1.0 : 0.0)) * Step);
-		Pawn->AddActorWorldOffset(Slide);
-		if (UFloatingPawnMovement* Movement = Pawn->FindComponentByClass<UFloatingPawnMovement>())
-		{
-			Movement->MaxSpeed = 0.0f;    // the pawn's own flying would carry the view off along its line of sight
-			Movement->StopMovementImmediately();
-		}
+		SetProjection(TEXT("toggle"));
+	}
+	if (bOrtho)
+	{
+		UpdateOrthoCamera(*Controller, *Pawn);
 		return;
 	}
 	if (bGliding)
@@ -2407,6 +2389,208 @@ FBox ULvShowSubsystem::StageBounds() const
 	return Bounds;
 }
 
+FVector ULvShowSubsystem::ViewCentre() const
+{
+	FBox Bounds = StageBounds();
+	if (!Bounds.IsValid)
+	{
+		Bounds = FBox(FVector(-600.0, -600.0, 0.0), FVector(600.0, 600.0, 600.0));
+	}
+	Bounds += FVector(Bounds.GetCenter().X, Bounds.GetCenter().Y, 0.0);    // the floor is part of the picture
+	return Bounds.GetCenter();
+}
+
+// A perspective view and the orthographic one go into each other keeping the scale of what lies at the
+// stage's middle: the orthographic view's middle is where the line of sight passes the stage's middle,
+// and it is as wide as the perspective view is there. So O and O again give the same view back.
+void ULvShowSubsystem::OrthoFromView(const FVector& From, const FRotator& Turn, FVector& OutPivot, double& OutWidth) const
+{
+	const FVector Along = Turn.Vector();
+	const double Distance = FMath::Clamp(FVector::DotProduct(ViewCentre() - From, Along), 300.0, 20000.0);
+	OutPivot = From + Along * Distance;
+	OutWidth = 2.0 * Distance * FMath::Tan(FMath::DegreesToRadians(PerspectiveFov * 0.5));
+}
+
+FVector ULvShowSubsystem::ViewFromOrtho() const
+{
+	const FVector Along = OrthoTurn.Vector();
+	const double Framed = OrthoWidth * 0.5 / FMath::Tan(FMath::DegreesToRadians(PerspectiveFov * 0.5));
+	const double Back = FMath::Max(Framed - FVector::DotProduct(ViewCentre() - OrthoPivot, Along), 100.0);
+	return OrthoPivot - Along * Back;
+}
+
+void ULvShowSubsystem::SetOrthoRange(bool bOn)
+{
+	float Near = 0.0f;
+	float Far = 0.0f;
+	if (bOn)
+	{
+		// From a little before the stage to a little past it, as the camera stands now.
+		const FBox Bounds = StageBounds();
+		const double Reach = (Bounds.IsValid ? Bounds.GetExtent().Size() : 1000.0) + 1500.0;
+		const double Middle = kOrthoDistance + FVector::DotProduct(ViewCentre() - OrthoPivot, OrthoTurn.Vector());
+		Near = static_cast<float>(FMath::Max(Middle - Reach, 0.0));
+		Far = static_cast<float>(Middle + Reach);
+	}
+	if (FMath::Abs(Near - OrthoNear) < 100.0f && FMath::Abs(Far - OrthoFar) < 100.0f)
+	{
+		return;
+	}
+	OrthoNear = Near;
+	OrthoFar = Far;
+	LvStage::SetViewRange(*GetWorld(), Near, Far);
+	// Nothing nearer than a little before the stage is drawn, as an orthographic camera has it: what
+	// stands between the stage and a camera this far back (a venue's walls, say) would hide the stage.
+	if (bOn && !bNearClipSaved)
+	{
+		NearClipBefore = GNearClippingPlane;
+		bNearClipSaved = true;
+	}
+	if (bNearClipSaved)
+	{
+		SetNearClipPlaneGlobals(bOn ? FMath::Max(Near, NearClipBefore) : NearClipBefore);
+		bNearClipSaved = bOn;
+	}
+}
+
+void ULvShowSubsystem::PlaceOrtho()
+{
+	APlayerController* Controller = GetWorld()->GetFirstPlayerController();
+	APawn* Pawn = Controller ? Controller->GetPawn() : nullptr;
+	if (!Pawn || !Controller->PlayerCameraManager)
+	{
+		return;
+	}
+	Pawn->SetActorLocation(OrthoPivot - OrthoTurn.Vector() * kOrthoDistance);
+	Controller->SetControlRotation(OrthoTurn);
+	Controller->PlayerCameraManager->SetFOV(FMath::Clamp(static_cast<float>(FMath::RadiansToDegrees(2.0 * FMath::Atan(OrthoWidth * 0.5 / kOrthoDistance))), 0.005f, 60.0f));
+	SetOrthoRange(true);
+}
+
+void ULvShowSubsystem::UpdateOrthoCamera(APlayerController& Controller, APawn& Pawn)
+{
+	bGliding = false;
+	if (UFloatingPawnMovement* Movement = Pawn.FindComponentByClass<UFloatingPawnMovement>())
+	{
+		Movement->MaxSpeed = 0.0f;    // the pawn's own flying would carry the view off along its line of sight
+		Movement->StopMovementImmediately();
+	}
+	float X = 0.0f;
+	float Y = 0.0f;
+	Controller.GetInputMouseDelta(X, Y);
+	const bool bTurning = (bAlwaysLook || Controller.IsInputKeyDown(EKeys::RightMouseButton)) && (X != 0.0f || Y != 0.0f);
+	const bool bSliding = Controller.IsInputKeyDown(EKeys::MiddleMouseButton);
+	const bool bWheel = Controller.WasInputKeyJustPressed(EKeys::MouseScrollUp) || Controller.WasInputKeyJustPressed(EKeys::MouseScrollDown);
+	const bool bKeys = Controller.IsInputKeyDown(EKeys::W) || Controller.IsInputKeyDown(EKeys::A) || Controller.IsInputKeyDown(EKeys::S) || Controller.IsInputKeyDown(EKeys::D);
+	if (bOrthoGliding)
+	{
+		// To a stored view, as the perspective glide: half a second, easing in and out; any steering takes over.
+		if (bTurning || bSliding || bWheel || bKeys)
+		{
+			bOrthoGliding = false;
+		}
+		else
+		{
+			const double Along = FMath::Clamp((Elapsed - GlideStarted) / 0.5, 0.0, 1.0);
+			const double Eased = Along * Along * (3.0 - 2.0 * Along);
+			OrthoPivot = FMath::Lerp(OrthoGlideFrom, OrthoGlideTo, Eased);
+			OrthoTurn = FQuat::Slerp(OrthoGlideFromTurn, OrthoGlideToTurn, Eased).Rotator();
+			OrthoWidth = FMath::Exp(FMath::Lerp(FMath::Loge(OrthoGlideFromWidth), FMath::Loge(OrthoGlideToWidth), Eased));
+			bOrthoGliding = Along < 1.0;
+			PlaceOrtho();
+			return;
+		}
+	}
+	// Turned about its middle, slid across, zoomed by its width: nothing nearer or further away
+	// changes an orthographic picture, so it is not flown.
+	if (bTurning || bSliding || bWheel || bKeys)
+	{
+		bOrthoMoved = true;
+	}
+	const FRotationMatrix Plane(OrthoTurn);
+	if (bTurning)
+	{
+		// Level at most: looking up, an orthographic view would see the floor from underneath.
+		OrthoTurn = TurnView(OrthoTurn, X, Y, LookSpeed, bInvertY);
+		OrthoTurn.Pitch = FMath::Min(OrthoTurn.Pitch, 0.0);
+	}
+	else if (bSliding)
+	{
+		OrthoPivot += (Plane.GetUnitAxis(EAxis::Y) * -X + Plane.GetUnitAxis(EAxis::Z) * -Y) * (OrthoWidth / 400.0);
+	}
+	if (bWheel)
+	{
+		OrthoWidth = FMath::Clamp(OrthoWidth * (Controller.WasInputKeyJustPressed(EKeys::MouseScrollUp) ? 0.87 : 1.15), 50.0, 200000.0);
+	}
+	const double Step = OrthoWidth * 0.6 * GetWorld()->GetDeltaSeconds() * (Controller.IsInputKeyDown(EKeys::LeftShift) || Controller.IsInputKeyDown(EKeys::RightShift) ? 3.0 : 1.0);
+	OrthoPivot += Plane.GetUnitAxis(EAxis::Y) * (((Controller.IsInputKeyDown(EKeys::D) ? 1.0 : 0.0) - (Controller.IsInputKeyDown(EKeys::A) ? 1.0 : 0.0)) * Step);
+	OrthoPivot += Plane.GetUnitAxis(EAxis::Z) * (((Controller.IsInputKeyDown(EKeys::W) ? 1.0 : 0.0) - (Controller.IsInputKeyDown(EKeys::S) ? 1.0 : 0.0)) * Step);
+	PlaceOrtho();
+}
+
+void ULvShowSubsystem::SetProjection(const FString& Which)
+{
+	APlayerController* Controller = GetWorld()->GetFirstPlayerController();
+	APawn* Pawn = Controller ? Controller->GetPawn() : nullptr;
+	if (!Pawn || !Controller->PlayerCameraManager || (Which != TEXT("orthographic") && Which != TEXT("perspective") && Which != TEXT("toggle")))
+	{
+		return;
+	}
+	const bool bWant = Which == TEXT("toggle") ? !bOrtho : Which == TEXT("orthographic");
+	if (!bWant)
+	{
+		bOrthoChosen = false;
+		LeaveOrtho();
+		return;
+	}
+	bOrthoChosen = true;
+	if (!bOrtho)
+	{
+		PerspectiveFov = Controller->PlayerCameraManager->GetFOVAngle();
+		PerspectiveFrom = Pawn->GetActorLocation();
+		PerspectiveTurn = Controller->GetControlRotation();
+		bOrthoMoved = false;
+		OrthoTurn = PerspectiveTurn;
+		OrthoTurn.Pitch = FMath::Min(OrthoTurn.Pitch, 0.0);    // level at most, as when turned
+		OrthoTurn.Roll = 0.0;
+		OrthoFromView(PerspectiveFrom, OrthoTurn, OrthoPivot, OrthoWidth);
+		bGliding = false;
+		bOrthoGliding = false;
+		bOrtho = true;
+		PlaceOrtho();
+	}
+	UE_LOG(LogLvShow, Display, TEXT("LvShow: camera: orthographic, %.1f m across"), OrthoWidth / 100.0);
+	if (!IsFilming())
+	{
+		GEngine->AddOnScreenDebugMessage(0x4C77, 3.0f, FColor(170, 170, 170),
+			TEXT("Orthographic. Right mouse turns about the middle, the wheel zooms, W A S D and the middle button slide; O goes back to perspective."));
+	}
+}
+
+void ULvShowSubsystem::LeaveOrtho()
+{
+	if (!bOrtho)
+	{
+		return;
+	}
+	bOrtho = false;
+	bOrthoGliding = false;
+	SetOrthoRange(false);
+	APlayerController* Controller = GetWorld()->GetFirstPlayerController();
+	APawn* Pawn = Controller ? Controller->GetPawn() : nullptr;
+	if (Pawn && Controller->PlayerCameraManager)
+	{
+		Pawn->SetActorLocation(bOrthoMoved ? ViewFromOrtho() : PerspectiveFrom);
+		Controller->SetControlRotation(bOrthoMoved ? OrthoTurn : PerspectiveTurn);
+		Controller->PlayerCameraManager->UnlockFOV();
+	}
+	UE_LOG(LogLvShow, Display, TEXT("LvShow: camera: perspective"));
+	if (!IsFilming())
+	{
+		GEngine->AddOnScreenDebugMessage(0x4C77, 2.0f, FColor(170, 170, 170), TEXT("Perspective"));
+	}
+}
+
 void ULvShowSubsystem::PlanView(const FString& Which)
 {
 	APlayerController* Controller = GetWorld()->GetFirstPlayerController();
@@ -2421,7 +2605,6 @@ void ULvShowSubsystem::PlanView(const FString& Which)
 		Bounds = FBox(FVector(-600.0, -600.0, 0.0), FVector(600.0, 600.0, 600.0));
 	}
 	Bounds += FVector(Bounds.GetCenter().X, Bounds.GetCenter().Y, 0.0);    // the floor is part of the picture
-	const FVector Centre = Bounds.GetCenter();
 	const FVector Size = Bounds.GetSize().ComponentMax(FVector(300.0, 300.0, 300.0));
 	FVector2D ViewSize(16.0, 9.0);
 	if (GEngine && GEngine->GameViewport)
@@ -2429,18 +2612,13 @@ void ULvShowSubsystem::PlanView(const FString& Which)
 		GEngine->GameViewport->GetViewportSize(ViewSize);
 	}
 	const double Aspect = ViewSize.Y > 0.0 ? ViewSize.X / ViewSize.Y : 16.0 / 9.0;
-	// From three hundred metres off through a lens a few degrees wide, nothing leans: what is seen
-	// is to scale all over, as on a plot, and beams are drawn as from anywhere else. The audience
-	// is on the +Y side, stage left on +X.
-	PlanDistance = 30000.0;
-	FVector From;
+	// Orthographic, from set directions. The audience is on the +Y side, stage left on +X.
 	FRotator Toward;
 	double Wide;
 	double High;
 	FString Said;
 	if (Which == TEXT("top"))
 	{
-		From = Centre + FVector(0.0, 0.0, PlanDistance);
 		Toward = FRotator(-90.0, -90.0, 0.0);    // looking down, upstage at the top of the picture, stage left on the right
 		Wide = Size.X;
 		High = Size.Y;
@@ -2448,7 +2626,6 @@ void ULvShowSubsystem::PlanView(const FString& Which)
 	}
 	else if (Which == TEXT("side"))
 	{
-		From = Centre + FVector(PlanDistance, 0.0, 0.0);
 		Toward = FRotator(0.0, 180.0, 0.0);      // from stage left, the house on the right
 		Wide = Size.Y;
 		High = Size.Z;
@@ -2456,36 +2633,28 @@ void ULvShowSubsystem::PlanView(const FString& Which)
 	}
 	else
 	{
-		From = Centre + FVector(0.0, PlanDistance, 0.0);
 		Toward = FRotator(0.0, -90.0, 0.0);      // from the house
 		Wide = Size.X;
 		High = Size.Z;
 		Said = TEXT("from the house");
 	}
-	const double Across = FMath::Max(Wide, High * Aspect) * 1.25;    // a margin all round
-	PlanFov = FMath::Clamp(static_cast<float>(FMath::RadiansToDegrees(2.0 * FMath::Atan(Across * 0.5 / PlanDistance))), 0.3f, 60.0f);
-	bGliding = false;
-	bPlan = true;
-	Pawn->SetActorLocation(From);
-	Controller->SetControlRotation(Toward);
-	Controller->PlayerCameraManager->SetFOV(PlanFov);
-	UE_LOG(LogLvShow, Display, TEXT("LvShow: flat view %s"), *Said);
-	GEngine->AddOnScreenDebugMessage(0x4C77, 3.0f, FColor(170, 170, 170), FString::Printf(TEXT("Flat view %s. Wheel zooms, W A S D slide; 0 or a number key goes back."), *Said));
-}
-
-void ULvShowSubsystem::LeavePlanView()
-{
-	if (!bPlan)
+	if (!bOrtho)
 	{
-		return;
+		PerspectiveFov = Controller->PlayerCameraManager->GetFOVAngle();
 	}
-	bPlan = false;
-	if (APlayerController* Controller = GetWorld()->GetFirstPlayerController())
+	bGliding = false;
+	bOrthoGliding = false;
+	bOrtho = true;
+	bOrthoMoved = true;
+	OrthoPivot = Bounds.GetCenter();
+	OrthoTurn = Toward;
+	OrthoWidth = FMath::Max(Wide, High * Aspect) * 1.25;    // a margin all round
+	PlaceOrtho();
+	UE_LOG(LogLvShow, Display, TEXT("LvShow: camera: orthographic, %s"), *Said);
+	if (!IsFilming())
 	{
-		if (Controller->PlayerCameraManager)
-		{
-			Controller->PlayerCameraManager->UnlockFOV();
-		}
+		GEngine->AddOnScreenDebugMessage(0x4C77, 3.0f, FColor(170, 170, 170), FString::Printf(TEXT("Orthographic, %s. The wheel zooms, W A S D slide, right mouse turns; %s"), *Said,
+			bOrthoChosen ? TEXT("O goes back to perspective.") : TEXT("0 or a number key goes back.")));
 	}
 }
 
@@ -2549,6 +2718,10 @@ void ULvShowSubsystem::FollowCommands()
 	{
 		SetMeter(Value);
 	}
+	else if (Command == TEXT("projection"))
+	{
+		SetProjection(Value);
+	}
 	else if (Command == TEXT("panorama"))
 	{
 		StartPanorama(Value.IsEmpty() ? 8192 : FCString::Atoi(*Value));
@@ -2580,10 +2753,30 @@ void ULvShowSubsystem::GlideTo(const FVector& Location, const FRotator& Rotation
 	{
 		return;
 	}
-	if (bPlan)
+	if (bOrtho && bOrthoChosen)
 	{
-		// Out of a flat view there is nothing to glide through: the lens is put back and the view is where it was asked to be.
-		LeavePlanView();
+		// Orthographic by choice: to the view as the orthographic camera frames it, gliding there.
+		FVector Pivot;
+		double Width = OrthoWidth;
+		FRotator Level = Rotation;
+		Level.Pitch = FMath::Min(Level.Pitch, 0.0);
+		OrthoFromView(Location, Level, Pivot, Width);
+		bOrthoMoved = true;
+		bOrthoGliding = true;
+		GlideStarted = Elapsed;
+		OrthoGlideFrom = OrthoPivot;
+		OrthoGlideTo = Pivot;
+		OrthoGlideFromTurn = OrthoTurn.Quaternion();
+		OrthoGlideToTurn = Level.Quaternion();
+		OrthoGlideFromWidth = OrthoWidth;
+		OrthoGlideToWidth = Width;
+		return;
+	}
+	if (bOrtho)
+	{
+		// Out of a flat view taken from a perspective one there is nothing to glide through: the lens is
+		// put back and the view is where it was asked to be.
+		LeaveOrtho();
 		Pawn->SetActorLocation(Location);
 		Controller->SetControlRotation(Rotation);
 		return;
@@ -2604,15 +2797,10 @@ void ULvShowSubsystem::StoreView(int32 Index)
 	{
 		return;
 	}
-	if (bPlan)
-	{
-		UE_LOG(LogLvShow, Display, TEXT("LvShow: note: a flat view is not stored: T, F and L bring it back"));
-		GEngine->AddOnScreenDebugMessage(0x4C77, 2.5f, FColor(170, 170, 170), TEXT("A flat view is not stored: T, F and L bring it back"));
-		return;
-	}
 	Views[Index - 1].bStored = true;
-	Views[Index - 1].Location = Pawn->GetActorLocation();
-	Views[Index - 1].Rotation = Controller->GetControlRotation();
+	// An orthographic view is kept as the perspective view it goes back into, which it comes from again.
+	Views[Index - 1].Location = !bOrtho ? Pawn->GetActorLocation() : bOrthoMoved ? ViewFromOrtho() : PerspectiveFrom;
+	Views[Index - 1].Rotation = !bOrtho ? Controller->GetControlRotation() : bOrthoMoved ? OrthoTurn : PerspectiveTurn;
 	SaveViews();
 	UE_LOG(LogLvShow, Display, TEXT("LvShow: view %d stored"), Index);
 	GEngine->AddOnScreenDebugMessage(0x4C77, 2.0f, FColor(170, 170, 170), FString::Printf(TEXT("View %d stored"), Index));
@@ -2657,7 +2845,7 @@ void ULvShowSubsystem::PressKey(const FKey& Key, bool bDown)
 	{
 		return;
 	}
-	const uint32 Character = Key == EKeys::P ? 'p' : Key == EKeys::Zero ? '0' : Key == EKeys::One ? '1' : Key == EKeys::Two ? '2' : 0;
+	const uint32 Character = Key == EKeys::P ? 'p' : Key == EKeys::O ? 'o' : Key == EKeys::T ? 't' : Key == EKeys::Zero ? '0' : Key == EKeys::One ? '1' : Key == EKeys::Two ? '2' : 0;
 	const FKeyEvent Event(Key, FModifierKeysState(), 0, false, Character, 0);
 	if (bDown)
 	{
@@ -2758,11 +2946,80 @@ void ULvShowSubsystem::StepViewTest()
 		const FString Folder = PicturesFolder.IsEmpty() ? FPaths::ConvertRelativePathToFull(FPaths::ScreenShotDir()) : PicturesFolder;
 		IFileManager::Get().FindFiles(Pictures, *(Folder / TEXT("*.png")), true, false);
 		Check(Pictures.Num() > 0, *FString::Printf(TEXT("P saves a picture into %s"), *Folder));
+		// O: the orthographic camera, framed as the view was at the stage's middle.
+		ViewTestFrom = Pawn->GetActorLocation();
+		ViewTestFromTurn = Controller->GetControlRotation();
+		PressKey(EKeys::O, true);
+		ViewTestAt = Elapsed + 0.12;
+		break;
+	}
+	case 11:
+		PressKey(EKeys::O, false);
+		ViewTestAt = Elapsed + 0.3;
+		break;
+	case 12:
+	{
+		const float Fov = Controller->PlayerCameraManager ? Controller->PlayerCameraManager->GetFOVAngle() : 90.0f;
+		Check(bOrtho && Fov < 5.0f && FMath::IsNearlyEqual(FVector::Dist(Pawn->GetActorLocation(), OrthoPivot), kOrthoDistance, 1.0),
+			*FString::Printf(TEXT("O makes the camera orthographic (a lens %.2f degrees wide, %.0f m back)"), Fov, kOrthoDistance / 100.0));
+		Check(FMath::IsNearlyEqual(Controller->GetControlRotation().Yaw, ViewTestFromTurn.Yaw, 0.01) && Controller->GetControlRotation().Pitch <= 0.0 &&
+			FMath::IsNearlyEqual(Controller->GetControlRotation().Pitch, FMath::Min(ViewTestFromTurn.Pitch, 0.0), 0.01), TEXT("looking the way the view looked, level at most"));
+		// Moved, stored and gone back to, an orthographic view is as it was: the same width, its middle on the same line of sight.
+		{
+			const FVector PivotWas = OrthoPivot;
+			const double WidthWas = OrthoWidth;
+			OrthoPivot += FRotationMatrix(OrthoTurn).GetUnitAxis(EAxis::Y) * 250.0 + FRotationMatrix(OrthoTurn).GetUnitAxis(EAxis::Z) * 120.0;
+			OrthoWidth *= 0.8;
+			bOrthoMoved = true;
+			StoreView(4);
+			FVector Pivot;
+			double Width = 0.0;
+			OrthoFromView(Views[3].Location, Views[3].Rotation, Pivot, Width);
+			const FVector Along = OrthoTurn.Vector();
+			const FVector Off = (Pivot - OrthoPivot) - Along * FVector::DotProduct(Pivot - OrthoPivot, Along);
+			Check(FMath::IsNearlyEqual(Width, OrthoWidth, 0.5) && Off.Size() < 1.0, TEXT("a moved orthographic view, stored, comes back as it was"));
+			OrthoPivot = PivotWas;
+			OrthoWidth = WidthWas;
+			bOrthoMoved = false;
+		}
+		// Stored while orthographic and not moved, a view is kept as the perspective view it came from.
+		StoreView(3);
+		Check(Views[2].bStored && Views[2].Location.Equals(ViewTestFrom, 1.0), TEXT("a view stored while orthographic is the perspective view it came from"));
+		PressKey(EKeys::O, true);
+		ViewTestAt = Elapsed + 0.12;
+		break;
+	}
+	case 13:
+		PressKey(EKeys::O, false);
+		ViewTestAt = Elapsed + 0.3;
+		break;
+	case 14:
+		Check(!bOrtho && Pawn->GetActorLocation().Equals(ViewTestFrom, 1.0) && Controller->GetControlRotation().Equals(ViewTestFromTurn, 0.01),
+			TEXT("O again gives the perspective view back where it was"));
+		Check(Controller->PlayerCameraManager && FMath::IsNearlyEqual(Controller->PlayerCameraManager->GetFOVAngle(), PerspectiveFov, 0.01f), TEXT("with its own lens"));
+		// T: from above, orthographic; 0 goes back to perspective, as it was asked for there.
+		PressKey(EKeys::T, true);
+		ViewTestAt = Elapsed + 0.12;
+		break;
+	case 15:
+		PressKey(EKeys::T, false);
+		ViewTestAt = Elapsed + 0.3;
+		break;
+	case 16:
+		Check(bOrtho && !bOrthoChosen && OrthoTurn.Pitch < -89.0, TEXT("T shows the rig from above, orthographic"));
+		PressKey(EKeys::Zero, true);
+		ViewTestAt = Elapsed + 0.12;
+		break;
+	case 17:
+		PressKey(EKeys::Zero, false);
+		ViewTestAt = Elapsed + 0.3;
+		break;
+	case 18:
+		Check(!bOrtho && Pawn->GetActorLocation().Equals(StartView.Location, 1.0), TEXT("and 0 goes back to the starting view, in perspective"));
 		UE_LOG(LogLvShow, Display, TEXT("LvShow: view self-test: %d passed, %d failed"), ViewTestPassed, ViewTestFailed);
 		ViewTestStage = -1;
 		FPlatformMisc::RequestExit(false);
 		return;
-	}
 	default:
 		break;
 	}
@@ -2883,7 +3140,7 @@ bool ULvShowSubsystem::PlaceCamera(UWorld& World)
 		ApplyMouseMode(*Controller);
 		bCameraControl = true;
 		GEngine->AddOnScreenDebugMessage(0x4C79, 12.0f, FColor(170, 170, 170),
-			TEXT("Right button: look.  Wheel: in and out.  W A S D, Q E: fly.  1 to 9: views (hold a key to store the view there).  0: start.  P: picture.  M: light levels.  Tab: game mouse."));
+			TEXT("Right button: look.  Wheel: in and out.  W A S D, Q E: fly.  1 to 9: views (hold a key to store the view there).  0: start.  O: orthographic.  P: picture.  M: light levels.  Tab: game mouse."));
 	}
 	return true;
 }
@@ -2925,6 +3182,11 @@ void ULvShowSubsystem::Tick(float DeltaTime)
 	{
 		bMeterOnStart = false;
 		SetMeter(TEXT("on"));
+	}
+	if (bOrthoOnStart && bCameraPlaced && Elapsed >= 2.0)
+	{
+		bOrthoOnStart = false;
+		SetProjection(TEXT("orthographic"));
 	}
 	if (Meter.IsValid() && Meter->IsOn())
 	{
@@ -3070,9 +3332,9 @@ void ULvShowSubsystem::StartPanorama(int32 Width)
 	{
 		return;
 	}
-	if (bPlan)
+	if (bOrtho)
 	{
-		UE_LOG(LogLvShow, Warning, TEXT("LvShow: panorama: not taken from a flat view: go to a view of the stage first"));
+		UE_LOG(LogLvShow, Warning, TEXT("LvShow: panorama: not taken from an orthographic view: press O for perspective first"));
 		return;
 	}
 	PanoramaWidth = FMath::Clamp(Width, 1024, 16384);

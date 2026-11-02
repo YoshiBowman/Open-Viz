@@ -5,7 +5,7 @@
 //   <ShowEdits Version="1">
 //     <Fixture UUID="..." Matrix="{u}{v}{w}{o}" Universe="3" Address="101" Mode="Basic"
 //              Name="Spot 12" FixtureID="212" InvertPan="true" InvertTilt="false"
-//              GDTF="Acme@Spot.gdtf"/>
+//              GDTF="Acme@Spot.gdtf" PixelInvert="Plate 1,Beam 2" PixelSwap="Plate"/>
 //     <Added UUID="..." Name="Spot 12" FixtureID="212" GDTF="Acme@Spot.gdtf" Mode="Basic"
 //            Matrix="{u}{v}{w}{o}" Universe="3" Address="149"/>
 //     <Removed UUID="..."/>
@@ -17,7 +17,9 @@
 // InvertPan and InvertTilt take the place of the file's own DMXInvertPan and DMXInvertTilt.
 // GDTF gives this one fixture a type of its own, a file name in the fixture library the
 // application keeps, in the place of the rig file's (and of any stand-in for it); its Mode then
-// names a mode of that file.
+// names a mode of that file. PixelInvert and PixelSwap are the fixture's own pixel order (see
+// PixelOrder in vizcore/types.h), in place of its type's: either one there, even empty, makes it
+// the fixture's own.
 //
 // Added is a fixture the MVR does not have. Its GDTF is a file name in the fixture library the
 // application keeps (no folders in it), and everything about it is in the entry itself. Removed
@@ -44,8 +46,9 @@ struct FixtureEdit {
     std::optional<bool> invert_pan;           // in place of the file's DMXInvertPan
     std::optional<bool> invert_tilt;
     std::optional<std::string> gdtf;          // a file in the fixture library, in place of the rig file's type, for this fixture alone
+    std::optional<PixelOrder> pixels;         // its own pixel order, in place of its type's
 
-    bool empty() const { return !world && !universe && !address && !mode && !name && !fixture_id && !invert_pan && !invert_tilt && !gdtf; }
+    bool empty() const { return !world && !universe && !address && !mode && !name && !fixture_id && !invert_pan && !invert_tilt && !gdtf && !pixels; }
 };
 
 struct AddedFixture {
@@ -59,6 +62,7 @@ struct AddedFixture {
     int address = 1;       // 1-512
     bool invert_pan = false;
     bool invert_tilt = false;
+    std::optional<PixelOrder> pixels;    // its own pixel order, in place of its type's
 };
 
 struct ShowEdits {

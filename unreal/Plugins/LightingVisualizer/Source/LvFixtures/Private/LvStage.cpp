@@ -145,6 +145,26 @@ void LvStage::SetLook(UWorld& World, float Bloom, bool bMotionBlur, bool bLens)
 	}
 }
 
+void LvStage::SetViewRange(UWorld& World, float Near, float Far)
+{
+	const bool bFar = Far > 0.0f;
+	for (TActorIterator<AExponentialHeightFog> Fog(&World); Fog; ++Fog)
+	{
+		UExponentialHeightFogComponent* Haze = Fog->GetComponent();
+		Haze->SetStartDistance(bFar ? Near : 0.0f);
+		Haze->SetVolumetricFogStartDistance(bFar ? Near : 0.0f);
+		Haze->SetVolumetricFogDistance(bFar ? Far : 6000.0f);    // 6000: the engine's own
+	}
+	for (TActorIterator<APostProcessVolume> Volume(&World); Volume; ++Volume)
+	{
+		if (Volume->bUnbound && Volume->Settings.bOverride_AutoExposureBias)
+		{
+			Volume->Settings.bOverride_LumenSceneViewDistance = bFar;
+			Volume->Settings.LumenSceneViewDistance = bFar ? Far : 20000.0f;
+		}
+	}
+}
+
 void LvStage::Aim(UWorld& World, ACameraActor* Camera, const FVector& Location, const FVector& Target)
 {
 	if (!Camera)

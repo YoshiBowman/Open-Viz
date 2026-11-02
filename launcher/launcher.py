@@ -303,6 +303,7 @@ class Launcher:
         self.recordings_dir = os.path.join(self.library, "recordings")
         self.videos_dir = os.path.join(self.library, "videos")
         self.models_dir = os.path.join(self.library, "models")    # model files for set pieces: GLB, 3DS, OBJ
+        self.removed_dir = os.path.join(self.library, "removed")  # shows taken off the list, until restored or deleted
         self._videos = {}    # a movie the visualizer saved -> {"state", "file", "error"}: made into H.264 here
         self._panoramas = {}    # the six views of a 360-degree picture -> {"state", "file", "error"}: stitched here
         self._monitor_path = os.path.join(self.logs_dir, "dmx-monitor.json")    # written by the relay
@@ -619,7 +620,8 @@ class Launcher:
 
     def shows(self):
         rows = []
-        for name in sorted(os.listdir(self.shows_dir), key=str.casefold):
+        # By name as the page shows it, without ".mvr": "Arena" before "Arena copy".
+        for name in sorted(os.listdir(self.shows_dir), key=lambda entry: os.path.splitext(entry)[0].casefold()):
             path = os.path.join(self.shows_dir, name)
             if name.lower().endswith(".mvr") and os.path.isfile(path):
                 summary = self._summary(path)
@@ -1243,6 +1245,12 @@ class Launcher:
                                            has_pan=parts[6] == "1", has_tilt=parts[7] == "1")
                 elif parts[0] == "curve" and len(parts) == 3 and parts[1] in types:
                     types[parts[1]]["dimmer_curve"] = parts[2]    # how its dimmer level becomes light in this show
+                elif parts[0] == "pixels" and len(parts) == 4 and parts[1] in types:
+                    # Its rows of pixels in the modes in use, and the kinds whose rows can trade places.
+                    types[parts[1]].update(pixel_rows=pixel_rows(parts[2]), pixel_swaps=pixel_names(parts[3]))
+                elif parts[0] == "pixelorder" and len(parts) == 4 and parts[1] in types:
+                    # How the type's fixtures order their pixels in this show, as their own menus would be set.
+                    types[parts[1]].update(pixel_invert=pixel_names(parts[2]), pixel_swap=pixel_names(parts[3]))
                 elif parts[0] == "error" and len(parts) == 2:
                     raise Problem(f"The show's fixture types could not be read: {parts[1]}")
             except ValueError:
@@ -1250,6 +1258,8 @@ class Launcher:
         for entry in types.values():
             for key, empty in (("invert_pan", False), ("invert_tilt", False), ("pan_offset", 0.0), ("tilt_offset", 0.0), ("has_pan", False), ("has_tilt", False), ("removed", 0)):
                 entry.setdefault(key, empty)
+            for key in ("pixel_rows", "pixel_swaps", "pixel_invert", "pixel_swap"):
+                entry.setdefault(key, [])
         return list(types.values())
 
     @staticmethod
@@ -1351,6 +1361,22 @@ class Launcher:
             raise Problem("A dimmer curve is linear, square, inverse-square or s-curve.")
         with self._lock:
             self._inspector_writes(["--dimmer-curve", path, spec, curve], "The dimmer curve could not be saved")
+        return self.show_types(name)
+
+    def set_type_pixels(self, name, spec, invert=(), swap=()):
+        """Says how a fixture type's pixels are ordered in a show, as the fixtures' own menus would
+        be set alike: `invert` the rows that run end to end the other way ("Plate 1"), `swap` the
+        kinds whose rows trade places ("Plate"). A fixture may have its own in the Patch tab. Taken
+        up at once by a show that is open."""
+        path = self._show_path(name)
+        entry = self._type_of(path, spec)
+        invert, swap = checked_pixel_names(invert), checked_pixel_names(swap)
+        rows = {row["name"].casefold() for row in entry["pixel_rows"]}
+        kinds = {kind.casefold() for kind in entry["pixel_swaps"]}
+        if any(row.casefold() not in rows for row in invert) or any(kind.casefold() not in kinds for kind in swap):
+            raise Problem("This fixture type has no such row of pixels.")
+        with self._lock:
+            self._inspector_writes(["--pixel-order", path, spec, ",".join(invert), ",".join(swap)], "The pixel order could not be saved")
         return self.show_types(name)
 
     def clear_stand_in(self, name, spec):
@@ -1953,7 +1979,7 @@ class Launcher:
 
     def choose_file(self, kind):
         """Has the user pick a picture or a film in the system's own file window. Returns its path, or none if they thought better of it."""
-        if kind not in ("picture", "film", "sound"):
+        if kind not in ("picture", "film", "sound", "show"):
             raise Problem("Choose a picture, a video file or a sound file.")
         command = oslayer.choose_file_command(kind)
         if command is None:
@@ -2187,6 +2213,10 @@ class Launcher:
                                              has_pan=parts[10] == "1", has_tilt=parts[11] == "1")
                 elif parts[0] == "modes" and len(parts) >= 4 and parts[1] in by_uuid:
                     by_uuid[parts[1]]["modes"] = [{"name": parts[k], "slots": int(parts[k + 1])} for k in range(2, len(parts) - 1, 2)]
+                elif parts[0] == "pixels" and len(parts) == 7 and parts[1] in by_uuid:
+                    # Its rows of pixels, and how they are ordered: its own setting (own) or its type's in the show.
+                    by_uuid[parts[1]]["pixels"] = {"rows": pixel_rows(parts[2]), "swaps": pixel_names(parts[3]), "invert": pixel_names(parts[4]),
+                                                   "swap": pixel_names(parts[5]), "own": parts[6] == "1"}
             except ValueError:
                 continue
         return dict(check_patch(fixtures), name=name, edited=self._edited(path), totals=rig_totals(fixtures), focus_points=focus_points,
@@ -2233,7 +2263,8 @@ class Launcher:
                  "stepx": "number", "stepy": "number", "stepz": "number", "rx": "angle", "ry": "angle", "rz": "angle", "spin": "angle",
                  "aimx": "number", "aimy": "number", "aimz": "number",
                  "universe": "universe", "address": "address", "mode": "text", "name": "text", "number": "whole", "id": "id",
-                 "invertpan": "flag", "inverttilt": "flag", "type": "type", "reset": "reset"}
+                 "invertpan": "flag", "inverttilt": "flag", "type": "type", "reset": "reset",
+                 "pixelinvert": "rows", "pixelnormal": "rows", "pixelswap": "rows", "pixelunswap": "rows"}
 
     def set_fixtures(self, name, uuids, changes):
         """Changes fixtures of a show: where they stand and how they are turned (millimetres and
@@ -2274,9 +2305,14 @@ class Launcher:
                     raise Problem(f"{key} must be on or off.")
                 written = "1" if value else "0"
             elif kind == "reset":
-                if value not in ("place", "patch", "mode", "name", "invert", "type", "all"):
-                    raise Problem("Reset applies to position, patch, mode, name, inversion, type, or all.")
+                if value not in ("place", "patch", "mode", "name", "invert", "type", "pixels", "all"):
+                    raise Problem("Reset applies to position, patch, mode, name, inversion, type, pixel order, or all.")
                 written = value
+            elif kind == "rows":
+                # Rows of pixels to invert or put right (pixelinvert, pixelnormal), kinds of row to swap or not (pixelswap, pixelunswap).
+                written = ",".join(checked_pixel_names(value))
+                if not written:
+                    continue
             elif kind == "type":
                 # A file of the fixture library as these fixtures' own type; nothing: the rig file's type again.
                 if not isinstance(value, str) or (value and (os.path.basename(value) != value or not value.lower().endswith(".gdtf"))):
@@ -2679,6 +2715,161 @@ class Launcher:
         return {"name": name, "kept_as": os.path.basename(kept),
                 "fixtures": len(after), "added": len(after - before), "gone": len(before - after),
                 "changes_kept": len(edited & after), "changes_lost": len(edited - after)}
+
+    # --------------------------------------------------------------------- the list of shows
+
+    # A show is its MVR and what is kept beside it under the same name (package.SIDE_ENDINGS), and
+    # the earlier MVRs set aside when a newer one took its place. Named exactly, never by a prefix:
+    # "rig.old.mvr" is a show of its own, not a file of "rig.mvr".
+    def _show_files(self, folder, stem, set_aside=True):
+        endings = (".mvr", *package.SIDE_ENDINGS)
+        earlier = re.compile(re.escape(stem) + r"\.replaced-\d{8}-\d{6}\.mvr\.was")
+        return sorted(entry for entry in os.listdir(folder)
+                      if any(entry == stem + ending for ending in endings) or (set_aside and earlier.fullmatch(entry)))
+
+    def _move_show(self, folder, stem, target_folder, target_stem, copy=False):
+        for entry in self._show_files(folder, stem, set_aside=not copy):
+            source, target = os.path.join(folder, entry), os.path.join(target_folder, target_stem + entry[len(stem):])
+            if copy:
+                shutil.copyfile(source, target)
+            else:
+                os.replace(source, target)
+
+    def _refuse_if_open(self, name):
+        if self._run and self._run["process"].poll() is None and self._run["name"] == name:
+            raise Problem("Close Unreal first: it has this show open.", code="running")
+
+    def _free_stem(self, folder, wanted):
+        """`wanted`, or the first of "wanted 2", "wanted 3"... that no show's file in `folder` uses."""
+        taken = lambda stem: any(os.path.exists(os.path.join(folder, stem + ending)) for ending in (".mvr", *package.SIDE_ENDINGS))
+        stem, number = wanted, 2
+        while taken(stem):
+            stem = f"{wanted} {number}"
+            number += 1
+        return stem
+
+    def rename_show(self, name, new_name):
+        """Gives a show another name: its MVR, everything kept beside it, and its undo history."""
+        path = self._show_path(name)
+        if not isinstance(new_name, str) or not new_name.strip():
+            raise Problem("Give the show a name.")
+        target_name = safe_name(new_name.strip(), ".mvr")
+        if target_name == name:
+            return {"name": name}
+        target = os.path.join(self.shows_dir, target_name)
+        with self._lock:
+            self._refuse_if_open(name)
+            # Only the same letters in other capitals may share a name, on a disk that does not tell them apart.
+            if any(os.path.exists(os.path.join(self.shows_dir, target_name[:-4] + ending)) for ending in (".mvr", *package.SIDE_ENDINGS)) \
+                    and not (os.path.exists(target) and os.path.samefile(path, target)):
+                raise Problem(f"There is already a show named {target_name[:-4]}.")
+            self._move_show(self.shows_dir, name[:-4], self.shows_dir, target_name[:-4])
+            if os.path.exists(self._history_path(name)):
+                os.replace(self._history_path(name), self._history_path(target_name))
+        return {"name": target_name}
+
+    def duplicate_show(self, name):
+        """A copy of a show under a name of its own ("<show> copy"), with what was done to it: edits,
+        fixture types, set pieces, screens, views and paperwork. Undo starts afresh for the copy."""
+        path = self._show_path(name)
+        with self._lock:
+            stem = self._free_stem(self.shows_dir, f"{name[:-4]} copy")
+            self._move_show(self.shows_dir, name[:-4], self.shows_dir, stem, copy=True)
+        return {"name": stem + ".mvr", "copied_from": os.path.basename(path)}
+
+    def remove_show(self, name):
+        """Takes a show off the list: its files and its undo history go to the library's "removed"
+        folder, from where the Shows page can restore it, or delete it for good."""
+        self._show_path(name)
+        with self._lock:
+            self._refuse_if_open(name)
+            os.makedirs(self.removed_dir, exist_ok=True)
+            wanted = f"{name[:-4]} {time.strftime('%Y-%m-%d %H%M%S')}"
+            folder, number = os.path.join(self.removed_dir, wanted), 2
+            while os.path.exists(folder):
+                folder, number = os.path.join(self.removed_dir, f"{wanted} {number}"), number + 1
+            os.makedirs(folder)
+            with open(os.path.join(folder, "removed.json"), "w", encoding="utf-8") as handle:
+                json.dump({"name": name, "removed": int(time.time())}, handle)
+            self._move_show(self.shows_dir, name[:-4], folder, name[:-4])
+            if os.path.exists(self._history_path(name)):
+                os.replace(self._history_path(name), os.path.join(folder, "history.json"))
+        return {"removed": name, "id": os.path.basename(folder)}
+
+    def _removed_folder(self, ident):
+        if not isinstance(ident, str) or ident != os.path.basename(ident) or ident in ("", ".", "..") or not os.path.isdir(os.path.join(self.removed_dir, ident)):
+            raise Problem("There is no such removed show.")
+        folder = os.path.join(self.removed_dir, ident)
+        try:
+            with open(os.path.join(folder, "removed.json"), encoding="utf-8") as handle:
+                said = json.load(handle)
+            name, when = said["name"], int(said.get("removed", 0))
+        except (OSError, ValueError, KeyError, TypeError):
+            raise Problem("That removed show cannot be read.") from None
+        if not isinstance(name, str) or name != safe_name(name, ".mvr") or not os.path.exists(os.path.join(folder, name)):
+            raise Problem("That removed show has lost its MVR file.")
+        return folder, name, when
+
+    def removed_shows(self):
+        """The shows taken off the list, newest first."""
+        rows = []
+        if os.path.isdir(self.removed_dir):
+            for ident in os.listdir(self.removed_dir):
+                try:
+                    folder, name, when = self._removed_folder(ident)
+                except Problem:
+                    continue
+                rows.append({"id": ident, "name": name, "removed": when, "size": os.path.getsize(os.path.join(folder, name))})
+        return sorted(rows, key=lambda row: -row["removed"])
+
+    def restore_show(self, ident):
+        """Puts a removed show back on the list: under its own name, or "<name> 2" if one has it now."""
+        with self._lock:
+            folder, name, _ = self._removed_folder(ident)
+            stem = self._free_stem(self.shows_dir, name[:-4])
+            self._move_show(folder, name[:-4], self.shows_dir, stem)
+            history = os.path.join(folder, "history.json")
+            if os.path.exists(history):
+                os.makedirs(os.path.dirname(self._history_path(stem + ".mvr")), exist_ok=True)
+                os.replace(history, self._history_path(stem + ".mvr"))
+            shutil.rmtree(folder, ignore_errors=True)
+        return {"name": stem + ".mvr", "renamed": stem != name[:-4]}
+
+    def delete_removed_show(self, ident):
+        """Deletes a removed show for good."""
+        with self._lock:
+            folder, name, _ = self._removed_folder(ident)
+            shutil.rmtree(folder)
+        return {"deleted": name}
+
+    def replace_show_file(self, name):
+        """Has the user pick a newer MVR of a show in the system's file window and puts it in the
+        show's place, keeping what was done to it (`update_show`)."""
+        path = self._show_path(name)
+        self._refuse_if_open(name)
+        chosen = self.choose_file("show")["path"]
+        if not chosen:
+            return {"chosen": False}
+        if os.path.abspath(chosen) == os.path.abspath(path):
+            raise Problem("That is this show's own file. Choose the newer export.")
+        newer = self._free_stem(self.shows_dir, f"{name[:-4]} newer") + ".mvr"
+        self.add_file(newer, chosen)    # checked to be an MVR on the way in
+        try:
+            done = self.update_show(name, newer)
+        except Problem:
+            if os.path.exists(os.path.join(self.shows_dir, newer)):
+                os.remove(os.path.join(self.shows_dir, newer))
+            raise
+        return dict(done, chosen=True)
+
+    def reveal_show(self, name):
+        """Shows a show's MVR in Finder or File Explorer."""
+        path = self._show_path(name)
+        try:
+            subprocess.Popen(oslayer.reveal_file_command(path), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as error:
+            raise Problem(f"The folder could not be opened: {error}") from None
+        return {"file": path}
 
     def _fixture_ids(self, path):
         """The ids (UUIDs, upper case) of the fixtures in an MVR, as the core lists them."""
@@ -3152,12 +3343,17 @@ class Launcher:
         filming = None
         progress = None
         metering = False    # light levels shown over the stage: from "light levels on" to "light levels off"
+        orthographic = False    # the camera, from "camera: orthographic" to "camera: perspective"
         for line in lines:
             text = line["text"]
             if text.startswith("light levels on"):
                 metering = True
             elif text.startswith("light levels off"):
                 metering = False
+            elif text.startswith("camera: orthographic"):
+                orthographic = True
+            elif text.startswith("camera: perspective"):
+                orthographic = False
             if text.startswith("video: recording to "):
                 filming = time.time()
             elif text.startswith("video: saved ") or text.startswith("video: not "):
@@ -3172,7 +3368,7 @@ class Launcher:
         return {"crash": crash, "running": code is None, "exit_code": code, "kind": run["kind"], "name": run["name"],
                 "editor": run["editor"], "started": int(run["started"]), "lines": lines[-60:],
                 "stopped": bool(run.get("stopped")), "views": self.stored_views(run["name"]) if run["kind"] == "show" else [],
-                "filming": filming is not None and code is None, "metering": metering and code is None,
+                "filming": filming is not None and code is None, "metering": metering and code is None, "orthographic": orthographic and code is None,
                 "rendering": os.path.basename(render["recording"]) if render else "",
                 "progress": progress, "videos": [dict(entry, made=path) for path, entry in self._videos.items() if entry.get("run") == run["started"]],
                 "panoramas": [dict(entry) for entry in self._panoramas.values() if entry.get("run") == run["started"]]}
@@ -3738,6 +3934,8 @@ class Launcher:
             ok = value in ("4096", "8192")
         elif command == "meter":
             ok = value in ("on", "off", "toggle")
+        elif command == "projection":
+            ok = value in ("orthographic", "perspective", "toggle")
         else:
             ok = False
         if not ok:
@@ -3766,6 +3964,7 @@ class Launcher:
         ("/openviz/panorama", "a button: a 360-degree picture from where the camera stands, 8192 wide; 4: 4096 wide"),
         ("/openviz/record", "a toggle: 1 starts recording a video, 0 stops it"),
         ("/openviz/meter", "a toggle: 1 shows the light levels on stage in lux, 0 hides them"),
+        ("/openviz/ortho", "a toggle: 1 makes the camera orthographic, 0 perspective"),
         ("/openviz/exposure", "stops, -16 to 8"),
         ("/openviz/haze", "0 to 1 as a fader, or 2 to 250 as the percentage the Visualizer page shows"),
         ("/openviz/drift", "0 (even) to 1 (heavy)"),
@@ -3887,6 +4086,15 @@ class Launcher:
                     raise Problem("Send 1 to show the light levels and 0 to hide them.")
                 self.visualizer("meter", value)
                 result = f"light levels {value}"
+            elif path == "/openviz/ortho":
+                if word in ("orthographic", "perspective", "toggle"):
+                    value = word
+                elif number is not None:
+                    value = "orthographic" if number >= 0.5 else "perspective"
+                else:
+                    raise Problem("Send 1 for an orthographic camera and 0 for perspective.")
+                self.visualizer("projection", value)
+                result = f"camera {value}"
             elif path == "/openviz/panorama":
                 width = "4096" if number == 4.0 or word == "4096" else "8192"
                 self.visualizer("panorama", width)
@@ -4235,6 +4443,36 @@ def bare_type(spec):
     return spec[:-5] if spec.lower().endswith(".gdtf") else spec
 
 
+def pixel_names(field):
+    """Rows of pixels ("Plate 1") or kinds of row ("Plate") as the core lists them, comma-separated."""
+    return [name.strip() for name in field.split(",") if name.strip()]
+
+
+def pixel_rows(field):
+    """A fixture's rows of pixels as the core lists them, "Plate 1:7,Plate 2:7": each row's name and how many cells it has."""
+    rows = []
+    for entry in pixel_names(field):
+        row, _, cells = entry.rpartition(":")
+        if row and cells.isdigit():
+            rows.append({"name": row, "cells": int(cells)})
+    return rows
+
+
+def checked_pixel_names(names):
+    """Names of rows or kinds of row from the page, as a list without repeats; refused if not names."""
+    if isinstance(names, str):
+        names = [names]
+    if not isinstance(names, (list, tuple)) or len(names) > 64:
+        raise Problem("Rows of pixels are given by name.")
+    found = []
+    for name in names:
+        if not isinstance(name, str) or not name.strip() or len(name) > 80 or "," in name or any(ord(character) < 32 for character in name):
+            raise Problem("Rows of pixels are given by name.")
+        if name.strip().casefold() not in (other.casefold() for other in found):
+            found.append(name.strip())
+    return found
+
+
 def type_words(text):
     """The words of a fixture's name for telling like from like: lower case, letters and figures
     apart ("MH6" and "MH 6" are the same two words), without the words that say nothing."""
@@ -4393,7 +4631,7 @@ STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js",
 UNDOABLE = {
     "/api/edits/discard": "Discard Edits", "/api/show/add": "Add Fixtures", "/api/show/set": "Edit Fixtures",
     "/api/types/remove": "Remove Fixture Type", "/api/types/set": "Replace Fixture Type", "/api/types/clear": "Revert Fixture Type",
-    "/api/types/moves": "Fixture Type Movement", "/api/types/curve": "Dimmer Curve", "/api/types/share": "Replace Fixture Type", "/api/types/all": "Auto-Match Fixture Types",
+    "/api/types/moves": "Fixture Type Movement", "/api/types/curve": "Dimmer Curve", "/api/types/pixels": "Pixel Order", "/api/types/share": "Replace Fixture Type", "/api/types/all": "Auto-Match Fixture Types",
     "/api/builder/build": "Build Fixture Type",
     "/api/screen/stream": "Rename NDI Stream", "/api/group/add": "Add Group", "/api/group/set": "Change Group", "/api/group/remove": "Remove Group",
     "/api/piece/add": "Add Set Piece", "/api/piece/set": "Edit Set Piece", "/api/piece/remove": "Remove Set Piece",
@@ -4425,7 +4663,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _send(self, status, body, content_type="application/json"):
         if not isinstance(body, bytes):
             body = json.dumps(body).encode("utf-8")
+        # A request whose body was not read (refused before it was, or never needed) leaves that body on
+        # the connection, where it would be taken for the start of the next request (2026-11-02: a page
+        # left with an old token after a restart got "Bad request" for its reload). Such a connection ends here.
+        unread = int(self.headers.get("Content-Length") or 0) > 0 and not getattr(self, "_body_read", False)
+        if unread:
+            self.close_connection = True
         self.send_response(status)
+        if unread:
+            self.send_header("Connection", "close")
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
@@ -4453,6 +4699,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         if length > 1 << 20:
             raise Problem("That request is too large.")
+        self._body_read = True
         try:
             body = json.loads(self.rfile.read(length) or b"{}")
         except ValueError:
@@ -4468,6 +4715,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if length > MAX_UPLOAD:
             raise Problem(f"The file is larger than {MAX_UPLOAD >> 30} GB")
         handle, path = tempfile.mkstemp(prefix="drop-", dir=launcher.library)
+        self._body_read = True
         try:
             with os.fdopen(handle, "wb") as out:
                 left = length
@@ -4494,7 +4742,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path == "/api/update":
                 return launcher.update_state(fresh=query.get("fresh", [""])[0] == "1")
             if path == "/api/shows":
-                return {"shows": launcher.shows(), "found": launcher.found_exports()}
+                return {"shows": launcher.shows(), "found": launcher.found_exports(), "removed": launcher.removed_shows()}
             if path == "/api/fixtures":
                 return {"fixtures": launcher.fixtures()}
             if path == "/api/run":
@@ -4615,6 +4863,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return launcher.remove_type(body.get("name"), body.get("type"), bool(body.get("restore")))
         if path == "/api/show/update":
             return launcher.update_show(body.get("name"), body.get("newer"))
+        if path == "/api/shows/rename":
+            return launcher.rename_show(body.get("name"), body.get("new_name"))
+        if path == "/api/shows/duplicate":
+            return launcher.duplicate_show(body.get("name"))
+        if path == "/api/shows/remove":
+            return launcher.remove_show(body.get("name"))
+        if path == "/api/shows/restore":
+            return launcher.restore_show(body.get("id"))
+        if path == "/api/shows/delete":
+            return launcher.delete_removed_show(body.get("id"))
+        if path == "/api/shows/replace":
+            return launcher.replace_show_file(body.get("name"))
+        if path == "/api/shows/reveal":
+            return launcher.reveal_show(body.get("name"))
         if path == "/api/fixtures/update":
             return launcher.update_fixture(body.get("file"))
         if path == "/api/builder/template":
@@ -4627,6 +4889,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return launcher.clear_stand_in(body.get("name"), body.get("type"))
         if path == "/api/types/curve":
             return launcher.set_type_curve(body.get("name"), body.get("type"), body.get("curve"))
+        if path == "/api/types/pixels":
+            return launcher.set_type_pixels(body.get("name"), body.get("type"), body.get("invert") or [], body.get("swap") or [])
         if path == "/api/types/moves":
             return launcher.set_type_moves(body.get("name"), body.get("type"), body.get("invert_pan", False), body.get("invert_tilt", False),
                                            body.get("pan_offset", 0.0), body.get("tilt_offset", 0.0))
@@ -4703,6 +4967,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         raise Problem("Not found.", status=404)
 
     def _handle(self, method):
+        self._body_read = False    # a handler serves one connection's requests in turn
         self.server.last_request = time.time()
         parts = urllib.parse.urlsplit(self.path)
         if not self._allowed():

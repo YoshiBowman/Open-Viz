@@ -64,6 +64,22 @@ bool plain_file_name(std::string_view name) {
     return true;
 }
 
+// A fixture's own pixel order: there if either attribute is, even empty.
+std::optional<PixelOrder> read_pixel_order(const pugi::xml_node& node) {
+    const pugi::xml_attribute inverted = node.attribute("PixelInvert"), swapped = node.attribute("PixelSwap");
+    if (!inverted && !swapped) return std::nullopt;
+    PixelOrder order;
+    order.inverted = parse_pixel_list(inverted.value());
+    order.swapped = parse_pixel_list(swapped.value());
+    return order;
+}
+
+std::string pixel_order_attributes(const PixelOrder& order) {
+    std::string out = " PixelInvert=\"" + escaped(pixel_list(order.inverted)) + "\"";
+    if (!order.swapped.empty()) out += " PixelSwap=\"" + escaped(pixel_list(order.swapped)) + "\"";
+    return out;
+}
+
 }  // namespace
 
 const AddedFixture* ShowEdits::find_added(std::string_view uuid) const {
@@ -266,6 +282,7 @@ ShowEditsResult parse_show_edits(std::string_view xml) {
                 }
             }
         }
+        edit.pixels = read_pixel_order(node);
 
         if (!edit.empty()) result.edits.fixtures.push_back(std::move(edit));
     }
@@ -318,6 +335,7 @@ ShowEditsResult parse_show_edits(std::string_view xml) {
         }
         text::parse_bool(node.attribute("InvertPan").value(), fixture.invert_pan);
         text::parse_bool(node.attribute("InvertTilt").value(), fixture.invert_tilt);
+        fixture.pixels = read_pixel_order(node);
         result.edits.added.push_back(std::move(fixture));
     }
 
@@ -351,6 +369,7 @@ std::string write_show_edits(const ShowEdits& edits) {
         if (edit.invert_pan) out += std::string(" InvertPan=\"") + (*edit.invert_pan ? "true" : "false") + "\"";
         if (edit.invert_tilt) out += std::string(" InvertTilt=\"") + (*edit.invert_tilt ? "true" : "false") + "\"";
         if (edit.gdtf && plain_file_name(*edit.gdtf)) out += " GDTF=\"" + escaped(*edit.gdtf) + "\"";
+        if (edit.pixels) out += pixel_order_attributes(*edit.pixels);
         out += "/>\n";
     }
     for (const AddedFixture& fixture : edits.added) {
@@ -363,6 +382,7 @@ std::string write_show_edits(const ShowEdits& edits) {
         out += " Universe=\"" + std::to_string(fixture.universe) + "\" Address=\"" + std::to_string(fixture.address) + "\"";
         if (fixture.invert_pan) out += " InvertPan=\"true\"";
         if (fixture.invert_tilt) out += " InvertTilt=\"true\"";
+        if (fixture.pixels) out += pixel_order_attributes(*fixture.pixels);
         out += "/>\n";
     }
     for (const std::string& uuid : edits.removed) {

@@ -74,6 +74,7 @@ DECLARE_MULTICAST_DELEGATE_OneParam(FLvShowReadyToEdit, const FBox&);
  *   -LvShot=<file>            save a screenshot, -LvShotAfter=<seconds> in (default 8)
  *   -LvViewSelfTest           press the view keys the way a hand would (through the engine's input), check what they do, then quit
  *   -LvShotQuit               and quit once it is saved
+ *   -LvProjection=orthographic  start with the orthographic camera, two seconds in, for checks and pictures
  *   -LvPanorama=<width>       take a 360-degree picture's six views by itself, -LvPanoramaAfter=<seconds> in (default 10);
  *                             with -LvShotQuit, quit once they are saved. Openviz asks with the word "panorama" and a width
  *   -LvShowDump=<file>        write where every fixture is and how it is patched, for checks
@@ -86,13 +87,15 @@ DECLARE_MULTICAST_DELEGATE_OneParam(FLvShowReadyToEdit, const FBox&);
  *   -LvEditDeleteTest         in the editor: delete the last fixture of the rig file and the last added one, then quit
  *
  * While watching: 1 to 9 go to a stored view, Shift with 1 to 9 stores the present one (kept
- * beside the show), 0 goes back to where the view began, P saves a picture. T, F and L show the
- * rig as a plot does: from above, from the house, and from stage left, flat (seen from so far off
- * through so narrow a lens that nothing leans); there the wheel zooms and W A S D slide the picture.
+ * beside the show), 0 goes back to where the view began, P saves a picture. O switches between a
+ * perspective and an orthographic camera (seen from so far off through so narrow a lens that nothing
+ * leans); there the right mouse button turns the view about its middle, the wheel zooms, and W A S D
+ * and the middle button slide it. T, F and L show the rig as a plot does, orthographic: from above,
+ * from the house, and from stage left.
  *
  *   -LvCommands=<file>        Openviz's word to a visualizer that is open, as JSON {"serial", "command", "value"}: looked at
  *                             several times a second and done when the serial changes. "view" with "1" to "9", "0", "top",
- *                             "front" or "side"; "store" with "1" to "9"; "picture" with "" (as on screen) or "3840x2160";
+ *                             "front" or "side"; "store" with "1" to "9"; "projection" with "orthographic", "perspective" or "toggle"; "picture" with "" (as on screen) or "3840x2160";
  *                             "panorama" with the stitched picture's width ("8192"): six views, logged "panorama: views saved";
  *                             "record" with "start" or "stop": a video of the window, into -LvVideos.
  *   -LvVideos=<folder>        where videos recorded while watching go
@@ -162,8 +165,20 @@ private:
 	void FollowPictureFile(UWorld& World);
 	void FollowCommands();
 	void PlanView(const FString& Which);
-	void LeavePlanView();
+	/** "orthographic", "perspective" or "toggle": the O key, Openviz's command "projection". */
+	void SetProjection(const FString& Which);
+	/** Back to the perspective camera, framed as the orthographic view was at the stage's middle. */
+	void LeaveOrtho();
 	FBox StageBounds() const;
+	/** The middle of what is on stage, the floor under it included: what views are framed on. */
+	FVector ViewCentre() const;
+	/** The orthographic view framed as a perspective view from `From` shows the stage's middle, and back. */
+	void OrthoFromView(const FVector& From, const FRotator& Turn, FVector& OutPivot, double& OutWidth) const;
+	FVector ViewFromOrtho() const;
+	void PlaceOrtho();
+	/** The haze and the engine's reach set for the camera's distance (LvStage::SetViewRange), or put back. */
+	void SetOrthoRange(bool bOn);
+	void UpdateOrthoCamera(APlayerController& Controller, APawn& Pawn);
 	void SpawnPieces(UWorld& World);
 	void FollowPiecesFile(UWorld& World);
 	// PosiStageNet (-LvPsnPort): what Openviz's receiver passes on, on this computer's own address, of
@@ -189,6 +204,7 @@ private:
 	TSharedPtr<FLvLightMeter> Meter;
 	double NextMeterSay = 0.0;
 	bool bMeterOnStart = false;      // -LvMeter=1: on once the stage has settled
+	bool bOrthoOnStart = false;      // -LvProjection=orthographic: likewise
 	void SetMeter(const FString& How);
 	void FollowMeter();
 	class FSocket* PsnSocket = nullptr;
@@ -280,9 +296,34 @@ private:
 	FDateTime CommandsStamp;
 	int64 CommandSerial = -1;
 	double NextCommandsLook = 0.0;
-	bool bPlan = false;              // one of the flat views: from above, from the house, from stage left
-	float PlanFov = 10.0f;
-	double PlanDistance = 30000.0;
+	// Orthographic (2026-10-28): not the engine's orthographic camera, whose parallel rays the beam shader
+	// does not know, but the ordinary one far back along the view through a lens so narrow that nothing
+	// leans: framed on a middle (OrthoPivot), looking OrthoTurn, OrthoWidth across. The flat views are
+	// orthographic views from set directions; bOrthoChosen says the O key (or Openviz) asked for it, so
+	// that a stored view is gone to orthographically, while a flat view taken from a perspective view
+	// gives way to perspective again.
+	bool bOrtho = false;
+	bool bOrthoChosen = false;
+	FVector OrthoPivot = FVector::ZeroVector;
+	FRotator OrthoTurn = FRotator::ZeroRotator;
+	double OrthoWidth = 2000.0;
+	float PerspectiveFov = 90.0f;
+	bool bOrthoGliding = false;
+	FVector OrthoGlideFrom = FVector::ZeroVector;
+	FVector OrthoGlideTo = FVector::ZeroVector;
+	FQuat OrthoGlideFromTurn = FQuat::Identity;
+	FQuat OrthoGlideToTurn = FQuat::Identity;
+	double OrthoGlideFromWidth = 2000.0;
+	double OrthoGlideToWidth = 2000.0;
+	float OrthoNear = 0.0f;          // the view range last set for it
+	float OrthoFar = 0.0f;
+	float NearClipBefore = 10.0f;    // the engine's near clipping plane while perspective
+	bool bNearClipSaved = false;
+	// The perspective view the orthographic one was made from, given back as it was if the
+	// orthographic view has not been moved since (it may have been levelled on the way in).
+	FVector PerspectiveFrom = FVector::ZeroVector;
+	FRotator PerspectiveTurn = FRotator::ZeroRotator;
+	bool bOrthoMoved = true;
 	FString PictureFile;             // Openviz's picture settings, taken up while the show is open
 	FDateTime PictureStamp;
 	float ExposureNow = -8.0f;

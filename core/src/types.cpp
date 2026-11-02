@@ -1,5 +1,6 @@
 #include "vizcore/types.h"
 
+#include <algorithm>
 #include <cmath>
 #include <utility>
 
@@ -180,6 +181,54 @@ bool invert(const Transform& transform, Transform& out) {
     }
     out = result;
     return true;
+}
+
+bool PixelOrder::inverts(std::string_view row) const {
+    for (const std::string& name : inverted) {
+        if (text::iequals(name, row)) return true;
+    }
+    return false;
+}
+
+bool PixelOrder::swaps(std::string_view kind) const {
+    for (const std::string& name : swapped) {
+        if (text::iequals(name, kind)) return true;
+    }
+    return false;
+}
+
+bool PixelOrder::operator==(const PixelOrder& other) const {
+    auto same = [](const std::vector<std::string>& a, const std::vector<std::string>& b) {
+        for (const std::string& name : a) {
+            if (std::none_of(b.begin(), b.end(), [&name](const std::string& other) { return text::iequals(name, other); })) return false;
+        }
+        for (const std::string& name : b) {
+            if (std::none_of(a.begin(), a.end(), [&name](const std::string& other) { return text::iequals(name, other); })) return false;
+        }
+        return true;
+    };
+    return same(inverted, other.inverted) && same(swapped, other.swapped);
+}
+
+std::string pixel_list(const std::vector<std::string>& names) {
+    std::string out;
+    for (const std::string& name : names) {
+        if (name.empty()) continue;
+        if (!out.empty()) out += ',';
+        out += name;
+    }
+    return out;
+}
+
+std::vector<std::string> parse_pixel_list(std::string_view text) {
+    std::vector<std::string> names;
+    for (std::string_view part : text::split(text, ',')) {
+        part = text::trim(part);
+        if (part.empty()) continue;
+        if (std::any_of(names.begin(), names.end(), [part](const std::string& name) { return text::iequals(name, part); })) continue;
+        names.emplace_back(part);
+    }
+    return names;
 }
 
 }  // namespace viz

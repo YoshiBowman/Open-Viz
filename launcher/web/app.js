@@ -60,6 +60,7 @@ const ICONS = {
   camera: [["path", { d: "M4 8h3l2-3h6l2 3h3v11H4z" }], ["circle", { cx: 12, cy: 13, r: 3.5 }]],
   export: [["path", { d: "M14 4h6v6M20 4l-9 9" }], ["path", { d: "M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" }]],
   trash: [["path", { d: "M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3" }]],
+  copy: [["rect", { x: 8, y: 8, width: 12, height: 12, rx: 2 }], ["path", { d: "M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3" }]],
 };
 function icon(name) {
   const ns = "http://www.w3.org/2000/svg";
@@ -243,7 +244,7 @@ function menuButton(label, items, options = {}) {
   const escape = (event) => { if (event.key === "Escape") { close(); button.focus(); } };
   button.addEventListener("click", () => {
     if (menu) return close();
-    menu = el("div", { class: "menu", role: "menu" }, items.filter(Boolean).map((item) => item === "-" ? el("hr") :
+    menu = el("div", { class: options.wide ? "menu wide" : "menu", role: "menu" }, items.filter(Boolean).map((item) => item === "-" ? el("hr") :
       el("button", { role: "menuitem", class: item.danger ? "danger" : "", disabled: !!item.disabled, title: item.title || "",
         onclick: (event) => { close(); item.run(event); } }, item.icon ? icon(item.icon) : null,
         el("span", {}, item.label, item.hint ? el("span", { class: "hint" }, item.hint) : null))));
@@ -251,6 +252,9 @@ function menuButton(label, items, options = {}) {
     // Opens toward the side with room: under the button's right edge, or its left edge near the page's left.
     const area = (wrap.closest("main") || document.body).getBoundingClientRect();
     if (menu.getBoundingClientRect().left < area.left + 8) { menu.style.right = "auto"; menu.style.left = "0"; }
+    // And upward when there is more room above than below and it would not fit below.
+    const placed = menu.getBoundingClientRect(), under = wrap.getBoundingClientRect();
+    if (placed.bottom > window.innerHeight - 8 && under.top > window.innerHeight - under.bottom) { menu.style.top = "auto"; menu.style.bottom = "calc(100% + 6px)"; }
     button.setAttribute("aria-expanded", "true");
     document.addEventListener("mousedown", outside, true);
     document.addEventListener("keydown", escape, true);
@@ -340,8 +344,11 @@ function showCard(row) {
   if (!badges.length && !row.error && !row.unchecked && !issues.length) badges.push(el("span", { class: "badge good" }, "Ready"));
   const card = el("div", { class: "show-card", tabindex: "0", role: "button", "aria-label": `Open ${bare(row.name)}`,
     onclick: open, onkeydown: (event) => { if ((event.key === "Enter" || event.key === " ") && event.target === card) { event.preventDefault(); open(); } } },
-    el("div", {}, el("div", { class: "title" }, bare(row.name)),
-      el("div", { class: "meta" }, row.error ? el("span", { class: "bad" }, `Cannot be read: ${row.error}`) : row.unchecked ? "Not checked: the core is not built" : `MVR · ${size(row.size)}`)),
+    el("div", { class: "head" },
+      el("div", {}, el("div", { class: "title" }, bare(row.name)),
+        el("div", { class: "meta" }, row.error ? el("span", { class: "bad" }, `Cannot be read: ${row.error}`) : row.unchecked ? "Not checked: the core is not built" : `MVR · ${size(row.size)}`)),
+      // The show's options; a click on them is not a click on the card.
+      el("span", { onclick: (event) => event.stopPropagation(), onkeydown: (event) => event.stopPropagation() }, showMenu(row, false))),
     stats.length ? el("div", { class: "stats" }, stats.map(([value, label]) => el("div", { class: "stat" }, el("b", {}, value.toLocaleString()), el("span", {}, label)))) : null,
     el("div", { class: "badges" }, badges),
     el("div", { class: "foot" }, el("button", { class: "subtle", onclick: (event) => { event.stopPropagation(); open(); } }, "Open"), watchButton(row)));
@@ -394,7 +401,8 @@ async function drawShowsPage() {
     setupNotice(), drop, how, found, offered,
     el("h2", {}, answer.shows.length ? `${plural(answer.shows.length, "Show")}` : "Shows"),
     answer.shows.length ? el("div", { class: "shows" }, answer.shows.map(showCard))
-      : el("div", { class: "empty" }, el("b", {}, "No shows yet"), "Drop an MVR file above, or import one from your console's export folder."));
+      : el("div", { class: "empty" }, el("b", {}, "No shows yet"), "Drop an MVR file above, or import one from your console's export folder."),
+    removedShows(answer.removed));
 }
 
 // What to say about a file that was just taken in; and, if a show of that name was here already,
@@ -491,14 +499,7 @@ function showTop(row, tab) {
   const undo = el("button", { class: "subtle icon-only", disabled: !row.undo, title: row.undo ? `Undo ${row.undo}` : "Nothing to undo", "aria-label": row.undo ? `Undo ${row.undo}` : "Undo", onclick: step("undo") }, icon("undo"));
   const redo = el("button", { class: "subtle icon-only", disabled: !row.redo, title: row.redo ? `Redo ${row.redo}` : "Nothing to redo", "aria-label": row.redo ? `Redo ${row.redo}` : "Redo", onclick: step("redo") }, icon("redo"));
   const blocked = ready() || (row.error ? "This file cannot be opened." : "");
-  const more = menuButton(icon("more"), [
-    { label: "Export MVR", hint: "A new MVR with your edits and set pieces written in", icon: "export", disabled: !!row.error, run: () => exportShow(row) },
-    { label: "Save Package", hint: "One file with the show, its fixture types and screen media, for another computer", icon: "download", disabled: !!row.error, run: () => packageShow(row) },
-    xchange && xchange.running ? { label: `Send to MVR-xchange Group “${xchange.group}”`, hint: "Offers the show, with your edits, to the group", icon: "network", run: () => sendShow(row) } : null,
-    "-",
-    { label: "Show in " + fileManager(), icon: "folder", run: () => reveal("shows") },
-    row.edited ? { label: "Discard All Edits…", hint: `${plural(row.edited, "fixture")} back to how the MVR describes them`, icon: "trash", danger: true, run: () => discardEdits(row) } : null,
-  ], { class: "icon-only", title: "More actions" });
+  const more = showMenu(row, true);
   const issues = showIssues(row).map((issue) => notice(issue.text, issue.kind, issue.tab ? [" ", el("button", { class: "link", onclick: () => {
     if (issue.filter) (patchKept[row.name] = patchKept[row.name] || newPatchKept()).filter = issue.filter;
     go("show", { tab: issue.tab });
@@ -542,6 +543,119 @@ async function packageShow(row) {
     pageNotice().replaceChildren(notice(`Saved ${answer.file} (${size(answer.size)}) with ${extra}. Drop it on Openviz on another computer to open the show there. ` +
       (answer.missing.length ? `Not in your library, so not included: ${answer.missing.join(", ")}. ` : ""), answer.missing.length ? "" : "ok", revealButton("exports")));
   } catch (error) { pageNotice().replaceChildren(notice(error.message, "error")); }
+}
+
+// A show's options, on its card on the Shows page (`onPage` false) and in its own page's header.
+function showMenu(row, onPage) {
+  const blocked = ready() || (row.error ? "This file cannot be opened." : "");
+  return menuButton(icon("more"), [
+    onPage ? null : { label: "Open in Unreal Editor", icon: "box", disabled: !!blocked, title: blocked, run: () => openInEditor(row) },
+    onPage ? null : "-",
+    { label: "Rename…", icon: "edit", run: () => renameShowDialog(row) },
+    { label: "Duplicate", hint: "A copy with everything done to it", icon: "copy", run: () => duplicateShow(row) },
+    { label: "Replace MVR…", hint: "A newer export in its place, keeping your edits", icon: "upload", run: () => replaceShowFile(row) },
+    "-",
+    { label: "Export MVR", hint: "With your edits and set pieces written in", icon: "export", disabled: !!row.error, run: () => exportShow(row) },
+    { label: "Save Package", hint: "The show, its fixture types and media in one file", icon: "download", disabled: !!row.error, run: () => packageShow(row) },
+    xchange && xchange.running ? { label: `Send to MVR-xchange Group “${xchange.group}”`, hint: "Offers it, with your edits, to the group", icon: "network", run: () => sendShow(row) } : null,
+    { label: `Show in ${fileManager()}`, icon: "folder", run: () => api("/api/shows/reveal", { json: { name: row.name } }).catch((error) => pageNotice().replaceChildren(notice(error.message, "error"))) },
+    "-",
+    row.edited ? { label: "Discard All Edits…", hint: `${plural(row.edited, "fixture")} back to how the MVR describes them`, icon: "trash", danger: true, run: () => discardEdits(row) } : null,
+    { label: "Remove Show…", hint: "Can be restored from Removed Shows", icon: "trash", danger: true, run: () => removeShowDialog(row) },
+  ], { class: onPage ? "icon-only" : "subtle icon-only small", title: "Show options", wide: true });
+}
+
+async function openInEditor(row) {
+  try {
+    renderRun(await api("/api/launch", { json: { kind: "show", name: row.name, editor: true } }));
+    pollRun();
+  } catch (error) { pageNotice().replaceChildren(notice(error.message, "error")); }
+}
+
+function renameShowDialog(row) {
+  dialog("Rename Show", (close) => {
+    const said = el("div");
+    const named = el("input", { type: "text", class: "wide", value: bare(row.name), "aria-label": "Show name", autocomplete: "off", spellcheck: "false" });
+    const rename = el("button", { class: "primary" }, "Rename");
+    const run = busy(rename, async () => {
+      const answer = await api("/api/shows/rename", { json: { name: row.name, new_name: named.value } });
+      close();
+      if (route.view === "show" && route.show === row.name) go("show", { show: answer.name, tab: route.tab });
+      else loadShows();
+    }, said);
+    rename.addEventListener("click", run);
+    named.addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); rename.click(); } });
+    setTimeout(() => { named.focus(); named.select(); }, 0);
+    return [[el("p", { class: "muted" }, "The MVR and everything Openviz keeps beside it (edits, fixture types, set pieces, screens, views, paperwork and undo history) take the new name."),
+      el("label", { class: "field" }, el("span", {}, "Name"), named), said], [el("button", { onclick: close }, "Cancel"), rename]];
+  });
+}
+
+async function duplicateShow(row) {
+  try {
+    const answer = await api("/api/shows/duplicate", { json: { name: row.name } });
+    pageNotice().replaceChildren(notice(`${bare(row.name)} was copied as ${bare(answer.name)}, with its edits, fixture types, set pieces, screens and views. `, "ok",
+      el("button", { class: "link", onclick: () => go("show", { show: answer.name, tab: "patch" }) }, `Open ${bare(answer.name)}`)));
+    loadShows();
+  } catch (error) { pageNotice().replaceChildren(notice(error.message, "error")); }
+}
+
+async function replaceShowFile(row) {
+  try {
+    const done = await api("/api/shows/replace", { json: { name: row.name } });
+    if (!done.chosen) return;
+    const words = [`${bare(done.name)} now uses the newer file: ${plural(done.fixtures, "fixture")}`];
+    if (done.added) words.push(`${done.added} new`);
+    if (done.gone) words.push(`${done.gone} removed`);
+    let kept = `. Edits to ${plural(done.changes_kept, "fixture")} were kept`;
+    if (done.changes_lost) kept += `; ${done.changes_lost} belonged to fixtures no longer in the file`;
+    pageNotice().replaceChildren(notice(`${words.join(", ")}${done.changes_kept || done.changes_lost ? kept : ""}. The previous file was kept as ${done.kept_as}.`, "ok"));
+    loadShows();
+  } catch (error) { pageNotice().replaceChildren(notice(error.message, "error")); }
+}
+
+function removeShowDialog(row) {
+  dialog("Remove Show?", (close) => {
+    const said = el("div");
+    const remove = el("button", { class: "primary" }, "Remove Show");
+    remove.addEventListener("click", busy(remove, async () => {
+      await api("/api/shows/remove", { json: { name: row.name } });
+      close();
+      if (route.view === "show" && route.show === row.name) go("shows");
+      pageNotice().replaceChildren(notice(`${bare(row.name)} was removed. It is under Removed Shows at the foot of this page until you delete it there.`, "ok"));
+      loadShows();
+    }, said));
+    return [[el("p", { class: "muted" }, `${bare(row.name)} leaves the list, with its edits, set pieces, screens, views and undo history. Nothing is deleted yet: Removed Shows, at the foot of the Shows page, restores it.`), said],
+      [el("button", { onclick: close }, "Cancel"), remove]];
+  });
+}
+
+// The shows taken off the list, at the foot of the Shows page: each can be restored, or deleted for good.
+let removedOpen = false;    // the list stays open, once opened, while the page is drawn again
+function removedShows(rows) {
+  if (!rows || !rows.length) return null;
+  const restore = (row) => busy(null, async () => {
+    const answer = await api("/api/shows/restore", { json: { id: row.id } });
+    pageNotice().replaceChildren(notice(answer.renamed ? `${bare(row.name)} is back as ${bare(answer.name)}, as a show of its name is here now.` : `${bare(row.name)} is back.`, "ok"));
+    loadShows();
+  });
+  const destroy = (row) => dialog("Delete Show for Good?", (close) => {
+    const said = el("div");
+    const confirm = el("button", { class: "danger" }, icon("trash"), "Delete");
+    confirm.addEventListener("click", busy(confirm, async () => {
+      await api("/api/shows/delete", { json: { id: row.id } });
+      close();
+      loadShows();
+    }, said));
+    return [[el("p", { class: "muted" }, `${bare(row.name)}, with everything kept beside it, is deleted from this computer. This cannot be undone.`), said],
+      [el("button", { onclick: close }, "Cancel"), confirm]];
+  });
+  return el("details", { class: "how", open: removedOpen, ontoggle: (event) => { removedOpen = event.currentTarget.open; } }, el("summary", {}, `Removed Shows (${rows.length})`),
+    el("div", { class: "list" }, rows.map((row) => el("div", { class: "row-item" },
+      el("div", { class: "body" }, el("div", { class: "title" }, bare(row.name)),
+        el("div", { class: "meta" }, `Removed ${new Date(row.removed * 1000).toLocaleString()} · ${size(row.size)}`)),
+      el("div", { class: "actions" }, el("button", { onclick: restore(row) }, "Restore"),
+        el("button", { class: "subtle danger", onclick: () => destroy(row) }, icon("trash"), "Delete…"))))));
 }
 
 async function sendShow(row) {
@@ -887,7 +1001,7 @@ function fixtureInspector(detail, chosen, kept) {
   const spin = el("button", { title: "Rotates each fixture 180° about its own vertical axis; a moving head then tilts the other way" }, "Rotate 180°");
   spin.addEventListener("click", busy(spin, () => send({ spin: 180 }, `${one ? title : plural(live.length, "fixture")} rotated 180°.`), said));
   const changed = live.filter((row) => row.notes.some((note) => CHANGED.includes(note)) && !row.notes.includes("added"));
-  const reset = !changed.length ? null : el("button", { title: "Position, patch, mode, name, inversion and fixture type as the MVR has them" }, "Reset to MVR");
+  const reset = !changed.length ? null : el("button", { title: "Position, patch, mode, name, inversion, fixture type and pixel order as the MVR and the fixture type have them" }, "Reset to MVR");
   if (reset) reset.addEventListener("click", busy(reset, () => send({ reset: "all" }, `${plural(changed.length, "fixture")} reset to the MVR.`, changed), said));
   // Removing fixtures, or restoring those of the MVR. A fixture added in Openviz is deleted when removed.
   const gone = chosen.filter((row) => row.notes.includes("removed"));
@@ -971,6 +1085,42 @@ function fixtureInspector(detail, chosen, kept) {
         el("p", { class: "help" }, many ? "Spaced evenly along it, at its height." : "At its middle, at its height."));
     }).catch(() => null);
   }
+  // How their pixels are ordered, as each fixture's own menu would be set: applied at once, kept for these fixtures alone.
+  const rowed = live.filter((row) => row.pixels && row.pixels.rows.length);
+  let pixelBlock = null;
+  if (rowed.length && rowed.length === live.length) {
+    const same = (a, b) => a.toLowerCase() === b.toLowerCase();
+    const rows = rowed[0].pixels.rows.filter((row) => rowed.every((other) => other.pixels.rows.some((theirs) => theirs.name === row.name)));
+    const swaps = rowed[0].pixels.swaps.filter((kind) => rowed.every((other) => other.pixels.swaps.includes(kind)));
+    const count = (key, name) => rowed.filter((row) => row.pixels[key].some((other) => same(other, name))).length;
+    const names = rows.map((row) => row.name);
+    const order = { invert: names.filter((name) => count("invert", name) === rowed.length), swap: swaps.filter((kind) => count("swap", kind) === rowed.length) };
+    const mixed = { invert: names.filter((name) => count("invert", name) % rowed.length), swap: swaps.filter((kind) => count("swap", kind) % rowed.length) };
+    const own = rowed.filter((row) => row.pixels.own);
+    const what = one ? title : plural(rowed.length, "fixture");
+    const controls = !rows.length ? [] : pixelOrderControls(rows, swaps, order, (next) => {
+      // Only what this click changed, on top of what each fixture has.
+      const gained = (from, to) => to.filter((name) => !from.some((other) => same(other, name)));
+      const changes = {};
+      for (const [key, list] of [["pixelinvert", gained(order.invert, next.invert)], ["pixelnormal", gained(next.invert, order.invert)],
+        ["pixelswap", gained(order.swap, next.swap)], ["pixelunswap", gained(next.swap, order.swap)]]) {
+        if (list.length) changes[key] = list;
+      }
+      const told = [].concat((changes.pixelinvert || []).map((row) => `${row} inverted`), (changes.pixelnormal || []).map((row) => `${row} no longer inverted`),
+        (changes.pixelswap || []).map((kind) => `${kind} rows swapped`), (changes.pixelunswap || []).map((kind) => `${kind} rows no longer swapped`));
+      if (told.length) send(changes, `${what}: ${told.join(", ")}.`, rowed).catch((error) => said.replaceChildren(notice(error.message, "error")));
+    }, mixed);
+    const typeOrder = !own.length ? null : el("button", { class: "small", title: "Each fixture's pixel order as set for its fixture type under Fixture Types" }, "Use Type's Order");
+    if (typeOrder) typeOrder.addEventListener("click", busy(typeOrder, () => send({ reset: "pixels" }, `${plural(own.length, "fixture")} now ${own.length === 1 ? "follows its" : "follow their"} fixture type's pixel order.`, own), said));
+    if (controls.length) {
+      pixelBlock = [el("h4", {}, "Pixel Order"), el("div", { class: "stack tight" }, controls.map((group) => el("div", { class: "fields tight" }, group))),
+        el("p", { class: "help" }, (own.length === rowed.length ? (one ? "Set for this fixture alone, as on its own menu. " : "Set for these fixtures alone, as on their own menus. ")
+          : own.length ? `${plural(own.length, "fixture")} of these ${own.length === 1 ? "has its" : "have their"} own setting; the rest follow their fixture type. `
+          : `As set for the fixture type under Fixture Types; a change here is kept for ${one ? "this fixture" : "these fixtures"} alone. `) +
+          "For fixtures hung the other way round, or in pairs: the console addresses the pixels as always, and each fixture shows them where its setting puts them.",
+          typeOrder ? " " : null, typeOrder)];
+    }
+  }
   const loose = live.length && live.every((row) => row.notes.includes("unplaced"));
   return el("div", {},
     el("div", { class: "card-head" }, el("div", {}, el("h3", {}, title), many ? el("div", { class: "sub" }, "Empty fields leave each fixture unchanged.") : null),
@@ -997,6 +1147,7 @@ function fixtureInspector(detail, chosen, kept) {
             "0, 0, 0 is the rig's origin, usually centre stage on the floor." + (still.length < live.length ? ` ${plural(live.length - still.length, "moving head")} ${live.length - still.length === 1 ? "is" : "are"} left as ${live.length - still.length === 1 ? "it is" : "they are"}: the console aims them.` : ""))] : null,
         pan || tilt ? [el("h4", {}, "Pan and Tilt"), el("div", { class: "grid2" }, pan ? field("Pan", pan) : null, tilt ? field("Tilt", tilt) : null),
           el("p", { class: "help" }, "For a fixture hung the other way round. If a whole fixture type moves the wrong way, correct it under Fixture Types.")] : null,
+        pixelBlock,
         loose ? el("p", { class: "help" }, many ? "These fixtures have no position yet. Give the first its X, Y and Z and a spacing (0.5 in X for a row half a metre apart); they appear once applied."
           : "This fixture has no position yet. Give it X, Y and Z; it appears once applied.") : null,
         hang],
@@ -1246,6 +1397,9 @@ function typesPanel(name) {
       curveBox.addEventListener("change", () => act("/api/types/curve", { type: entry.spec, curve: curveBox.value },
         () => `${typeName(entry.name)}: dimmer curve ${CURVES.find(([value]) => value === curveBox.value)[1]}.`, entry.spec));
       moves.push(el("label", { class: "check small-text" }, "Dimmer curve", curveBox));
+      // How its pixels are ordered, as the fixtures' own menus are set: for every fixture of the type that has no setting of its own.
+      const order = entry.pixel_rows.length ? pixelOrderControls(entry.pixel_rows, entry.pixel_swaps, { invert: entry.pixel_invert, swap: entry.pixel_swap },
+        (next) => act("/api/types/pixels", { type: entry.spec, invert: next.invert, swap: next.swap }, () => `${typeName(entry.name)}: ${pixelOrderSaid(next)}.`, entry.spec)) : null;
       // A type the MVR describes can be replaced too: a console's generic dimmer by a PAR or a profile, say.
       const replaceToo = !entry.bare && !entry.standin && !kept.open[entry.spec] ? el("button", { class: "small subtle",
         title: "Replace this fixture type with one from your library, from GDTF Share or built in the Fixture Builder",
@@ -1254,6 +1408,7 @@ function typesPanel(name) {
         el("button", { class: "small subtle", title: "Excludes every fixture of this type from the visualizer, the plot and the patch. The MVR keeps them; Restore brings them back.",
           onclick: () => act("/api/types/remove", { type: entry.spec }, (next) => `${typeName(entry.name)}: ${plural(next.count, "fixture")} removed from the show.`, entry.spec) },
           entry.fixtures === 1 ? "Remove from Show" : `Remove All ${entry.fixtures} from Show`)));
+      if (order) lines.push(el("div", { class: "fields tight" }, el("span", { class: "small-text muted" }, "Pixel order"), order.flat()));
       // What came of the last click on this type, and the sign-in a download may be waiting for: here, where the click was.
       if (asking && asking.spec === entry.spec) lines.push(signIn(entry));
       if (notes[entry.spec]) lines.push(notes[entry.spec]);
@@ -1278,10 +1433,68 @@ function typesPanel(name) {
         card("Removed from Show", "", gone)),
       el("p", { class: "help" }, "A file matches when it has a mode with the same channel count as each mode in use; check the channel order on first use. " +
         "Manufacturers' files and console profiles sometimes disagree on which side of a moving head is the front: if a type points backwards, invert tilt; if it then pans the wrong way, invert pan too; if it is a fixed angle off, set an offset. " +
+        "Pixel order is set as on the fixtures' own menus (on a Color STRIKE M, Pixel Invert and LED Array Swap): here for every fixture of a type, or for single fixtures in the Patch tab; what the console sets on a fixture's control channel is followed as well. " +
         "A show that is open in the visualizer picks up every change immediately."));
   };
   gather(api(`/api/show/types?name=${encodeURIComponent(name)}`)).then(draw).catch((error) => put(panel, notice(error.message, "error")));
   return panel;
+}
+
+// ----------------------------------------------------------------------------- pixel order
+
+// How a fixture made of rows of pixels orders them, as its own menu can be set: rows that run end
+// to end the other way, and the rows of one kind trading places. `rows` are [{ name, cells }] as the
+// core names them ("Plate 1", or the kind alone where it has one row), `swaps` the kinds whose rows
+// can trade places, `order` { invert, swap } as it stands; `mixed` (several fixtures) the names on
+// which they differ. A kind of one or two rows offers each row; one of more rows offers them all at
+// once, as a panel's menu flips the whole picture. `change(next)` gets the order wanted. The
+// controls come kind by kind, a list for each.
+function pixelOrderControls(rows, swaps, order, change, mixed = { invert: [], swap: [] }) {
+  const has = (list, name) => list.some((item) => item.toLowerCase() === name.toLowerCase());
+  const kinds = [];
+  for (const row of rows) {
+    const kind = row.name.replace(/ \d+$/, "");
+    let entry = kinds.find((other) => other.kind === kind);
+    if (!entry) kinds.push(entry = { kind, rows: [] });
+    entry.rows.push(row);
+  }
+  const box = (checked, indeterminate, label, title, flip) => {
+    const input = el("input", { type: "checkbox", checked });
+    input.indeterminate = indeterminate;
+    input.addEventListener("change", () => flip(input.checked));
+    return el("label", { class: "check small-text", title }, input, label);
+  };
+  const next = (invert, swap) => change({ invert, swap });
+  const groups = [];
+  for (const { kind, rows: own } of kinds) {
+    const controls = [];
+    groups.push(controls);
+    const cells = (row) => `${row.cells} ${row.cells === 1 ? "cell" : "cells"}`;
+    if (own.length <= 2) {
+      for (const row of own) {
+        controls.push(box(has(order.invert, row.name), has(mixed.invert, row.name), `Invert ${row.name}`,
+          `${row.name} (${cells(row)}) runs end to end the other way, as the fixture's Pixel Invert setting does`,
+          (on) => next(on ? order.invert.filter((name) => !has([row.name], name)).concat(row.name) : order.invert.filter((name) => !has([row.name], name)), order.swap)));
+      }
+    } else {
+      const inverted = own.filter((row) => has(order.invert, row.name)).length;
+      controls.push(box(inverted === own.length, (inverted > 0 && inverted < own.length) || own.some((row) => has(mixed.invert, row.name)), `Invert ${kind} rows`,
+        `Every ${kind} row (${own.length} of ${cells(own[0])}) runs end to end the other way: the picture flips left to right`,
+        (on) => next(order.invert.filter((name) => !own.some((row) => has([row.name], name))).concat(on ? own.map((row) => row.name) : []), order.swap)));
+    }
+    if (has(swaps, kind)) {
+      controls.push(box(has(order.swap, kind), has(mixed.swap, kind), own.length === 2 ? `Swap ${own[0].name} and ${own[1].name.replace(/^.* /, "")}` : `Reverse ${kind} row order`,
+        own.length === 2 ? "The two rows trade places, as the fixture's LED Array Swap setting does" : "The rows trade places, first with last: the picture flips top to bottom",
+        (on) => next(order.invert, on ? order.swap.filter((name) => !has([kind], name)).concat(kind) : order.swap.filter((name) => !has([kind], name)))));
+    }
+  }
+  return groups;
+}
+
+// "Plate 1 inverted, Plate rows swapped", or how it is without a setting.
+function pixelOrderSaid(order) {
+  const said = order.invert.map((row) => `${row} inverted`).concat(order.swap.map((kind) => `${kind} rows swapped`));
+  return said.length ? said.join(", ") : "pixels in the order the console addresses them";
 }
 
 // ----------------------------------------------------------------------------- fixture builder
@@ -3437,7 +3650,7 @@ function renderRun(run) {
     lines.push(el("div", { class: round.error ? "note" : "" }, round.state === "stitching" ? "Making the 360° picture…" : round.error || `360° picture saved: ${round.file}.`,
       round.state === "stitching" ? null : [" ", revealButton("pictures", "Show Pictures")]));
   }
-  if (run.running && !run.editor && !run.rendering && run.lines.length) lines.push(el("div", { class: "faint" }, "W A S D move · Q/E down/up · Shift faster · 1–9 recall a view, hold to store · 0 start · P picture · T, F, L plan, front and side views."));
+  if (run.running && !run.editor && !run.rendering && run.lines.length) lines.push(el("div", { class: "faint" }, "W A S D move · Q/E down/up · Shift faster · 1–9 recall a view, hold to store · 0 start · P picture · O orthographic or perspective · T, F, L plan, front and side views."));
   if (run.running && run.editor && run.lines.length) lines.push(el("div", { class: "faint" }, "Select a fixture and press W to move or E to rotate it. Universe, address and mode are in the Details panel under Openviz. Edits save automatically."));
   // While watching: the views and pictures the keys give, from here as well.
   let steer = null;
@@ -3457,7 +3670,13 @@ function renderRun(run) {
     steer = el("div", { class: "steer" },
       el("span", { class: "label" }, "Views"), ask("view", "0", "Start"),
       [1, 2, 3, 4, 5, 6, 7, 8, 9].filter((number) => stored.has(number)).map((number) => ask("view", String(number), String(number))), keep,
-      el("span", { class: "label" }, "Ortho"), ask("view", "top", "Plan"), ask("view", "front", "Front"), ask("view", "side", "Side"),
+      el("span", { class: "label" }, "Camera"), el("button", { class: run.orthographic ? "small primary" : "small", "aria-pressed": String(!!run.orthographic),
+        title: "An orthographic camera shows everything to scale, as a drawing does: nothing gets smaller further away. The right mouse button turns the view about its middle, the wheel zooms, W A S D slide. The O key does the same.",
+        onclick: async () => {
+          try { await api("/api/visualizer", { json: { command: "projection", value: run.orthographic ? "perspective" : "orthographic" } }); said.textContent = ""; }
+          catch (error) { said.textContent = ` ${error.message}`; }
+        } }, "Orthographic"),
+      ask("view", "top", "Plan"), ask("view", "front", "Front"), ask("view", "side", "Side"),
       el("span", { class: "label" }, "Picture"), ask("picture", "", "Screen Size"), ask("picture", "3840x2160", "4K"), ask("picture", "7680x4320", "8K"),
       el("span", { title: "A 360-degree picture from where the camera stands, to look round in a photo viewer or a headset" }, ask("panorama", "8192", "360°")),
       el("button", { class: "small subtle", onclick: () => reveal("pictures") }, icon("folder")),

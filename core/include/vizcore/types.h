@@ -109,4 +109,26 @@ VIZCORE_API double dimmer_curve(DimmerCurve curve, double level);
 VIZCORE_API const char* dimmer_curve_name(DimmerCurve curve);
 VIZCORE_API bool parse_dimmer_curve(std::string_view name, DimmerCurve& out);
 
+// How a fixture made of rows of pixels orders them, as its own menu can set it: rows that run
+// end to end the other way, and the rows of one kind trading places (a Color STRIKE M's "Pixel
+// Invert" and "LED Array Swap"). The console addresses its pixels as always; the fixture shows
+// each where the setting puts it. FixtureModel::pixel_rows() says which rows a fixture has: a row
+// is named "<kind> <n>" ("Plate 1"), or by its kind alone where the kind has one row ("Pixel").
+// A swap names the kind. Capitals do not count.
+struct PixelOrder {
+    std::vector<std::string> inverted;    // rows
+    std::vector<std::string> swapped;     // kinds
+
+    bool empty() const { return inverted.empty() && swapped.empty(); }
+    VIZCORE_API bool inverts(std::string_view row) const;
+    VIZCORE_API bool swaps(std::string_view kind) const;
+    // The same rows and kinds, in whatever order they are listed.
+    VIZCORE_API bool operator==(const PixelOrder& other) const;
+    bool operator!=(const PixelOrder& other) const { return !(*this == other); }
+};
+// "Plate 1,Beam 2", as the show's files write a list of rows or kinds; and back, trimmed, without
+// empty names or one name twice.
+VIZCORE_API std::string pixel_list(const std::vector<std::string>& names);
+VIZCORE_API std::vector<std::string> parse_pixel_list(std::string_view text);
+
 }  // namespace viz

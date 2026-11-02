@@ -237,6 +237,54 @@ struct BeamCluster {
     double radius = 0.0;          // metres: of the circle about the cluster's middle that holds every member's lens
 };
 
+// A row of pixels: cells of one kind side by side in a straight line, as a batten's cells are, or
+// the plates and tubes of a strobe. Cells are of one kind when they are the same part repeated
+// (GeometryReferences to one geometry, or beams with one model). A kind's cells make rows when
+// they stand in lines of equal length whose cells line up across the lines; rings and staggered
+// patterns are not rows. Rows run across the fixture's face (along its X) where they could run
+// either way, and are counted in the order the file numbers their cells.
+struct PixelRow {
+    std::string name;          // "Plate 1"; the kind alone where it has one row
+    std::string kind;          // "Plate": the repeated part's name without words such as Pixel or Group
+    std::vector<int> beams;    // indices into the model's beams, from one end of the row to the other
+};
+
+// A setting of a fixture's pixel order that its channels ask for (see PixelOrder).
+struct PixelCommand {
+    enum What { Invert, Swap };
+    What what = Invert;
+    std::string target;    // the row's name for Invert, the kind for Swap
+    bool on = false;
+    // True for a channel that says how the rows stand for as long as it says so (the Color STRIKE
+    // M's "Plate Invert" channel in its 47-channel mode). False for a setting of a control channel,
+    // which the fixture takes once it has been held for a few seconds, and keeps.
+    bool live = false;
+
+    bool operator==(const PixelCommand& other) const { return what == other.what && target == other.target && on == other.on && live == other.live; }
+};
+
+// What a fixture keeps of its pixel order: the setting of its menu (the show's), with whatever its
+// control channel set since, and over that what a live channel asks for now. One per fixture.
+class VIZCORE_API PixelMemory {
+public:
+    // How long a control channel's setting must be held before it is taken (Chauvet's manuals: "hold for 3 seconds").
+    static constexpr double kHoldSeconds = 3.0;
+
+    // The menu's setting, as the show has it; what a control channel set before is forgotten.
+    void set_menu(const PixelOrder& menu);
+    // `active` is what the channels ask for in this frame, `seconds` the time since the last. True
+    // when the order in force changed; `taken` (if given) gets each control channel setting taken.
+    bool step(const std::vector<PixelCommand>& active, double seconds, std::vector<PixelCommand>* taken = nullptr);
+    const PixelOrder& order() const { return order_; }
+
+private:
+    PixelOrder memory_;
+    PixelOrder order_;
+    std::vector<PixelCommand> held_;
+    double held_for_ = 0.0;
+    bool held_taken_ = false;
+};
+
 class VIZCORE_API FixtureModel {
 public:
     // `fixture` must outlive the model.
@@ -259,6 +307,20 @@ public:
     // deepest part an XYZ or Rot channel moves (a winch's hook, a turntable's top), or -1 when
     // nothing travels. Pan and tilt do not count: what is rigged to a moving head hangs on its base.
     int carrier() const;
+
+    // The rows of pixels the mode's beams make (see PixelRow), kind by kind; empty when its cells
+    // are not in rows. `swappable_kinds` are the kinds whose rows can trade places: two or more
+    // rows, all as long.
+    const std::vector<PixelRow>& pixel_rows() const { return pixel_rows_; }
+    std::vector<std::string> swappable_kinds() const;
+    // Moves what each beam shows to where the pixel order puts it, after resolve(): a row that is
+    // inverted shows its cells end to end the other way; the rows of a swapped kind trade places,
+    // the first with the last. A row's inversion is of the row as built, whatever it shows.
+    void reorder(FixtureState& state, const PixelOrder& order) const;
+    // The settings of the pixel order that the channel values ask for, read from the names of the
+    // channel sets they are in ("Plate 1 Invert On", "Beam Swap Off", "Normal Alignment"): GDTF
+    // has no attributes for these, and each maker words them alike.
+    void pixel_commands(const std::vector<ChannelValue>& values, std::vector<PixelCommand>& out) const;
 
     // Writes `level` (0-1) into every dimmer channel of a break-1 frame, for lighting a fixture
     // up without a console: start from evaluator().default_frame() and call this.
@@ -313,7 +375,19 @@ private:
     };
 
     const FunctionInfo* active(int channel_instance, const ChannelValue& value) const;
+    std::vector<Matrix4> rest_places() const;
     void find_clusters();
+    void find_pixel_rows();
+    void find_pixel_switches();
+
+    // A channel set whose name asks for a pixel order setting.
+    struct PixelSwitch {
+        int channel_instance = -1;
+        int logical_channel = 0;
+        int function = 0;
+        int channel_set = 0;
+        std::vector<PixelCommand> commands;
+    };
 
     ModeEvaluator evaluator_;
     std::vector<ChannelInfo> channels_;    // one per DmxMode channel
@@ -322,6 +396,8 @@ private:
     std::vector<BeamBinding> beams_;
     std::vector<BeamCluster> clusters_;
     std::vector<int> cluster_of_;    // per beam
+    std::vector<PixelRow> pixel_rows_;
+    std::vector<PixelSwitch> pixel_switches_;
     int slot_count_ = 0;
 };
 

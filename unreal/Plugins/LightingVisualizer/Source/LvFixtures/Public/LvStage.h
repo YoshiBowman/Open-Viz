@@ -36,6 +36,13 @@ namespace LvStage
 	 */
 	LVFIXTURES_API void SetLook(UWorld& World, float Bloom, bool bMotionBlur, bool bLens = true);
 
+	/**
+	 * For a camera far back from the stage (the orthographic views): the haze begins `Near`
+	 * centimetres from the camera, not at it, and the volumetric haze and the engine's global
+	 * illumination (Lumen) reach as far as `Far`. Near and Far 0 put the engine's own back.
+	 */
+	LVFIXTURES_API void SetViewRange(UWorld& World, float Near, float Far);
+
 	/** Points the camera and makes it the player's view; hides the default pawn. */
 	LVFIXTURES_API void Aim(UWorld& World, ACameraActor* Camera, const FVector& Location, const FVector& Target);
 }

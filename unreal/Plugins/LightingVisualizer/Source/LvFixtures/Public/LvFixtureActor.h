@@ -152,6 +152,18 @@ public:
 	uint8 TypeDimmerCurve = 0;
 
 	/**
+	 * How it orders its pixels, as its own menu would be set (vizcore PixelOrder: rows that run end
+	 * to end the other way, kinds of row whose rows trade places): its own, saved as an edit, or its
+	 * type's in the show. What a console sets on the fixture's control channel is kept on top while
+	 * it runs, as the fixture keeps it; that is not saved. A new setting forgets what DMX set.
+	 */
+	void SetPixelOrder(const viz::PixelOrder& Order, bool bOwn);
+	const viz::PixelOrder& GetPixelOrder() const { return PixelMenu; }
+	bool HasOwnPixelOrder() const { return bOwnPixels; }
+	/** The order in force now: the menu's with what DMX has set or says. */
+	const viz::PixelOrder& GetPixelOrderNow() const { return PixelNow.order(); }
+
+	/**
 	 * A fixture the rig file gives no place: it stands where whatever it sits in stands, on top
 	 * of every other such fixture. It is kept dark (and, while watching, out of sight) until it
 	 * is given a place.
@@ -305,4 +317,8 @@ private:
 
 	struct FRuntime;
 	TSharedPtr<FRuntime> Runtime;
+
+	viz::PixelOrder PixelMenu;
+	bool bOwnPixels = false;
+	viz::PixelMemory PixelNow;
 };

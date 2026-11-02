@@ -264,13 +264,16 @@ def choose_file_command(kind):
     """The command that has the user pick a picture or a film in the system's own file window and
     prints its path, or None where there is no such window to ask."""
     if MAC:
-        kinds = '{"public.image"}' if kind == "picture" else '{"glb", "obj", "3ds"}' if kind == "model" else '{"public.audio"}' if kind == "sound" else '{"public.movie"}'
-        prompt = "Choose a model for the show" if kind == "model" else "Choose the sound for the video" if kind == "sound" else f"Choose a {kind} for the screen"
+        kinds = ('{"public.image"}' if kind == "picture" else '{"glb", "obj", "3ds"}' if kind == "model" else '{"public.audio"}' if kind == "sound" else
+                 '{"mvr"}' if kind == "show" else '{"public.movie"}')
+        prompt = ("Choose a model for the show" if kind == "model" else "Choose the sound for the video" if kind == "sound" else
+                  "Choose the newer MVR export of the show" if kind == "show" else f"Choose a {kind} for the screen")
         return ["osascript", "-e", f'POSIX path of (choose file with prompt "{prompt}" of type {kinds})']
     if WINDOWS:
         endings = ("*.png;*.jpg;*.jpeg;*.bmp;*.tga" if kind == "picture" else "*.glb;*.obj;*.3ds" if kind == "model" else
-                   "*.wav;*.mp3;*.m4a;*.aif;*.aiff;*.flac" if kind == "sound" else "*.mp4;*.mov;*.m4v;*.avi;*.wmv")
-        title = "Choose a model for the show" if kind == "model" else "Choose the sound for the video" if kind == "sound" else f"Choose a {kind} for the screen"
+                   "*.wav;*.mp3;*.m4a;*.aif;*.aiff;*.flac" if kind == "sound" else "*.mvr" if kind == "show" else "*.mp4;*.mov;*.m4v;*.avi;*.wmv")
+        title = ("Choose a model for the show" if kind == "model" else "Choose the sound for the video" if kind == "sound" else
+                 "Choose the newer MVR export of the show" if kind == "show" else f"Choose a {kind} for the screen")
         script = ("Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; "
                   f"$d.Title = '{title}'; $d.Filter = '{kind.capitalize()}s|{endings}|All files|*.*'; "
                   "if ($d.ShowDialog() -eq 'OK') { [Console]::Out.Write($d.FileName) } else { exit 3 }")
@@ -337,6 +340,15 @@ def app_window_command(url, profile):
                     "--disable-background-mode",
                     "--disable-features=Translate", "--window-size=1440,920"]
     return None
+
+
+def reveal_file_command(path):
+    """The command that shows a file selected in its folder: Finder, File Explorer, or elsewhere the folder."""
+    if MAC:
+        return ["open", "-R", path]
+    if WINDOWS:
+        return f'explorer /select,"{path}"'    # File Explorer reads its own command line: the quotes go after the comma
+    return ["xdg-open", os.path.dirname(path)]
 
 
 def file_manager():

@@ -152,11 +152,26 @@ struct ALvFixtureActor::FRuntime
 	TArray<FLinearColor> Tint;
 	TArray<FLinearColor> Clear;    // the colour without a colour wheel that stands between two slots, whose two colours the gate then shows
 
+	// What the channels ask of the pixel order this frame, and what of it the fixture took.
+	std::vector<viz::PixelCommand> PixelCommands;
+	std::vector<viz::PixelCommand> PixelTaken;
+
 	TArray<uint8> Override;
 	TMap<int32, TArray<uint8>> BreakOverride;     // the same for other breaks
 	std::vector<viz::DmxBreakData> BreakData;     // this frame's DMX, break by break, when there is more than one
 	bool bReceiving = false;
 };
+
+void ALvFixtureActor::SetPixelOrder(const viz::PixelOrder& Order, bool bOwn)
+{
+	bOwnPixels = bOwn;
+	if (Order == PixelMenu)
+	{
+		return;    // the same setting: what DMX set since is kept
+	}
+	PixelMenu = Order;
+	PixelNow.set_menu(Order);
+}
 
 ALvFixtureActor::ALvFixtureActor()
 {
@@ -205,6 +220,7 @@ bool ALvFixtureActor::Initialize(TSharedPtr<const FLvFixtureDefinition> InDefini
 	// Start from the fixture's defaults, so it is posed sensibly before any DMX arrives.
 	Model->evaluator().evaluate(nullptr, 0, Runtime->Values);
 	Model->resolve(Runtime->Values, Runtime->State);
+	Model->reorder(Runtime->State, PixelNow.order());
 	Runtime->Motors.SetNum(static_cast<int32>(Model->axis_count()));
 	Runtime->MotorStarted.Init(false, static_cast<int32>(Model->axis_count()));
 	Runtime->StrobePhase.Init(0.0, static_cast<int32>(Model->beam_count()));
@@ -819,6 +835,19 @@ void ALvFixtureActor::Tick(float DeltaSeconds)
 		R.Model->evaluator().evaluate(R.BreakData, R.Values);
 	}
 	R.Model->resolve(R.Values, R.State, static_cast<viz::DimmerCurve>(TypeDimmerCurve));
+	if (!R.Model->pixel_rows().empty())
+	{
+		// Each cell shows what the pixel order puts there: the menu's, what the control channel set, what a live channel says.
+		R.Model->pixel_commands(R.Values, R.PixelCommands);
+		R.PixelTaken.clear();
+		PixelNow.step(R.PixelCommands, DeltaSeconds, &R.PixelTaken);
+		for (const viz::PixelCommand& Taken : R.PixelTaken)
+		{
+			UE_LOG(LogLvFixture, Display, TEXT("%s: pixel order set over DMX: %s %s %s"), *FixtureName, Taken.what == viz::PixelCommand::Swap ? TEXT("swap") : TEXT("invert"),
+				*LvToFString(Taken.target), Taken.on ? TEXT("on") : TEXT("off"));
+		}
+		R.Model->reorder(R.State, PixelNow.order());
+	}
 
 	// 3. Axes: the motor chases the target. Several on one geometry combine: the part is turned
 	// about its own origin, then slid along its own axes as they stand at rest. Pan and tilt turn;

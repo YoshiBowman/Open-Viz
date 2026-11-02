@@ -12,17 +12,19 @@
 //   vizcore_inspect --models fixture.gdtf the 3D model of every part: its size as stated and as the file has it, and its materials
 //   vizcore_inspect --wheels fixture.gdtf every wheel slot: its picture, and how much light that passes
 //   vizcore_inspect --clusters fixture.gdtf   which of its beams are drawn as one, mode by mode
+//   vizcore_inspect --pixels fixture.gdtf     its rows of pixels, mode by mode, and the channel sets that invert or swap them
 //   vizcore_inspect --export rig.mvr out.mvr [library]   the rig with the edits kept beside it (rig.edits.xml) written in
 //   vizcore_inspect --add rig.mvr library type.gdtf mode count universe address first-id   add fixtures of a library type to the rig's edits
 //   vizcore_inspect --remove rig.mvr uuid[,uuid...]   take fixtures out of the rig (in its edits; the MVR is not touched)
 //   vizcore_inspect --restore rig.mvr uuid[,uuid...]  put removed fixtures back
 //   vizcore_inspect --remove-type rig.mvr <type>      every fixture of that type out of the rig; --restore-type puts them back
 //   vizcore_inspect --set rig.mvr library uuid[,uuid...] key=value ...   change fixtures' place, aim, patch, mode, name, number or inversion (in the edits)
-//   vizcore_inspect --state fixture.gdtf <mode> [slot=level ...]   what the fixture's pan, tilt and beams do with that DMX
+//   vizcore_inspect --state fixture.gdtf <mode> [slot=level ...] [invert=<rows>] [swap=<kinds>]   what the fixture's pan, tilt and beams do with that DMX
 //   vizcore_inspect --movie-sound in.mov sound.wav <start seconds> out.mov   a movie of the visualizer's again, with sound
 //   vizcore_inspect --panorama <prefix> out.png <width>   six views (<prefix>0.png to 5.png) made into a 360-degree picture
 //   vizcore_inspect --correct rig.mvr <type> <pan 0|1> <tilt 0|1> <pan offset> <tilt offset>   which way a type's pan and tilt run, and from where
 //   vizcore_inspect --dimmer-curve rig.mvr <type> <linear|square|inverse-square|s-curve>   how a type's dimmer level becomes light in the show
+//   vizcore_inspect --pixel-order rig.mvr <type> <rows inverted> <kinds swapped>   how a type's fixtures order their pixels in the show
 //   vizcore_inspect --psn packet.bin   a PosiStageNet datagram as the core reads it: its kind, then a line per tracker
 // "library" is the folder of GDTF files that added fixtures take their types from; --patch takes it as a last argument too.
 #include <algorithm>
@@ -271,6 +273,9 @@ int summarize(const std::string& path) {
 // The inversions are the fixture's own, before what its type's entry adds; has pan and has tilt
 // say whether its mode has such a channel at all. Then, for a type in force that offers more than one mode:
 //   modes <uuid> <mode> <slots> [<mode> <slots> ...]
+// and for one whose mode has rows of pixels, or that has a pixel order of its own:
+//   pixels <uuid> <rows, "Plate 1:7,Plate 2:7"> <kinds that can swap> <rows inverted> <kinds swapped> <own 0|1>
+// the order in force: the fixture's own (own 1) or its type's in the show.
 // A whole number and nothing else.
 bool whole_number(const std::string& written, long long& out) {
     if (written.empty() || written.size() > 12) return false;
@@ -385,6 +390,20 @@ bool mode_has(const FixtureType& type, size_t mode_index, const char* attribute)
     return false;
 }
 
+// The rows of pixels of a mode as the inspector lists them, "Plate 1:7,Plate 2:7" (each row's name and how many
+// cells it has), added to `rows` where not there yet; and the kinds that can swap to `kinds`.
+void add_pixel_rows(const FixtureType& type, size_t mode_index, std::vector<std::string>& rows, std::vector<std::string>& kinds) {
+    const FixtureModel model(type, mode_index);
+    if (!model.valid()) return;
+    for (const PixelRow& row : model.pixel_rows()) {
+        const std::string entry = row.name + ":" + std::to_string(row.beams.size());
+        if (std::find(rows.begin(), rows.end(), entry) == rows.end()) rows.push_back(entry);
+    }
+    for (const std::string& kind : model.swappable_kinds()) {
+        if (std::find(kinds.begin(), kinds.end(), kind) == kinds.end()) kinds.push_back(kind);
+    }
+}
+
 // --patch also gives the rig file's focus points, "focuspoint <uuid> <name> <x> <y> <z>" (millimetres),
 // first; and after a fixture's own lines, "focus <uuid> <focus point uuid>" where the file aims it at one.
 int patch(const std::string& path, const std::string& library_dir) {
@@ -413,6 +432,8 @@ int patch(const std::string& path, const std::string& library_dir) {
         bool rated = false;
         bool has_pan = false;
         bool has_tilt = false;
+        std::string pixel_rows;     // as add_pixel_rows lists them
+        std::string pixel_kinds;
     };
     std::map<std::pair<std::string, int>, ModeFacts> mode_facts;
     for (const RigFixture& fixture : rig_of(result.scene, path, library_dir)) {
@@ -429,7 +450,7 @@ int patch(const std::string& path, const std::string& library_dir) {
         if (fixture.retyped) note("retyped");
         if (!fixture.placed && !fixture.removed) note("unplaced");
         bool has_pan = false, has_tilt = false;
-        std::string modes_line;
+        std::string modes_line, pixel_rows, pixel_kinds;
 
         size_t slots = 0;
         double weight = 0.0;    // kilograms; 0 if its file does not say
@@ -478,6 +499,10 @@ int patch(const std::string& path, const std::string& library_dir) {
                     worked.watts = mode_power_watts(evaluator, &worked.rated);
                     worked.has_pan = mode_has(type.fixture, static_cast<size_t>(index), "Pan");
                     worked.has_tilt = mode_has(type.fixture, static_cast<size_t>(index), "Tilt");
+                    std::vector<std::string> rows, kinds;
+                    add_pixel_rows(type.fixture, static_cast<size_t>(index), rows, kinds);
+                    worked.pixel_rows = pixel_list(rows);
+                    worked.pixel_kinds = pixel_list(kinds);
                     facts = mode_facts.emplace(std::make_pair(key, index), worked).first;
                 }
                 slots = facts->second.slots;
@@ -486,6 +511,8 @@ int patch(const std::string& path, const std::string& library_dir) {
                 rated = facts->second.rated;
                 has_pan = facts->second.has_pan;
                 has_tilt = facts->second.has_tilt;
+                pixel_rows = facts->second.pixel_rows;
+                pixel_kinds = facts->second.pixel_kinds;
                 if (type.fixture.modes.size() > 1) {
                     auto lengths = mode_lengths.find(key);
                     if (lengths == mode_lengths.end()) {
@@ -512,6 +539,10 @@ int patch(const std::string& path, const std::string& library_dir) {
                     fixture.world.o[2], turn[0], turn[1], turn[2], fixture.own_invert_pan ? 1 : 0, fixture.own_invert_tilt ? 1 : 0, has_pan ? 1 : 0, has_tilt ? 1 : 0);
         if (!modes_line.empty()) std::printf("modes\t%s%s\n", field(fixture.uuid).c_str(), modes_line.c_str());
         if (fixture.source && !fixture.source->focus.empty()) std::printf("focus\t%s\t%s\n", field(fixture.uuid).c_str(), field(fixture.source->focus).c_str());
+        if (!pixel_rows.empty() || fixture.own_pixels) {
+            std::printf("pixels\t%s\t%s\t%s\t%s\t%s\t%d\n", field(fixture.uuid).c_str(), field(pixel_rows).c_str(), field(pixel_kinds).c_str(),
+                        field(pixel_list(fixture.pixels.inverted)).c_str(), field(pixel_list(fixture.pixels.swapped)).c_str(), fixture.own_pixels ? 1 : 0);
+        }
     }
     return 0;
 }
@@ -983,6 +1014,58 @@ int clusters_of(const Archive& gdtf, const char* label) {
     return 0;
 }
 
+// pixels <mode> <rows> <kinds that can swap, comma-separated> then "row <name> <cells> <first cell's part> <last cell's part>"
+// for each row of pixels (see PixelRow), and "switch <channel> <channel set> <command>..." for each channel set that
+// asks for a pixel order setting, a command being "invert|swap <row or kind> on|off" with " live" for one that holds
+// only as long as the channel says it.
+int pixels_of(const Archive& gdtf, const char* label) {
+    const GdtfResult result = load_gdtf(gdtf);
+    if (!result.ok) {
+        std::printf("error\t%s cannot be read\n", field(label).c_str());
+        return 1;
+    }
+    std::printf("type\t%s\n", field(label).c_str());
+    for (size_t m = 0; m < result.fixture.modes.size(); ++m) {
+        const FixtureModel model(result.fixture, m);
+        if (!model.valid()) continue;
+        FixtureState state;
+        std::vector<ChannelValue> values;
+        model.evaluator().evaluate(nullptr, 0, values);
+        model.resolve(values, state);
+        std::printf("pixels\t%s\t%zu\t%s\n", field(result.fixture.modes[m].name).c_str(), model.pixel_rows().size(), field(pixel_list(model.swappable_kinds())).c_str());
+        auto part = [&](int beam) { return field(model.geometry()[static_cast<size_t>(state.beams[static_cast<size_t>(beam)].geometry)].name); };
+        for (const PixelRow& row : model.pixel_rows()) {
+            std::printf("row\t%s\t%zu\t%s\t%s\n", field(row.name).c_str(), row.beams.size(), part(row.beams.front()).c_str(), part(row.beams.back()).c_str());
+        }
+        const DmxMode& mode = result.fixture.modes[m];
+        for (const ChannelInstance& instance : model.evaluator().channels()) {
+            const DmxChannel& channel = mode.channels[static_cast<size_t>(instance.channel)];
+            for (size_t l = 0; l < channel.logical_channels.size(); ++l) {
+                for (size_t f = 0; f < channel.logical_channels[l].functions.size(); ++f) {
+                    const ChannelFunction& function = channel.logical_channels[l].functions[f];
+                    for (size_t c = 0; c < function.channel_sets.size(); ++c) {
+                        std::vector<ChannelValue> asked(model.evaluator().channels().size());
+                        const size_t index = static_cast<size_t>(&instance - model.evaluator().channels().data());
+                        asked[index].logical_channel = static_cast<int>(l);
+                        asked[index].function = static_cast<int>(f);
+                        asked[index].channel_set = static_cast<int>(c);
+                        std::vector<PixelCommand> commands;
+                        model.pixel_commands(asked, commands);
+                        if (commands.empty()) continue;
+                        std::printf("switch\t%s\t%s", field(channel.name).c_str(), field(function.channel_sets[c].name).c_str());
+                        for (const PixelCommand& command : commands) {
+                            std::printf("\t%s %s %s%s", command.what == PixelCommand::Swap ? "swap" : "invert", command.target.c_str(), command.on ? "on" : "off",
+                                        command.live ? " live" : "");
+                        }
+                        std::printf("\n");
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 int each_fixture_type(const std::string& path, int (*what)(const Archive&, const char*)) {
     Archive archive;
     std::string error;
@@ -1006,6 +1089,8 @@ int each_fixture_type(const std::string& path, int (*what)(const Archive&, const
 //   mode <spec> <mode> <fixtures> <slots> <channels> <silent> <stand-in mode> <its slots> <dimmer: 1 where the file has it, 0 elsewhere, - unknown>
 //   moves <spec> <pan inverted 0|1> <tilt inverted> <pan offset> <tilt offset> <has pan 0|1> <has tilt>
 //   removed <spec> <fixtures>     how many of the type's fixtures were taken out of the show (only where some were)
+//   pixels <spec> <rows> <kinds that can swap>   its rows of pixels in the modes in use, "Plate 1:7,Plate 2:7" (only where it has rows)
+//   pixelorder <spec> <rows inverted> <kinds swapped>   how the type's fixtures order their pixels in the show (where it has rows or an order)
 // A type all of whose fixtures were taken out is still listed, with 0 fixtures.
 // A mode is listed if fixtures are in it. Slots are those of break 1. "moves" says how the type's
 // pan and tilt are read (see TypeSwap), and whether the file in force has such channels in a mode in use.
@@ -1051,6 +1136,7 @@ int types_of(const std::string& path, const std::string& library_dir) {
         bool little = false;
         bool has_pan = false, has_tilt = false;
         std::string lines;
+        std::vector<std::string> pixel_rows, pixel_kinds;
         for (const auto& [mode, count] : used[spec]) {
             fixtures += count;
             size_t slots = 0, their_slots = 0;
@@ -1066,6 +1152,7 @@ int types_of(const std::string& path, const std::string& library_dir) {
             if ((!swap || !stand_in.ok) && index >= 0) {
                 has_pan = has_pan || mode_has(type.fixture, static_cast<size_t>(index), "Pan");
                 has_tilt = has_tilt || mode_has(type.fixture, static_cast<size_t>(index), "Tilt");
+                add_pixel_rows(type.fixture, static_cast<size_t>(index), pixel_rows, pixel_kinds);
             }
             if (swap) {
                 const std::string* counterpart = swap->mode_for(mode);
@@ -1074,6 +1161,7 @@ int types_of(const std::string& path, const std::string& library_dir) {
                 if (their_index >= 0) {
                     has_pan = has_pan || mode_has(stand_in.fixture, static_cast<size_t>(their_index), "Pan");
                     has_tilt = has_tilt || mode_has(stand_in.fixture, static_cast<size_t>(their_index), "Tilt");
+                    add_pixel_rows(stand_in.fixture, static_cast<size_t>(their_index), pixel_rows, pixel_kinds);
                     their_slots = ModeEvaluator(stand_in.fixture, static_cast<size_t>(their_index)).footprint(1);
                     if (index >= 0) agree = dimmers_agree(type.fixture, static_cast<size_t>(index), stand_in.fixture, static_cast<size_t>(their_index));
                 } else if (stand_in.ok) {
@@ -1091,6 +1179,11 @@ int types_of(const std::string& path, const std::string& library_dir) {
         std::printf("moves\t%s\t%d\t%d\t%.6g\t%.6g\t%d\t%d\n", field(spec).c_str(), reading && reading->invert_pan ? 1 : 0, reading && reading->invert_tilt ? 1 : 0,
                     reading ? reading->pan_offset : 0.0, reading ? reading->tilt_offset : 0.0, has_pan ? 1 : 0, has_tilt ? 1 : 0);
         std::printf("curve\t%s\t%s\n", field(spec).c_str(), dimmer_curve_name(reading ? reading->dimmer : DimmerCurve::Linear));
+        if (!pixel_rows.empty()) std::printf("pixels\t%s\t%s\t%s\n", field(spec).c_str(), field(pixel_list(pixel_rows)).c_str(), field(pixel_list(pixel_kinds)).c_str());
+        if (!pixel_rows.empty() || (reading && !reading->pixels.empty())) {
+            std::printf("pixelorder\t%s\t%s\t%s\n", field(spec).c_str(), reading ? field(pixel_list(reading->pixels.inverted)).c_str() : "",
+                        reading ? field(pixel_list(reading->pixels.swapped)).c_str() : "");
+        }
     }
     return 0;
 }
@@ -1252,6 +1345,34 @@ int set_curve(const std::string& path, const std::string& spec, const std::strin
     return 0;
 }
 
+// Sets how a type's fixtures order their pixels in the show (see PixelOrder): the rows inverted and the
+// kinds swapped, each a comma-separated list, empty for none. Kept in the types file beside the show.
+//   pixelorder <spec> <rows inverted> <kinds swapped>
+int set_pixel_order(const std::string& path, const std::string& spec, const std::string& inverted, const std::string& swapped) {
+    const MvrResult result = load_mvr_file(path);
+    if (!result.ok) {
+        std::printf("error\tits scene description cannot be read\n");
+        return 1;
+    }
+    bool known = false;
+    for (const MvrFixture& fixture : result.scene.fixtures) known = known || same_type(fixture.gdtf_spec, spec);
+    if (!known) {
+        std::printf("error\tthe show has no fixture type %s\n", field(spec).c_str());
+        return 1;
+    }
+    PixelOrder order;
+    order.inverted = parse_pixel_list(inverted);
+    order.swapped = parse_pixel_list(swapped);
+    TypeSwaps swaps = read_swaps(path);
+    swaps.set_pixel_order(spec, order);
+    if (!write_swaps(path, swaps)) {
+        std::printf("error\tit could not be written beside the show\n");
+        return 1;
+    }
+    std::printf("pixelorder\t%s\t%s\t%s\n", field(spec).c_str(), field(pixel_list(order.inverted)).c_str(), field(pixel_list(order.swapped)).c_str());
+    return 0;
+}
+
 // Changes fixtures of a show: where they stand, how they are turned, their patch, mode, name,
 // number and whether their pan and tilt are mirrored. Everything goes into the show's edits; the
 // rig file is not touched. `uuids` are separated by commas and taken in that order.
@@ -1272,7 +1393,11 @@ int set_curve(const std::string& path, const std::string& spec, const std::strin
 //   type=               a file in the fixture library as this fixture's own type (with mode=, a mode
 //                       of it; else the one as long as the mode it has, or the first); empty: the rig
 //                       file's type again. Not together with a patch: the patch goes by the mode's length
-//   reset=              place, patch, mode, name, invert, type or all: back to what the rig file says
+//   pixelinvert= pixelnormal=   rows of pixels (comma-separated) to run end to end the other way, or the right way
+//   pixelswap= pixelunswap=     kinds of row whose rows trade places, or not: each on top of the order the fixture
+//                       has, and kept as its own (see PixelOrder); an order that comes to its type's is not kept
+//   reset=              place, patch, mode, name, invert, type, pixels or all: back to what the rig file says
+//                       (pixels: back to its type's pixel order)
 //
 // Answers "set <uuid>" for every fixture, or one "error" line and nothing changed. Aiming adds
 // "aimed <uuid>" for each fixture turned, and "notaimed <uuid> <why>" for each that was not: it
@@ -1299,7 +1424,8 @@ int set_fixtures(const std::string& path, const std::string& library_dir, const 
         wanted[setting.substr(0, equals)] = setting.substr(equals + 1);
     }
     static const char* const known[] = {"x", "y", "z", "dx", "dy", "dz", "stepx", "stepy", "stepz", "rx", "ry", "rz", "spin", "aimx", "aimy", "aimz", "universe",
-                                        "address", "mode", "name", "number", "id", "invertpan", "inverttilt", "type", "reset"};
+                                        "address", "mode", "name", "number", "id", "invertpan", "inverttilt", "type", "reset",
+                                        "pixelinvert", "pixelnormal", "pixelswap", "pixelunswap"};
     for (const auto& [key, value] : wanted) {
         bool found = false;
         for (const char* name : known) found = found || key == name;
@@ -1357,8 +1483,9 @@ int set_fixtures(const std::string& path, const std::string& library_dir, const 
 
     // Numbers first, so that nothing is half done when one of them is wrong.
     const std::string reset = has("reset") ? wanted["reset"] : "";
-    if (!reset.empty() && reset != "place" && reset != "patch" && reset != "mode" && reset != "name" && reset != "invert" && reset != "type" && reset != "all") {
-        std::printf("error\treset takes place, patch, mode, name, invert, type or all\n");
+    if (!reset.empty() && reset != "place" && reset != "patch" && reset != "mode" && reset != "name" && reset != "invert" && reset != "type" && reset != "pixels" &&
+        reset != "all") {
+        std::printf("error\treset takes place, patch, mode, name, invert, type, pixels or all\n");
         return 1;
     }
     const bool retyping = has("type") || reset == "type" || reset == "all";
@@ -1392,6 +1519,8 @@ int set_fixtures(const std::string& path, const std::string& library_dir, const 
         aim[2] = real("aimz", -limit, limit);
     }
     std::vector<std::string> aimed, not_aimed;
+    const bool pixel_change = has("pixelinvert") || has("pixelnormal") || has("pixelswap") || has("pixelunswap");
+    std::vector<std::string> pixel_names_used;
     if (has("universe") != has("address") && !(has("universe") && wanted["universe"] == "0")) {
         std::printf("error\ta patch is a universe and an address; universe=0 unpatches\n");
         return 1;
@@ -1686,6 +1815,53 @@ int set_fixtures(const std::string& path, const std::string& library_dir, const 
                 edit.invert_tilt = invert_tilt;
             }
         }
+
+        // --- the order of its pixels, on top of the one it has
+        if (reset == "pixels" || reset == "all" || pixel_change) {
+            const TypeSwap* entry = added ? swaps.find(now.gdtf) : now.retyped ? nullptr : swaps.find(file ? file->gdtf_spec : now.gdtf);
+            const PixelOrder of_type = entry ? entry->pixels : PixelOrder();
+            PixelOrder order = reset == "pixels" || reset == "all" ? of_type : now.pixels;
+            if (pixel_change) {
+                // The rows and kinds its type and mode have, once this is done.
+                std::vector<std::string> rows, kinds;
+                const GdtfResult& type = new_file.empty() ? type_of(now) : new_type;
+                if (type.ok && !type.fixture.modes.empty()) {
+                    const FixtureModel model(type.fixture, static_cast<size_t>(std::max(type.fixture.find_mode(!new_file.empty() ? new_modes[n] : mode), 0)));
+                    for (const PixelRow& row : model.pixel_rows()) rows.push_back(row.name);
+                    kinds = model.swappable_kinds();
+                }
+                auto change = [&](const char* key, bool swap, bool on) {
+                    for (const std::string& name : parse_pixel_list(wanted[key])) {
+                        const std::vector<std::string>& offered = swap ? kinds : rows;
+                        auto found = std::find_if(offered.begin(), offered.end(), [&name](const std::string& o) { return same_type(o, name); });
+                        if (found == offered.end()) continue;    // not a row of this fixture's
+                        pixel_names_used.push_back(name);
+                        std::vector<std::string>& list = swap ? order.swapped : order.inverted;
+                        const bool has_it = swap ? order.swaps(*found) : order.inverts(*found);
+                        if (on && !has_it) list.push_back(*found);
+                        if (!on && has_it) list.erase(std::remove_if(list.begin(), list.end(), [&found](const std::string& o) { return same_type(o, *found); }), list.end());
+                    }
+                };
+                change("pixelinvert", false, true);
+                change("pixelnormal", false, false);
+                change("pixelswap", true, true);
+                change("pixelunswap", true, false);
+            }
+            std::optional<PixelOrder>& own = added ? added->pixels : edit.pixels;
+            if (order == of_type) {
+                own.reset();
+            } else {
+                own = order;
+            }
+        }
+    }
+    for (const char* key : {"pixelinvert", "pixelnormal", "pixelswap", "pixelunswap"}) {
+        for (const std::string& name : parse_pixel_list(has(key) ? wanted[key] : std::string())) {
+            if (std::none_of(pixel_names_used.begin(), pixel_names_used.end(), [&name](const std::string& used) { return same_type(used, name); })) {
+                std::printf("error\tnone of those fixtures has %s %s\n", std::string(key).find("swap") != std::string::npos ? "rows of" : "a row", field(name).c_str());
+                return 1;
+            }
+        }
     }
     // Entries that came to nothing are not written.
     if (!write_edits(path, edits)) {
@@ -1798,7 +1974,9 @@ int make_movie(const std::string& out_path, const std::string& rate, const std::
 }
 
 // What a fixture does with some DMX: --state <file.gdtf> <mode name or number> [slot=level ...], slots of
-// break 1 counted from 1, levels 0-255, every other slot at its default.
+// break 1 counted from 1, levels 0-255, every other slot at its default. invert=<rows> and swap=<kinds> set the
+// pixel order of the fixture's menu; a control channel's setting among the levels is taken as if held.
+//   pixelorder <rows inverted> <kinds swapped>   (a fixture with rows of pixels only: the order in force)
 //   fog <0-1>   (a haze or fog machine only)
 //   axis <part> <pan|tilt|turn|slide> <degrees or metres>
 //   beam <part> <intensity 0-1> <strobe Hz> <r g b> <beam angle> <field angle> <gobo: wheel/slot or -> <gobo deg/s>
@@ -1829,7 +2007,14 @@ int state_of(const std::string& path, const std::string& mode_name, const std::v
         return 1;
     }
     std::vector<uint8_t> frame = model.evaluator().default_frame();
+    PixelOrder order;
     for (const std::string& level : levels) {
+        // The pixel order the fixture's menu is set to: invert=<rows> swap=<kinds>, comma-separated.
+        if (level.rfind("invert=", 0) == 0 || level.rfind("swap=", 0) == 0) {
+            const bool swap = level[0] == 's';
+            (swap ? order.swapped : order.inverted) = parse_pixel_list(level.substr(swap ? 5 : 7));
+            continue;
+        }
         const size_t equals = level.find('=');
         const int slot = equals == std::string::npos ? 0 : std::atoi(level.substr(0, equals).c_str());
         const int value = equals == std::string::npos ? -1 : std::atoi(level.substr(equals + 1).c_str());
@@ -1844,6 +2029,15 @@ int state_of(const std::string& path, const std::string& mode_name, const std::v
     model.evaluator().evaluate(frame.data(), frame.size(), values);
     FixtureState state;
     model.resolve(values, state);
+    // As the fixture would have it once the levels have been held: what its channels ask of its pixel order taken.
+    std::vector<PixelCommand> commands;
+    model.pixel_commands(values, commands);
+    PixelMemory memory;
+    memory.set_menu(order);
+    memory.step(commands, 0.0);
+    memory.step(commands, PixelMemory::kHoldSeconds);
+    model.reorder(state, memory.order());
+    if (!model.pixel_rows().empty()) std::printf("pixelorder\t%s\t%s\n", field(pixel_list(memory.order().inverted)).c_str(), field(pixel_list(memory.order().swapped)).c_str());
     static const char* motions[] = {"pan", "tilt", "turn", "slide"};
     if (model.has_fog()) std::printf("fog\t%.4f\n", state.fog);    // a haze or fog machine: how hard it works, 0 to 1
     for (const AxisState& axis : state.axes) {
@@ -1952,6 +2146,7 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "--models") return each_fixture_type(argv[2], models_of);
     if (argc == 3 && std::string(argv[1]) == "--wheels") return each_fixture_type(argv[2], wheels_of);
     if (argc == 3 && std::string(argv[1]) == "--clusters") return each_fixture_type(argv[2], clusters_of);
+    if (argc == 3 && std::string(argv[1]) == "--pixels") return each_fixture_type(argv[2], pixels_of);
     if (argc == 3 && std::string(argv[1]) == "--summary") return summarize(argv[2]);
     if (argc == 3 && std::string(argv[1]) == "--screens") return screens(argv[2]);
     if ((argc == 3 || argc == 4) && std::string(argv[1]) == "--walls") return walls(argv[2], argc == 4 ? argv[3] : "");
@@ -1960,6 +2155,7 @@ int main(int argc, char** argv) {
     if (argc == 4 && std::string(argv[1]) == "--no-stand-in") return no_stand_in(argv[2], argv[3]);
     if (argc == 8 && std::string(argv[1]) == "--correct") return correct(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]);
     if (argc == 5 && std::string(argv[1]) == "--dimmer-curve") return set_curve(argv[2], argv[3], argv[4]);
+    if (argc == 6 && std::string(argv[1]) == "--pixel-order") return set_pixel_order(argv[2], argv[3], argv[4], argv[5]);
     if (argc >= 6 && std::string(argv[1]) == "--set") return set_fixtures(argv[2], argv[3], argv[4], std::vector<std::string>(argv + 5, argv + argc));
     if (argc >= 4 && std::string(argv[1]) == "--state") return state_of(argv[2], argv[3], std::vector<std::string>(argv + 4, argv + argc));
     if (argc == 3 && std::string(argv[1]) == "--patch") return patch(argv[2], "");

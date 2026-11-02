@@ -182,6 +182,22 @@ void TypeSwaps::set_dimmer_curve(std::string_view gdtf_spec, DimmerCurve curve) 
     if (swap.corrects()) swaps.push_back(std::move(swap));
 }
 
+void TypeSwaps::set_pixel_order(std::string_view gdtf_spec, PixelOrder order) {
+    const std::string key = type_key(gdtf_spec);
+    if (key.empty()) return;
+    for (size_t index = 0; index < swaps.size(); ++index) {
+        TypeSwap& have = swaps[index];
+        if (type_key(have.type) != key) continue;
+        have.pixels = std::move(order);
+        if (!have.stands_in() && !have.corrects()) swaps.erase(swaps.begin() + static_cast<std::ptrdiff_t>(index));
+        return;
+    }
+    TypeSwap swap;
+    swap.type = std::string(gdtf_spec);
+    swap.pixels = std::move(order);
+    if (swap.corrects()) swaps.push_back(std::move(swap));
+}
+
 void TypeSwaps::set(TypeSwap swap) {
     const std::string key = type_key(swap.type);
     for (TypeSwap& have : swaps) {
@@ -225,6 +241,8 @@ TypeSwaps parse_type_swaps(std::string_view xml) {
         if (text::parse_double(node.attribute("PanOffset").value(), degrees) && degrees > -360.0 && degrees < 360.0) swap.pan_offset = degrees;
         if (text::parse_double(node.attribute("TiltOffset").value(), degrees) && degrees > -360.0 && degrees < 360.0) swap.tilt_offset = degrees;
         parse_dimmer_curve(text::trim(node.attribute("DimmerCurve").value()), swap.dimmer);    // one not known: as the file has it
+        swap.pixels.inverted = parse_pixel_list(node.attribute("PixelInvert").value());
+        swap.pixels.swapped = parse_pixel_list(node.attribute("PixelSwap").value());
         if (!swap.stands_in() && !swap.corrects()) continue;
         result.swaps.push_back(std::move(swap));
     }
@@ -250,6 +268,8 @@ std::string write_type_swaps(const TypeSwaps& swaps) {
         if (swap.pan_offset != 0.0) out += " PanOffset=\"" + degrees(swap.pan_offset) + "\"";
         if (swap.tilt_offset != 0.0) out += " TiltOffset=\"" + degrees(swap.tilt_offset) + "\"";
         if (swap.dimmer != DimmerCurve::Linear) out += std::string(" DimmerCurve=\"") + dimmer_curve_name(swap.dimmer) + "\"";
+        if (!swap.pixels.inverted.empty()) out += " PixelInvert=\"" + xml_escaped(pixel_list(swap.pixels.inverted)) + "\"";
+        if (!swap.pixels.swapped.empty()) out += " PixelSwap=\"" + xml_escaped(pixel_list(swap.pixels.swapped)) + "\"";
         if (swap.modes.empty() || !swap.stands_in()) {
             out += "/>\n";
             continue;
@@ -473,6 +493,10 @@ std::vector<RigFixture> merge_rig(const MvrScene& scene, const ShowEdits& edits,
                     fixture.mode = *edit->mode;
                     fixture.mode_changed = true;
                 }
+                if (edit->pixels) {
+                    fixture.pixels = *edit->pixels;
+                    fixture.own_pixels = true;
+                }
             }
         }
         fixture.own_invert_pan = fixture.invert_pan;
@@ -484,6 +508,7 @@ std::vector<RigFixture> merge_rig(const MvrScene& scene, const ShowEdits& edits,
             fixture.pan_offset = entry->pan_offset;
             fixture.tilt_offset = entry->tilt_offset;
             fixture.dimmer = entry->dimmer;
+            if (!fixture.own_pixels) fixture.pixels = entry->pixels;
         }
         rig.push_back(std::move(fixture));
     }
@@ -511,6 +536,11 @@ std::vector<RigFixture> merge_rig(const MvrScene& scene, const ShowEdits& edits,
             fixture.pan_offset = correction->pan_offset;
             fixture.tilt_offset = correction->tilt_offset;
             fixture.dimmer = correction->dimmer;
+            fixture.pixels = correction->pixels;
+        }
+        if (entry.pixels) {
+            fixture.pixels = *entry.pixels;
+            fixture.own_pixels = true;
         }
         rig.push_back(std::move(fixture));
     }

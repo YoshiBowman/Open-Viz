@@ -1,10 +1,16 @@
 #include "vizcore/fixture_state.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <iterator>
 #include <string>
 #include <string_view>
+
+#include "text.h"
 
 namespace viz {
 
@@ -354,6 +360,18 @@ FixtureModel::FixtureModel(const FixtureType& fixture, size_t mode_index)
         beams_.push_back(std::move(binding));
     }
     find_clusters();
+    find_pixel_rows();
+    find_pixel_switches();
+}
+
+std::vector<Matrix4> FixtureModel::rest_places() const {
+    const std::vector<GeometryInstance>& tree = evaluator_.geometry();
+    std::vector<Matrix4> placed(tree.size());
+    for (size_t i = 0; i < tree.size(); ++i) {
+        const int parent = tree[i].parent;
+        placed[i] = parent >= 0 ? multiply(placed[static_cast<size_t>(parent)], tree[i].local) : tree[i].local;
+    }
+    return placed;
 }
 
 void FixtureModel::find_clusters() {
@@ -364,7 +382,7 @@ void FixtureModel::find_clusters() {
 
     // Where every part is at rest in the fixture's own frame, and the nearest part at or above
     // it that an axis moves: beams that share that one move as one.
-    std::vector<Matrix4> placed(tree.size());
+    const std::vector<Matrix4> placed = rest_places();
     std::vector<int> mover(tree.size(), -1);
     std::vector<char> moved(tree.size(), 0);
     for (const AxisBinding& axis : axes_) {
@@ -372,7 +390,6 @@ void FixtureModel::find_clusters() {
     }
     for (size_t i = 0; i < tree.size(); ++i) {
         const int parent = tree[i].parent;
-        placed[i] = parent >= 0 ? multiply(placed[static_cast<size_t>(parent)], tree[i].local) : tree[i].local;
         mover[i] = moved[i] ? static_cast<int>(i) : (parent >= 0 ? mover[static_cast<size_t>(parent)] : -1);
     }
 
@@ -505,6 +522,414 @@ void FixtureModel::find_clusters() {
         }
         for (const std::vector<int>& piece : cut) close_cluster(piece, false);
     }
+}
+
+namespace {
+
+// The words of a name, in lower case, with numbers apart: "Plate_Pixel_Group" is plate, pixel,
+// group; "PlatePixel12" is plate, pixel, 12.
+std::vector<std::string> name_words(std::string_view name) {
+    std::vector<std::string> words;
+    std::string word;
+    char before = 0;
+    for (char c : name) {
+        const bool digit = c >= '0' && c <= '9';
+        const bool upper = c >= 'A' && c <= 'Z';
+        const bool letter = upper || (c >= 'a' && c <= 'z');
+        const bool starts = !word.empty() && (!(digit || letter) || digit != (word.back() >= '0' && word.back() <= '9') ||
+                                              (upper && before >= 'a' && before <= 'z'));
+        if (starts) {
+            words.push_back(word);
+            word.clear();
+        }
+        if (digit || letter) word += upper ? static_cast<char>(c - 'A' + 'a') : c;
+        before = c;
+    }
+    if (!word.empty()) words.push_back(word);
+    return words;
+}
+
+bool all_digits(const std::string& word) {
+    return !word.empty() && std::all_of(word.begin(), word.end(), [](char c) { return c >= '0' && c <= '9'; });
+}
+
+// What a repeated part is called without the words every such part has: "Plate_Pixel_Group" is a
+// Plate, "68ch_Pixel_Beam_ 3" a Beam, "Cell" or "Pixel 12" a Pixel.
+std::string kind_name(std::string_view part) {
+    static const char* const plain[] = {"pixel", "pixels", "px", "group", "groups", "grp", "cell", "cells", "led", "leds", "zone", "zones",
+                                        "segment", "segments", "seg", "element", "elements", "emitter", "emitters", "section", "sections",
+                                        "ch", "mode", "geometry", "ref", "reference"};
+    std::string kind;
+    for (const std::string& word : name_words(part)) {
+        if (all_digits(word) || std::any_of(std::begin(plain), std::end(plain), [&word](const char* p) { return word == p; })) continue;
+        if (!kind.empty()) kind += ' ';
+        kind += static_cast<char>(word[0] >= 'a' && word[0] <= 'z' ? word[0] - 'a' + 'A' : word[0]);
+        kind += word.substr(1);
+    }
+    return kind.empty() ? std::string("Pixel") : kind;
+}
+
+}  // namespace
+
+void FixtureModel::find_pixel_rows() {
+    pixel_rows_.clear();
+    if (beams_.size() < 2) return;
+    const std::vector<GeometryInstance>& tree = evaluator_.geometry();
+    const std::vector<Matrix4> placed = rest_places();
+
+    // Cells of one kind: the same part repeated.
+    struct Group {
+        std::string key;
+        std::string part;
+        std::vector<int> beams;
+    };
+    std::vector<Group> groups;
+    for (size_t b = 0; b < beams_.size(); ++b) {
+        const GeometryInstance& cell = tree[static_cast<size_t>(beams_[b].geometry)];
+        std::string key, part;
+        if (!cell.references.empty()) {
+            part = cell.references.back()->reference;
+            key = "ref:" + part + "/" + cell.geometry->name;
+        } else {
+            const BeamProperties& beam = *beams_[b].properties;
+            char shape[64];
+            std::snprintf(shape, sizeof(shape), "|%d|%.1f|%.1f|%.3f", static_cast<int>(beam.beam_type), beam.beam_angle, beam.field_angle, beam.beam_radius);
+            part = cell.geometry->name;
+            key = "model:" + cell.geometry->model + shape;
+        }
+        auto found = std::find_if(groups.begin(), groups.end(), [&key](const Group& group) { return group.key == key; });
+        if (found == groups.end()) {
+            groups.push_back(Group{key, part, {}});
+            found = groups.end() - 1;
+        }
+        found->beams.push_back(static_cast<int>(b));
+    }
+
+    std::vector<std::string> kinds;
+    for (const Group& group : groups) {
+        const size_t n = group.beams.size();
+        if (n < 2) continue;
+        std::vector<std::array<double, 3>> at(n);
+        double along[3] = {0, 0, 0};
+        for (size_t i = 0; i < n; ++i) {
+            const Matrix4& m = placed[static_cast<size_t>(beams_[static_cast<size_t>(group.beams[i])].geometry)];
+            for (int k = 0; k < 3; ++k) {
+                at[i][static_cast<size_t>(k)] = m.m[k][3];
+                along[k] -= m.m[k][2];    // a beam shines along its own -Z
+            }
+        }
+        auto normalised = [](double v[3]) {
+            const double length = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+            if (length < 1e-9) return false;
+            for (int k = 0; k < 3; ++k) v[k] /= length;
+            return true;
+        };
+        if (!normalised(along)) along[2] = -1.0;
+        // Two directions across the face: the fixture's X as far as it lies in the face, and the one square to both.
+        double across[3] = {1, 0, 0};
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            const double share = across[0] * along[0] + across[1] * along[1] + across[2] * along[2];
+            for (int k = 0; k < 3; ++k) across[k] -= share * along[k];
+            if (normalised(across)) break;
+            across[0] = 0.0, across[1] = 1.0, across[2] = 0.0;
+        }
+        const double up[3] = {along[1] * across[2] - along[2] * across[1], along[2] * across[0] - along[0] * across[2],
+                              along[0] * across[1] - along[1] * across[0]};
+        std::vector<double> x(n), y(n);
+        for (size_t i = 0; i < n; ++i) {
+            x[i] = at[i][0] * across[0] + at[i][1] * across[1] + at[i][2] * across[2];
+            y[i] = at[i][0] * up[0] + at[i][1] * up[1] + at[i][2] * up[2];
+        }
+        double spacing = 1e30;
+        for (size_t i = 0; i < n; ++i) {
+            for (size_t j = i + 1; j < n; ++j) spacing = std::min(spacing, std::hypot(x[i] - x[j], y[i] - y[j]));
+        }
+        if (spacing < 1e-4) continue;    // cells on top of one another
+        const double tolerance = 0.3 * spacing;
+
+        // Lines of cells running along `on`: cells level in `off`. A grid only: lines equally long, their cells lined up.
+        auto lines = [&](const std::vector<double>& on, const std::vector<double>& off) {
+            std::vector<size_t> order(n);
+            for (size_t i = 0; i < n; ++i) order[i] = i;
+            std::sort(order.begin(), order.end(), [&off](size_t a, size_t b) { return off[a] < off[b]; });
+            std::vector<std::vector<size_t>> found;
+            for (size_t i : order) {
+                if (found.empty() || off[i] - off[found.back().back()] > tolerance) found.emplace_back();
+                found.back().push_back(i);
+            }
+            bool grid = true;
+            for (std::vector<size_t>& line : found) {
+                std::sort(line.begin(), line.end(), [&on](size_t a, size_t b) { return on[a] < on[b]; });
+                grid = grid && line.size() >= 2 && line.size() == found[0].size();
+            }
+            for (size_t k = 0; grid && k < found[0].size(); ++k) {
+                for (const std::vector<size_t>& line : found) grid = grid && std::fabs(on[line[k]] - on[found[0][k]]) <= tolerance;
+            }
+            if (!grid) found.clear();
+            return found;
+        };
+        std::vector<std::vector<size_t>> rows = lines(x, y);
+        const std::vector<std::vector<size_t>> columns = lines(y, x);
+        if (rows.empty() || (!columns.empty() && columns.size() < rows.size())) rows = columns;
+        if (rows.empty()) continue;
+        // Counted as the file numbers the cells: the row with the cell it lists first is the first.
+        std::sort(rows.begin(), rows.end(), [](const std::vector<size_t>& a, const std::vector<size_t>& b) {
+            return *std::min_element(a.begin(), a.end()) < *std::min_element(b.begin(), b.end());
+        });
+
+        std::string kind = kind_name(group.part);
+        for (char letter = 'B'; std::find(kinds.begin(), kinds.end(), kind) != kinds.end() && letter <= 'Z'; ++letter) {
+            kind = kind_name(group.part) + " " + letter;
+        }
+        kinds.push_back(kind);
+        for (size_t r = 0; r < rows.size(); ++r) {
+            PixelRow row;
+            row.kind = kind;
+            row.name = rows.size() == 1 ? kind : kind + " " + std::to_string(r + 1);
+            for (size_t i : rows[r]) row.beams.push_back(group.beams[i]);
+            pixel_rows_.push_back(std::move(row));
+        }
+    }
+}
+
+std::vector<std::string> FixtureModel::swappable_kinds() const {
+    std::vector<std::string> kinds;
+    for (size_t i = 0; i < pixel_rows_.size(); ++i) {
+        const PixelRow& row = pixel_rows_[i];
+        if (std::find(kinds.begin(), kinds.end(), row.kind) != kinds.end()) continue;
+        size_t count = 0;
+        bool even = true;
+        for (const PixelRow& other : pixel_rows_) {
+            if (other.kind != row.kind) continue;
+            ++count;
+            even = even && other.beams.size() == row.beams.size();
+        }
+        if (count >= 2 && even) kinds.push_back(row.kind);
+    }
+    return kinds;
+}
+
+void FixtureModel::reorder(FixtureState& state, const PixelOrder& order) const {
+    if (order.empty() || pixel_rows_.empty() || state.beams.size() != beams_.size()) return;
+    const std::vector<BeamState> before = state.beams;
+    const std::vector<std::string> swappable = swappable_kinds();
+    for (size_t first = 0; first < pixel_rows_.size();) {
+        // The rows of one kind follow one another.
+        size_t end = first;
+        while (end < pixel_rows_.size() && pixel_rows_[end].kind == pixel_rows_[first].kind) ++end;
+        const bool swap = order.swaps(pixel_rows_[first].kind) &&
+                          std::find(swappable.begin(), swappable.end(), pixel_rows_[first].kind) != swappable.end();
+        for (size_t r = first; r < end; ++r) {
+            const PixelRow& built = pixel_rows_[r];
+            const PixelRow& shown = swap ? pixel_rows_[first + (end - 1 - r)] : built;
+            const bool inverted = order.inverts(built.name);
+            const size_t count = std::min(built.beams.size(), shown.beams.size());
+            for (size_t i = 0; i < count; ++i) {
+                const size_t target = static_cast<size_t>(built.beams[i]);
+                const size_t source = static_cast<size_t>(shown.beams[inverted ? count - 1 - i : i]);
+                if (target == source) continue;
+                const int geometry = state.beams[target].geometry;
+                state.beams[target] = before[source];
+                state.beams[target].geometry = geometry;
+            }
+        }
+        first = end;
+    }
+}
+
+void FixtureModel::find_pixel_switches() {
+    pixel_switches_.clear();
+    if (pixel_rows_.empty() || !evaluator_.valid()) return;
+    const DmxMode& mode = evaluator_.mode();
+    const std::vector<ChannelInstance>& instances = evaluator_.channels();
+    const std::vector<GeometryInstance>& tree = evaluator_.geometry();
+    const std::vector<std::string> swappable = swappable_kinds();
+    std::vector<std::string> kinds;
+    for (const PixelRow& row : pixel_rows_) {
+        if (std::find(kinds.begin(), kinds.end(), row.kind) == kinds.end()) kinds.push_back(row.kind);
+    }
+    auto kind_of = [&kinds](const std::string& word) {
+        for (const std::string& kind : kinds) {
+            const std::vector<std::string> words = name_words(kind);
+            if (words.size() == 1 && (word == words[0] || word == words[0] + "s")) return kind;
+        }
+        return std::string();
+    };
+    auto row_named = [this](const std::string& kind, long number) {
+        size_t count = 0;
+        for (const PixelRow& row : pixel_rows_) count += row.kind == kind ? 1 : 0;
+        const std::string name = number > 0 && count > 1 ? kind + " " + std::to_string(number) : kind;
+        for (const PixelRow& row : pixel_rows_) {
+            if (row.kind == kind && row.name == name && (number > 0) == (count > 1)) return row.name;
+        }
+        return std::string();
+    };
+    // The kind of cells that hang under a channel's part, where that is one kind only.
+    auto kind_under = [&](int geometry) {
+        std::string found;
+        for (const PixelRow& row : pixel_rows_) {
+            for (int beam : row.beams) {
+                for (int node = beams_[static_cast<size_t>(beam)].geometry; node >= 0; node = tree[static_cast<size_t>(node)].parent) {
+                    if (node != geometry) continue;
+                    if (!found.empty() && found != row.kind) return std::string();
+                    found = row.kind;
+                    break;
+                }
+            }
+        }
+        return found;
+    };
+
+    // What a channel set's name asks for, if anything. Every word of it must be one that such a
+    // setting is worded in, so that "Strobe 1 Normal" or "Tilt Invert On" asks for nothing.
+    auto commands_of = [&](std::string_view name, const std::string& context) {
+        std::vector<PixelCommand> out;
+        const std::vector<std::string> words = name_words(name);
+        if (words.empty()) return out;
+        auto has = [&words](const char* word) { return std::find(words.begin(), words.end(), word) != words.end(); };
+        for (const std::string& word : words) {
+            static const char* const known[] = {"invert", "swap", "on", "off", "normal", "alignment", "and", "pixel", "pixels"};
+            if (!all_digits(word) && kind_of(word).empty() &&
+                std::none_of(std::begin(known), std::end(known), [&word](const char* k) { return word == k; })) {
+                return out;
+            }
+        }
+        const bool on = words.back() == "on", off = words.back() == "off";
+        if (has("swap")) {
+            // A control channel's "Plate Swap On".
+            if (!on && !off) return out;
+            std::string kind;
+            for (const std::string& word : words) {
+                if (kind.empty()) kind = kind_of(word);
+            }
+            if (kind.empty()) kind = context;
+            if (std::find(swappable.begin(), swappable.end(), kind) != swappable.end()) out.push_back({PixelCommand::Swap, kind, on, false});
+            return out;
+        }
+        if (has("invert") && (on || off)) {
+            // A control channel's "Plate 1 Invert On".
+            std::string kind;
+            long number = 0;
+            for (size_t i = 0; i < words.size(); ++i) {
+                if (kind.empty()) kind = kind_of(words[i]);
+                if (number == 0 && all_digits(words[i])) number = std::strtol(words[i].c_str(), nullptr, 10);
+            }
+            if (kind.empty()) kind = context;
+            const std::string row = kind.empty() ? std::string() : row_named(kind, number);
+            if (!row.empty()) out.push_back({PixelCommand::Invert, row, on, false});
+            return out;
+        }
+        if (!has("invert") && !has("normal")) return out;
+        // A channel that says how the rows stand: its own part's kind first, as a file may word a
+        // tube's channel as it words the plate's.
+        std::string kind = context;
+        for (const std::string& word : words) {
+            if (kind.empty()) kind = kind_of(word);
+        }
+        if (kind.empty()) return out;
+        if (has("normal") && has("alignment") && !has("invert")) {
+            for (const PixelRow& row : pixel_rows_) {
+                if (row.kind == kind) out.push_back({PixelCommand::Invert, row.name, false, true});
+            }
+            return out;
+        }
+        // "Plate 1 > 2 Invert", "Plate 1 Invert: Plate 2 Normal": each part names rows and how they stand.
+        size_t start = 0;
+        while (start <= name.size()) {
+            size_t stop = name.find_first_of(":;,", start);
+            if (stop == std::string_view::npos) stop = name.size();
+            const std::vector<std::string> part = name_words(name.substr(start, stop - start));
+            const bool inverted = std::find(part.begin(), part.end(), "invert") != part.end();
+            const bool normal = std::find(part.begin(), part.end(), "normal") != part.end();
+            if (inverted != normal) {
+                for (const std::string& word : part) {
+                    if (!all_digits(word)) continue;
+                    const std::string row = row_named(kind, std::strtol(word.c_str(), nullptr, 10));
+                    if (!row.empty()) out.push_back({PixelCommand::Invert, row, inverted, true});
+                }
+            }
+            start = stop + 1;
+        }
+        return out;
+    };
+
+    for (size_t i = 0; i < instances.size(); ++i) {
+        const ChannelInstance& instance = instances[i];
+        if (instance.offsets.empty()) continue;    // a virtual channel says what the console does, not the fixture
+        const DmxChannel& channel = mode.channels[static_cast<size_t>(instance.channel)];
+        const std::string context = instance.geometry_index >= 0 ? kind_under(instance.geometry_index) : std::string();
+        for (size_t l = 0; l < channel.logical_channels.size(); ++l) {
+            const LogicalChannel& logical = channel.logical_channels[l];
+            for (size_t f = 0; f < logical.functions.size(); ++f) {
+                const ChannelFunction& function = logical.functions[f];
+                for (size_t c = 0; c < function.channel_sets.size(); ++c) {
+                    std::vector<PixelCommand> commands = commands_of(function.channel_sets[c].name, context);
+                    if (commands.empty()) continue;
+                    pixel_switches_.push_back(PixelSwitch{static_cast<int>(i), static_cast<int>(l), static_cast<int>(f), static_cast<int>(c), std::move(commands)});
+                }
+            }
+        }
+    }
+}
+
+void FixtureModel::pixel_commands(const std::vector<ChannelValue>& values, std::vector<PixelCommand>& out) const {
+    out.clear();
+    for (const PixelSwitch& entry : pixel_switches_) {
+        if (static_cast<size_t>(entry.channel_instance) >= values.size()) continue;
+        const ChannelValue& value = values[static_cast<size_t>(entry.channel_instance)];
+        if (value.logical_channel != entry.logical_channel || value.function != entry.function || value.channel_set != entry.channel_set) continue;
+        out.insert(out.end(), entry.commands.begin(), entry.commands.end());
+    }
+}
+
+namespace {
+
+void apply_pixel_command(PixelOrder& order, const PixelCommand& command) {
+    std::vector<std::string>& names = command.what == PixelCommand::Swap ? order.swapped : order.inverted;
+    const bool has = command.what == PixelCommand::Swap ? order.swaps(command.target) : order.inverts(command.target);
+    if (command.on && !has) names.push_back(command.target);
+    if (!command.on && has) {
+        names.erase(std::remove_if(names.begin(), names.end(), [&command](const std::string& name) { return text::iequals(name, command.target); }),
+                    names.end());
+    }
+}
+
+}  // namespace
+
+void PixelMemory::set_menu(const PixelOrder& menu) {
+    memory_ = menu;
+    order_ = menu;
+    held_.clear();
+    held_for_ = 0.0;
+    held_taken_ = false;
+}
+
+bool PixelMemory::step(const std::vector<PixelCommand>& active, double seconds, std::vector<PixelCommand>* taken) {
+    std::vector<PixelCommand> held;
+    for (const PixelCommand& command : active) {
+        if (!command.live) held.push_back(command);
+    }
+    if (held != held_) {
+        held_ = std::move(held);
+        held_for_ = 0.0;
+        held_taken_ = false;
+    } else {
+        held_for_ += std::max(seconds, 0.0);
+    }
+    if (!held_.empty() && !held_taken_ && held_for_ >= kHoldSeconds) {
+        held_taken_ = true;
+        for (const PixelCommand& command : held_) {
+            apply_pixel_command(memory_, command);
+            if (taken) taken->push_back(command);
+        }
+    }
+    PixelOrder now = memory_;
+    for (const PixelCommand& command : active) {
+        if (command.live) apply_pixel_command(now, command);
+    }
+    const bool changed = now != order_;
+    order_ = std::move(now);
+    return changed;
 }
 
 const FixtureModel::FunctionInfo* FixtureModel::active(int channel_instance, const ChannelValue& value) const {
