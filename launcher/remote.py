@@ -34,6 +34,7 @@ STATIC = {"/": ("remote.html", "text/html; charset=utf-8"), "/remote.js": ("remo
           "/remote.css": ("remote.css", "text/css; charset=utf-8"), "/icon.png": ("icon.png", "image/png")}
 TRIES, ALL_TRIES, WITHIN = 5, 30, 60.0
 MOST_DEVICES = 50
+MOST_CONNECTIONS = 150    # open at once: phones keep one or two each
 COOKIE = "openviz"
 
 
@@ -82,7 +83,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self._read = True
         try:
             body = json.loads(self.rfile.read(length) or b"{}")
-        except ValueError:
+        except (ValueError, RecursionError):
             return None
         return body if isinstance(body, dict) else None
 
@@ -130,6 +131,25 @@ class _Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
+    def __init__(self, *args):
+        self._open = threading.BoundedSemaphore(MOST_CONNECTIONS)
+        super().__init__(*args)
+
+    def process_request(self, request, client_address):
+        if not self._open.acquire(blocking=False):    # somebody opens them by the hundred: Openviz does not run out of threads for it
+            return self.shutdown_request(request)
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._open.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._open.release()
+
     def handle_error(self, request, client_address):
         pass    # a phone that went away in the middle of an answer is no news
 
@@ -169,7 +189,7 @@ class RemotePanel:
 
     def known(self, token):
         with self._lock:
-            return next((device for key, device in self._devices.items() if hmac.compare_digest(key, token)), None)
+            return next((device for key, device in self._devices.items() if hmac.compare_digest(key.encode("ascii"), token.encode("utf-8", "replace"))), None)
 
     def enter(self, address, code, what=""):
         """A device enters a passcode: (its token, "") if it is right, else (None, why not)."""
@@ -180,7 +200,7 @@ class RemotePanel:
                     tries.popleft()
             if len(self._wrong[address]) >= TRIES or sum(map(len, self._wrong.values())) >= ALL_TRIES:
                 return None, "Too many wrong passcodes. Wait a minute and try again."
-            if not isinstance(code, str) or not hmac.compare_digest(code.strip().encode(), self.code.encode()):
+            if not isinstance(code, str) or not hmac.compare_digest(code.strip().encode("utf-8", "replace"), self.code.encode("utf-8")):
                 self._wrong[address].append(now)
                 return None, "That is not the passcode. It is shown in Openviz under Connections."
             if len(self._devices) >= MOST_DEVICES:

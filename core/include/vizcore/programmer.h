@@ -21,10 +21,12 @@ struct Wish {
     std::optional<std::array<double, 3>> aim;       // a place to point at, metres in the fixture's own coordinates
     std::optional<double> pan, tilt;                // degrees, as the file counts them
     std::optional<int> gobo;                        // a slot of the first gobo wheel, from 1 (the first is open in nearly every file)
+    std::optional<double> gobo_degrees;            // how far that gobo is turned in its place, where it can be
+    std::optional<int> prism;                       // 0: none in the beam; 1: its first prism, 2 the next, by the levels of its channel
     std::optional<double> frost, iris;              // 0 none to 1 full; 1 open to 0 closed as far as it goes
 };
 
-// What of a wish the fixture could do nothing about: "dimmer", "color", "zoom", "aim", "pan", "tilt", "gobo", "frost", "iris".
+// What of a wish the fixture could do nothing about: "dimmer", "color", "zoom", "aim", "pan", "tilt", "gobo", "goboturn", "prism", "frost", "iris".
 using CannotDo = std::vector<std::string>;
 
 // Writes a wish into a fixture's own slots (`frame`: break 1 from its first slot, as long as its

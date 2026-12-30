@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "LvRig.h"
 #include "Subsystems/WorldSubsystem.h"
+#include "vizcore/camera_path.h"
 #include "LvShowSubsystem.generated.h"
 
 class ALvFixtureActor;
@@ -229,6 +230,9 @@ private:
 	FString ViewsPath() const;
 	void LoadViews();
 	void SaveViews() const;
+	void TellViews() const;
+	void FollowViewsFile();
+	mutable FDateTime ViewsStamp;    // the views file as last read or written here
 	void GlideTo(const FVector& Location, const FRotator& Rotation);
 	void TakePicture(int32 Width = 0, int32 Height = 0);
 	// Has the engine draw the present view once at that size and write it to `Path` (a PNG).
@@ -259,6 +263,7 @@ private:
 	int64 RenderFrame = 0;
 	int64 RenderFrames = 0;          // how many the movie will have
 	double RenderSaidAt = 0.0;
+	double RenderBegan = 0.0;     // by the clock on the wall, for films that go by it
 	TSharedPtr<viz::DmxRecordingReader> Reader;
 	void StepRender();
 	// A render at a size of its own (-LvRenderSize=3840x2160), larger than the window can be: each
@@ -284,10 +289,16 @@ private:
 	FView StartView;             // where the view began: the 0 key goes back to it
 	bool bGliding = false;       // on the way to a recalled view
 	double GlideStarted = 0.0;
-	FVector GlideFrom = FVector::ZeroVector;
-	FVector GlideEnd = FVector::ZeroVector;
-	FQuat GlideFromTurn = FQuat::Identity;
-	FQuat GlideEndTurn = FQuat::Identity;
+	double GlideSeconds = 0.5;      // how long the glide under way takes
+	double GlideWanted = 0.5;       // and the next one will
+	int32 GlideThen = -1;           // the view it is to go on to without resting at that one, and in how long; -1: none
+	double GlideThenSeconds = 0.5;
+	static constexpr double kCoast = 0.5;    // seconds it goes on by itself, waiting to be told of that view
+	viz::CameraKey GlideFrom, GlideEnd;     // the glide under way, by the subsystem's own clock
+	viz::CameraSpeed GlideLeaving, GlideReaching;
+	bool GlidesOn() const;
+	static viz::CameraKey CameraKeyOf(const FVector& Location, const FRotator& Rotation, double Seconds);
+	static void PlaceCamera(APlayerController& Controller, APawn& Pawn, const viz::CameraKey& Key);
 	FString PicturesFolder;      // where the P key saves pictures
 
 	TArray<TWeakObjectPtr<ALvFixtureActor>> Fixtures;
@@ -350,6 +361,9 @@ private:
 	FVector PerspectiveFrom = FVector::ZeroVector;
 	FRotator PerspectiveTurn = FRotator::ZeroRotator;
 	bool bOrthoMoved = true;
+	FString FilmClockFile;           // how a timeline that Openviz plays runs, for the films on screens; and what it said last
+	FString FilmClockText;
+	void FollowFilmClock();
 	FString PictureFile;             // Openviz's picture settings, taken up while the show is open
 	FDateTime PictureStamp;
 	float ExposureNow = -8.0f;
@@ -428,9 +442,11 @@ private:
 	bool bNumberStored[10];
 	void StoreView(int32 Index);
 	void RecallView(int32 Index);
+	void AskView(const FString& Value);    // "3", "3:12", "3:12>5:8", "top", "front", "side"
 	// -LvViewSelfTest: the keys pressed in turn and what was expected of them.
 	int32 ViewTestStage = -1;
 	double ViewTestAt = 0.0;
+	double ViewTestBegan = 0.0;
 	int32 ViewTestPassed = 0;
 	int32 ViewTestFailed = 0;
 	FVector ViewTestFrom = FVector::ZeroVector;

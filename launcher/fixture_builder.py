@@ -23,6 +23,8 @@ import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 
+import manual_ranges
+
 DESCRIPTION_FILE = "openviz-builder.json"
 
 # What a DMX channel can do: key -> (label, group, GDTF attribute, the key of the channel it is the fine half of).
@@ -60,7 +62,17 @@ FUNCTIONS = {
     "zoom_fine": ("Zoom Fine", "Beam", "Zoom", "zoom"),
     "focus": ("Focus", "Beam", "Focus1", None),
     "focus_fine": ("Focus Fine", "Beam", "Focus1", "focus"),
+    "pixels": ("Pixels", "Pixels", "", None),    # an LED bar's: every pixel's own channels, one pixel after another
 }
+# What each pixel of a bar takes: key -> (label, the kinds of its channels in their order).
+PIXELS = {
+    "rgb": ("RGB", ["red", "green", "blue"]), "rgbw": ("RGBW", ["red", "green", "blue", "white"]), "rgba": ("RGBA", ["red", "green", "blue", "amber"]),
+    "rgbaw": ("RGBAW", ["red", "green", "blue", "amber", "white"]), "rgbawuv": ("RGBAW + UV", ["red", "green", "blue", "amber", "white", "uv"]),
+    "rgbl": ("RGBL (Lime)", ["red", "green", "blue", "lime"]), "grb": ("GRB", ["green", "red", "blue"]), "dimmer": ("Dimmer", ["dimmer"]),
+    "drgb": ("Dimmer, RGB", ["dimmer", "red", "green", "blue"]), "drgbw": ("Dimmer, RGBW", ["dimmer", "red", "green", "blue", "white"]),
+}
+MOST_PIXELS = 170    # as many of three channels as a universe has room for
+RANGED = tuple(manual_ranges.DOES)    # the kinds whose ranges of values can be given as a manual lists them
 FINE = {key: entry[3] for key, entry in FUNCTIONS.items() if entry[3]}
 SINGLE = [key for key in FUNCTIONS if key not in ("unused", "control")]    # at most once in a mode
 
@@ -73,6 +85,7 @@ LAYOUTS = {
     "wash": ["pan", "pan_fine", "tilt", "tilt_fine", "speed", "red", "green", "blue", "white", "cto", "zoom", "shutter", "dimmer", "dimmer_fine", "control"],
     "par": ["dimmer", "red", "green", "blue", "white", "shutter"],
     "dimmer": ["dimmer"],
+    "bar": ["pixels"],
 }
 
 # Fixtures to start from, with typical figures for their kind: to be corrected from the manual. The
@@ -102,6 +115,9 @@ TEMPLATES = [
     ("blinder", "Blinder, 2-Lite", {"kind": "static", "lamp": "Tungsten", "beam_type": "Wash", "lumens": 30000, "beam_angle": 40, "field_angle": 70,
                                     "zoom_min": 0, "zoom_max": 0, "color_temperature": 3000, "width": 0.6, "depth": 0.2, "height": 0.3, "weight": 6, "power": 1300,
                                     "colors": 0, "gobos": 0, "prism_facets": 0, "layout": "dimmer"}),
+    ("bar", "LED Bar with Pixels", {"kind": "bar", "lamp": "LED", "beam_type": "Wash", "lumens": 6000, "beam_angle": 15, "field_angle": 25, "zoom_min": 0,
+                                    "zoom_max": 0, "color_temperature": 6500, "width": 1.0, "depth": 0.1, "height": 0.16, "weight": 9, "power": 250, "pixels": 16,
+                                    "tilt_range": 180, "colors": 0, "gobos": 0, "prism_facets": 0, "layout": "bar"}),
 ]
 
 DEFAULT_COLORS = [("Red", "#e8182b"), ("Orange", "#ff7a12"), ("Yellow", "#ffd60a"), ("Green", "#21c25e"), ("Cyan", "#16c7e8"),
@@ -155,6 +171,12 @@ def _number(spec, key, low, high, what):
     return value
 
 
+def mode_slots(mode):
+    """How many DMX channels a mode takes: a row each, and the pixels as many as they have."""
+    each = len(PIXELS[mode["pixel"]][1]) * mode["pixels"] if "pixels" in mode["channels"] else 0
+    return len(mode["channels"]) - ("pixels" in mode["channels"]) + each
+
+
 def check(spec):
     """The description as it will be built, with every number in range; raises BuildError."""
     if not isinstance(spec, dict):
@@ -167,7 +189,7 @@ def check(spec):
         if len(text) > 80 or any(ch in text for ch in "@/\\:*?\"<>|"):
             raise BuildError(f"{what} can be up to 80 characters, without @ / \\ : * ? \" < > |.")
         out[key] = text
-    out["kind"] = "static" if spec.get("kind") == "static" else "moving"
+    out["kind"] = spec.get("kind") if spec.get("kind") in ("static", "bar") else "moving"
     out["lamp"] = spec.get("lamp") if spec.get("lamp") in ("LED", "Discharge", "Tungsten") else "LED"
     out["beam_type"] = spec.get("beam_type") if spec.get("beam_type") in ("Spot", "Wash", "Beam") else "Spot"
     out["lumens"] = _number(spec, "lumens", 1, 500000, "Luminous flux")
@@ -182,6 +204,7 @@ def check(spec):
     out["tilt_range"] = _number(spec, "tilt_range", 90, 360, "Tilt range")
     for key, what in (("width", "Width"), ("depth", "Depth"), ("height", "Height")):
         out[key] = _number(spec, key, 0.03, 3, what)
+    out["pixels"] = int(_number(dict(spec, pixels=spec.get("pixels") or 16), "pixels", 1, MOST_PIXELS, "Number of pixels"))
     out["weight"] = _number(spec, "weight", 0, 500, "Weight")
     out["power"] = _number(spec, "power", 0, 10000, "Power")
     colors = spec.get("colors") or []
@@ -223,8 +246,18 @@ def check(spec):
         for fine, coarse in FINE.items():
             if fine in channels and coarse not in channels:
                 raise BuildError(f"The mode {name} has {FUNCTIONS[fine][0]} without {FUNCTIONS[coarse][0]}.")
+        if "pixels" in channels and out["kind"] != "bar":
+            raise BuildError(f"The mode {name} has pixels, but the fixture is not an LED bar. Set its kind to LED bar.")
         if out["kind"] == "static" and any(key in channels for key in ("pan", "tilt", "speed")):
             raise BuildError(f"The mode {name} has pan or tilt, but the fixture is static. Make it a moving head.")
+        if out["kind"] == "bar" and "pan" in channels:
+            raise BuildError(f"The mode {name} has pan, but an LED bar only tilts.")
+        entry = {"name": name, "channels": list(channels)}
+        if "pixels" in channels:
+            entry["pixels"] = int(_number(dict(mode, pixels=mode.get("pixels") or out["pixels"]), "pixels", 1, MOST_PIXELS, f"The mode {name}: number of pixels"))
+            entry["pixel"] = mode.get("pixel") if mode.get("pixel") in PIXELS else "rgb"
+        if mode_slots(entry) > 512:
+            raise BuildError(f"The mode {name} takes {mode_slots(entry)} channels, and a DMX universe has 512.")
         if "color_wheel" in channels and not out["colors"]:
             raise BuildError(f"The mode {name} has a colour wheel channel: add the wheel's colours.")
         if ("gobo" in channels or "gobo_rotation" in channels) and not out["gobos"]:
@@ -233,10 +266,44 @@ def check(spec):
             raise BuildError(f"The mode {name} has a prism channel: set the prism's facets.")
         if "zoom" in channels and not (out["zoom_max"] > out["zoom_min"] > 0):
             raise BuildError(f"The mode {name} has a zoom channel: set the narrowest and widest zoom.")
-        out["modes"].append({"name": name, "channels": list(channels)})
+        out["modes"].append(entry)
+    out["ranges"] = _check_ranges(spec.get("ranges"), out)
     out["id"] = str(spec.get("id") or "")
     if not re.fullmatch(r"[0-9A-Fa-f-]{36}", out["id"]):
         out["id"] = str(uuid.uuid4()).upper()
+    return out
+
+
+def _check_ranges(ranges, spec):
+    """The ranges of values given for the kinds of channel some mode has (manual_ranges.py), in order, each checked."""
+    out = {}
+    for key, entries in (ranges if isinstance(ranges, dict) else {}).items():
+        if key not in RANGED or not entries or not any(key in mode["channels"] for mode in spec["modes"]):
+            continue
+        label = FUNCTIONS[key][0]
+        known = dict(manual_ranges.DOES[key])
+        slots = 1 + (len(spec["colors"]) if key == "color_wheel" else spec["gobos"])
+        if not isinstance(entries, list) or len(entries) > manual_ranges.MOST:
+            raise BuildError(f"{label}: a channel can have up to {manual_ranges.MOST} ranges.")
+        kept = {}
+        for entry in entries:
+            start = entry.get("from") if isinstance(entry, dict) else None
+            if isinstance(start, bool) or not isinstance(start, (int, float)) or start != start or int(start) != start or not 0 <= start <= 255:
+                raise BuildError(f"{label}: a range starts at a whole value from 0 to 255.")
+            start = int(start)
+            if start in kept:
+                raise BuildError(f"{label}: two ranges start at {start}.")
+            if entry.get("does") not in known:
+                raise BuildError(f"{label}: choose what the range from {start} does.")
+            kept[start] = {"from": start, "does": entry["does"]}
+            if manual_ranges.has_slot(key, entry["does"]):
+                slot = entry.get("slot")
+                if isinstance(slot, bool) or not isinstance(slot, int) or not 1 <= slot <= slots:
+                    raise BuildError(f"{label}: the range from {start} names a slot the wheel does not have. It has {slots}, the open one included.")
+                kept[start]["slot"] = slot
+        if 0 not in kept:
+            raise BuildError(f"{label}: the first range must start at 0.")
+        out[key] = [kept[start] for start in sorted(kept)]
     return out
 
 
@@ -334,10 +401,14 @@ def gobo_png(pattern, size=128):
 
 def thumbnail_png(spec, size=128):
     """A small picture of the fixture for lists: a moving head's base, yoke and head, or a static
-    fixture's can, dark on white, its lens lit."""
+    fixture's can, or a bar's row of pixels, dark on white, its lens lit."""
     moving = spec["kind"] == "moving"
 
     def shade(x, y):    # x, y from -1 to 1, y up; 0 is black, 255 white
+        if spec["kind"] == "bar":
+            if abs(y) < 0.1 and abs(x) < 0.8:
+                return 215 if abs((x + 0.8) * 5 % 1 - 0.5) < 0.38 else 45
+            return 45 if abs(y) < 0.2 and abs(x) < 0.9 or 0.86 < abs(x) < 0.94 and -0.05 < y < 0.42 or abs(x) < 0.94 and 0.36 < y < 0.42 else 255
         if moving:
             lens = math.hypot(x, y + 0.1) < 0.2
             head = math.hypot(x, y + 0.1) < 0.42
@@ -439,6 +510,11 @@ def _layout(spec):
     if spec["kind"] == "static":
         radius = min(w, d) / 2
         return {"body": (w, d, h), "radius": radius, "lens": radius * 0.72}
+    if spec["kind"] == "bar":
+        # Between two arms under a rail, with room to tilt: the pixels in a row along X, on its underside.
+        arm, rail = min(0.02, w * 0.05), h * 0.08
+        head = (w - 2 * arm - 0.004, d, h * 0.72)
+        return {"rail": rail, "arm": arm, "head": head, "pivot": rail + math.hypot(d / 2, head[2] / 2) + 0.004, "pixel": d * 0.6, "lens": d * 0.3}
     arm = w * 0.12
     head_radius = min((w - 2 * arm) / 2 * 0.94, d / 2)
     base_height, head_length = h * 0.18, h * 0.42
@@ -454,6 +530,13 @@ def _models(spec):
         radius = layout["radius"]
         h = layout["body"][2]
         return {"Body": glb([(_cylinder(radius, -h, 0), BODY), (_cylinder(layout["lens"], -h - 0.004, -h + 0.001), LENS)])}
+    if spec["kind"] == "bar":
+        w, d, arm, (hw, hd, hh) = spec["width"], spec["depth"], layout["arm"], layout["head"]
+        low = -layout["pivot"] - 0.02
+        frame = _box(-w / 2, w / 2, -d * 0.2, d * 0.2, -layout["rail"], 0)
+        for side in (-1, 1):
+            frame += _box(min(side * w / 2, side * (w / 2 - arm)), max(side * w / 2, side * (w / 2 - arm)), -d * 0.2, d * 0.2, low, 0)
+        return {"Base": glb([(frame, BODY)]), "Head": glb([(_box(-hw / 2, hw / 2, -hd / 2, hd / 2, -hh / 2, hh / 2), BODY)])}
     bw, bd, bh = layout["base"]
     yw, yd, yh = layout["yoke"]
     arm = layout["arm"]
@@ -467,8 +550,8 @@ def _models(spec):
 
 # ---------------------------------------------------------------------------------- GDTF writing
 
-def _matrix(z=0.0):
-    return "{1.000000,0.000000,0.000000,0.000000}{0.000000,1.000000,0.000000,0.000000}{0.000000,0.000000,1.000000,%.6f}{0,0,0,1}" % z
+def _matrix(z=0.0, x=0.0):
+    return "{1.000000,0.000000,0.000000,%.6f}{0.000000,1.000000,0.000000,0.000000}{0.000000,0.000000,1.000000,%.6f}{0,0,0,1}" % (x, z)
 
 
 def _dmx(value, size):
@@ -491,9 +574,80 @@ def _function(logical, name, attribute, start, default, low, high, wheel=""):
     return ET.SubElement(logical, "ChannelFunction", attributes)
 
 
-def _even(count, size=256):
-    """Where each of `count` equal ranges of a channel starts."""
-    return [round(k * size / count) for k in range(count)]
+STROBE = (1.0, 20.0)     # flashes a second, slow and fast: manuals seldom say more than those two words
+TURN = (5.0, 240.0)      # degrees a second
+
+
+def _speed(does, slow_fast):
+    """The physical range of something that turns or flashes: "turn_back_down" is negative and starts fast."""
+    slow, fast = slow_fast
+    low, high = (fast, slow) if does.endswith("_down") else (slow, fast)
+    return (-low, -high) if "_back" in does else (low, high)
+
+
+def _ranges(logical, spec, key, wheels):
+    """The functions of a channel whose ranges of values each do their own thing: as the manual lists them
+    (spec["ranges"]), or as such channels usually are. Returns the one the channel rests in: a shutter
+    open, so that a console that never touches it still sees light, a wheel at its open slot."""
+    entries = (spec.get("ranges") or {}).get(key) or manual_ranges.usual(key, len(spec["colors"]), spec["gobos"])
+    wheel = wheels.get({"color_wheel": "color", "gobo": "gobo", "gobo_rotation": "gobo", "prism": "prism", "prism_rotation": "prism"}.get(key), "")
+    slot_names = ["Open"] + ([entry["name"] for entry in spec["colors"]] if key == "color_wheel" else GOBO_PATTERNS[:spec["gobos"]] if key == "gobo" else ["Prism"])
+    names, made = {}, []
+
+    def function(name, attribute, entry, low, high, default=None):
+        names[name] = names.get(name, 0) + 1    # no two functions of a channel may be called the same
+        start = f"{entry['from']}/1"
+        made.append((entry, _function(logical, name if names[name] == 1 else f"{name} {names[name]}", attribute, start, start if default is None else f"{default}/1", low, high, wheel)))
+        return made[-1][1]
+
+    def chosen(entry, slot, attribute, name, words="", physical=(None, None)):
+        """A range that brings a slot in: a channel set, in the function of the ranges before it where they say the same kind of thing."""
+        if not made or made[-1][1].get("Attribute") != attribute or not made[-1][1].findall("ChannelSet"):
+            function(name, attribute, entry, *((0, 1) if physical[0] is None else physical))
+        _sets(made[-1][1], [(slot_names[slot - 1] + words, f"{entry['from']}/1", slot, *physical)])
+
+    for index, entry in enumerate(entries):
+        does, slot = entry["does"], entry.get("slot", 1)
+        if key in ("shutter", "strobe"):
+            if does in ("closed", "open", "nothing"):
+                lit = 0 if does == "closed" else 1
+                function({"closed": "Closed", "open": "Open", "nothing": "No Function"}[does], "Shutter1", entry, lit, lit)
+            else:
+                name, attribute = {"strobe": ("Strobe", "Shutter1Strobe"), "pulse": ("Pulse", "Shutter1StrobePulse"), "random": ("Random Strobe", "Shutter1StrobeRandom")}[does.replace("_down", "")]
+                function(name, attribute, entry, *_speed(does, STROBE))
+        elif key in ("gobo_rotation", "prism_rotation"):
+            part = "Gobo1" if key == "gobo_rotation" else "Prism1"
+            if does in ("index", "nothing"):
+                function("Index" if does == "index" else "No Function", f"{part}Pos", entry, 0, 360 if does == "index" else 0)
+            elif does == "both":
+                end = entries[index + 1]["from"] if index + 1 < len(entries) else 256
+                function("Rotation", f"{part}PosRotate", entry, -TURN[1], TURN[1], (entry["from"] + end) // 2)
+            else:
+                function("Stopped" if does == "stop" else "Backward" if "_back" in does else "Forward", f"{part}PosRotate", entry, *((0, 0) if does == "stop" else _speed(does, TURN)))
+        elif key == "prism":
+            if does in ("out", "in", "nothing"):
+                chosen(entry, 2 if does == "in" else 1, "Prism1", "Prism")
+            else:
+                chosen(entry, 2, "Prism1SelectSpin", "Prism Rotating", ", Rotating", _speed(does, TURN))
+        else:
+            part = "Color1" if key == "color_wheel" else "Gobo1"
+            if does in ("slot", "nothing"):
+                chosen(entry, slot, part, "Colour" if key == "color_wheel" else "Gobo")
+            elif does == "half":    # the wheel held between this slot and the next
+                angle = (slot - 0.5) / len(slot_names) * 360.0
+                function(f"{slot_names[slot - 1]} / {slot_names[slot % len(slot_names)]}", "Color1WheelIndex", entry, angle, angle)
+            elif does == "shake":
+                chosen(entry, slot, "Gobo1SelectShake", "Gobo Shake", ", Shaking", (1.0, 8.0))
+            elif does in ("turn", "turn_back"):
+                chosen(entry, slot, "Gobo1SelectSpin", "Gobo Rotating", ", Rotating", _speed(does, TURN))
+            else:
+                function("Wheel Spin Backward" if "_back" in does else "Wheel Spin", f"{part}WheelSpin", entry, *_speed(does, TURN))
+
+    rest = {"shutter": ("open", "nothing"), "strobe": ("open", "nothing"), "prism": ("out", "nothing")}.get(key, ("slot", "index", "stop", "both"))
+    for entry, element in made:
+        if entry["does"] in rest and entry.get("slot", 1) == 1:
+            return element
+    return made[0][1]
 
 
 def _channel(channels, spec, key, offsets, geometry, wheels, number=1):
@@ -508,16 +662,8 @@ def _channel(channels, spec, key, offsets, geometry, wheels, number=1):
     first = None
     if key == "dimmer":
         first = _function(logical, "Dimmer", "Dimmer", _dmx(0, bytes_), _dmx(0, bytes_), 0, 1)
-    elif key == "shutter":
-        # Closed, open, strobe slow to fast, open: the usual order. It starts open, so that a console
-        # that never touches it still sees light, as with most fixtures' files.
-        _function(logical, "Closed", "Shutter1", "0/1", "0/1", 0, 0)
-        first = _function(logical, "Open", "Shutter1", "32/1", "32/1", 1, 1)
-        _function(logical, "Strobe", "Shutter1Strobe", "64/1", "64/1", 1, 20)
-        _function(logical, "Open 2", "Shutter1", "224/1", "224/1", 1, 1)
-    elif key == "strobe":
-        first = _function(logical, "Strobe Off", "Shutter1", "0/1", "0/1", 1, 1)
-        _function(logical, "Strobe", "Shutter1Strobe", "10/1", "10/1", 1, 25)
+    elif key in RANGED:
+        first = _ranges(logical, spec, key, wheels)
     elif key in ("pan", "tilt"):
         span = spec["pan_range"] if key == "pan" else spec["tilt_range"]
         first = _function(logical, key.capitalize(), attribute, _dmx(0, bytes_), _dmx(full // 2, bytes_), -span / 2, span / 2)
@@ -533,25 +679,6 @@ def _channel(channels, spec, key, offsets, geometry, wheels, number=1):
         first = _function(logical, "Zoom", "Zoom", _dmx(0, bytes_), _dmx(full // 2, bytes_), spec["zoom_min"], spec["zoom_max"])
     elif key == "focus":
         first = _function(logical, "Focus", "Focus1", _dmx(0, bytes_), _dmx(full // 2, bytes_), 0, 1)
-    elif key == "color_wheel":
-        slots = 1 + len(spec["colors"])
-        first = _function(logical, "Colour", "Color1", "0/1", "0/1", 0, 1, wheels["color"])
-        starts = _even(slots)
-        _sets(first, [((["Open"] + [c["name"] for c in spec["colors"]])[k], f"{starts[k]}/1", k + 1, None, None) for k in range(slots)])
-    elif key == "gobo":
-        slots = 1 + spec["gobos"]
-        first = _function(logical, "Gobo", "Gobo1", "0/1", "0/1", 0, 1, wheels["gobo"])
-        starts = _even(slots)
-        _sets(first, [((["Open"] + GOBO_PATTERNS[:spec["gobos"]])[k], f"{starts[k]}/1", k + 1, None, None) for k in range(slots)])
-    elif key == "gobo_rotation":
-        first = _function(logical, "Index", "Gobo1Pos", "0/1", "0/1", 0, 360, wheels["gobo"])
-        _function(logical, "Rotation", "Gobo1PosRotate", "128/1", "192/1", -240, 240, wheels["gobo"])
-    elif key == "prism":
-        first = _function(logical, "Prism", "Prism1", "0/1", "0/1", 0, 1, wheels["prism"])
-        _sets(first, [("Open", "0/1", 1, None, None), ("Prism", "128/1", 2, None, None)])
-    elif key == "prism_rotation":
-        first = _function(logical, "Index", "Prism1Pos", "0/1", "0/1", 0, 360, wheels["prism"])
-        _function(logical, "Rotation", "Prism1PosRotate", "128/1", "192/1", -240, 240, wheels["prism"])
     else:    # unused, control: says nothing the visualizer acts on
         first = _function(logical, FUNCTIONS[key][0] if key == "unused" else f"Control {number}", attribute, "0/1", "0/1", 0, 1)
     attribute = first.get("Attribute")    # a logical channel is named after its first function, as manufacturers' files have it
@@ -583,6 +710,10 @@ def build_description(spec):
     defined = [("Dimmer", "Dimmer.Dimmer", "LuminousIntensity", "")]
     defined += [("Pan", "Position.PanTilt", "Angle", "PanTilt"), ("Tilt", "Position.PanTilt", "Angle", "PanTilt"),
                 ("PositionMSpeed", "Control.Control", "None", ""), ("Shutter1", "Beam.Beam", "None", ""), ("Shutter1Strobe", "Beam.Beam", "Frequency", ""),
+                ("Shutter1StrobePulse", "Beam.Beam", "Frequency", ""), ("Shutter1StrobeRandom", "Beam.Beam", "Frequency", ""),
+                ("Color1WheelSpin", "Color.Color", "AngularSpeed", ""), ("Color1WheelIndex", "Color.Color", "Angle", ""),
+                ("Gobo1WheelSpin", "Gobo.Gobo", "AngularSpeed", "Gobo1"), ("Gobo1SelectSpin", "Gobo.Gobo", "AngularSpeed", "Gobo1"),
+                ("Gobo1SelectShake", "Gobo.Gobo", "Frequency", "Gobo1"), ("Prism1SelectSpin", "Beam.Beam", "AngularSpeed", "Prism"),
                 ("Color1", "Color.Color", "None", ""), ("ColorAdd_R", "Color.RGB", "ColorComponent", ""), ("ColorAdd_G", "Color.RGB", "ColorComponent", ""),
                 ("ColorAdd_B", "Color.RGB", "ColorComponent", ""), ("ColorAdd_W", "Color.RGB", "ColorComponent", ""), ("ColorAdd_A", "Color.RGB", "ColorComponent", ""),
                 ("ColorAdd_UV", "Color.RGB", "ColorComponent", ""), ("ColorAdd_GY", "Color.RGB", "ColorComponent", ""),
@@ -630,9 +761,27 @@ def build_description(spec):
         "ColorTemperature": f"{spec['color_temperature']:.6f}", "BeamAngle": f"{spec['beam_angle']:.6f}", "FieldAngle": f"{spec['field_angle']:.6f}",
         "BeamRadius": f"{layout['lens']:.6f}", "BeamType": "Wash" if spec["beam_type"] == "Wash" else "Spot", "ThrowRatio": "1.000000",
         "RectangleRatio": "1.777700", "ColorRenderingIndex": "100"}
-    ET.SubElement(models, "Model", {"Name": "Lens", "Length": f"{2 * layout['lens']:.6f}", "Width": f"{2 * layout['lens']:.6f}", "Height": "0.010000",
-                                     "PrimitiveType": "Cylinder"})
-    if moving:
+    trees = {}    # a bar has a tree of parts for each number of pixels its modes have: that number -> (its root, its head)
+    if spec["kind"] != "bar":
+        ET.SubElement(models, "Model", {"Name": "Lens", "Length": f"{2 * layout['lens']:.6f}", "Width": f"{2 * layout['lens']:.6f}", "Height": "0.010000",
+                                         "PrimitiveType": "Cylinder"})
+    if spec["kind"] == "bar":
+        hw, hd, hh = layout["head"]
+        ET.SubElement(models, "Model", {"Name": "Base", "File": "Base", "Length": f"{spec['width']:.6f}", "Width": f"{spec['depth'] * 0.4:.6f}",
+                                         "Height": f"{layout['pivot'] + 0.02:.6f}", "PrimitiveType": "Undefined"})
+        ET.SubElement(models, "Model", {"Name": "Head", "File": "Head", "Length": f"{hw:.6f}", "Width": f"{hd:.6f}", "Height": f"{hh:.6f}", "PrimitiveType": "Undefined"})
+        for count in sorted({mode.get("pixels", spec["pixels"]) for mode in spec["modes"]}):
+            pitch = hw * 0.98 / count
+            ET.SubElement(models, "Model", {"Name": f"Pixel of {count}", "Length": f"{pitch * 0.88:.6f}", "Width": f"{layout['pixel']:.6f}", "Height": "0.004000", "PrimitiveType": "Cube"})
+            root = ET.SubElement(geometries, "Geometry", {"Name": f"Bar {count}", "Model": "Base", "Position": _matrix()})
+            head = ET.SubElement(root, "Axis", {"Name": f"Head {count}", "Model": "Head", "Position": _matrix(-layout["pivot"])})
+            for k in range(count):
+                ET.SubElement(head, "Beam", dict(beam_attributes, Name=f"LED {k + 1} ({count})", Model=f"Pixel of {count}", LuminousFlux=f"{spec['lumens'] / count:.6f}",
+                                                 PowerConsumption=f"{spec['power'] / count:.6f}", BeamRadius=f"{min(pitch * 0.44, layout['pixel'] / 2):.6f}",
+                                                 Position=_matrix(-hh / 2 - 0.003, (k - (count - 1) / 2) * pitch)))
+            trees[count] = (f"Bar {count}", f"Head {count}")
+        root, carriers = "", {}
+    elif moving:
         for name, size in (("Base", layout["base"]), ("Yoke", layout["yoke"])):
             ET.SubElement(models, "Model", {"Name": name, "File": name, "Length": f"{size[0]:.6f}", "Width": f"{size[1]:.6f}", "Height": f"{size[2]:.6f}",
                                              "PrimitiveType": "Undefined"})
@@ -652,9 +801,15 @@ def build_description(spec):
         root, carriers = "Body", {}
     modes = ET.SubElement(fixture, "DMXModes")
     for mode in spec["modes"]:
+        count = mode.get("pixels", spec["pixels"])
+        root, head = trees.get(count, (root, "Beam"))
         element = ET.SubElement(modes, "DMXMode", {"Name": mode["name"], "Geometry": root, "Description": ""})
         channels = ET.SubElement(element, "DMXChannels")
-        slots = {key: index + 1 for index, key in enumerate(mode["channels"]) if key not in ("unused", "control")}
+        at, slot = [], 1    # where each row begins
+        for key in mode["channels"]:
+            at.append(slot)
+            slot += len(PIXELS[mode["pixel"]][1]) * count if key == "pixels" else 1
+        slots = {key: at[index] for index, key in enumerate(mode["channels"]) if key not in ("unused", "control")}
         controls = 0
         last = len(mode["channels"]) - 1
         for index, key in enumerate(mode["channels"]):
@@ -665,13 +820,19 @@ def build_description(spec):
             # are counted: Control1, Control2 and so on, as GDTF numbers them.
             if key == "unused" and index != last:
                 continue
-            offsets = [index + 1]
+            if key == "pixels":
+                each = PIXELS[mode["pixel"]][1]
+                for k in range(count):
+                    for n, own in enumerate(each):
+                        _channel(channels, spec, own, [at[index] + k * len(each) + n], f"LED {k + 1} ({count})", names)
+                continue
+            offsets = [at[index]]
             fine = next((f for f, c in FINE.items() if c == key), None)
             if fine and fine in slots:
                 offsets.append(slots[fine])
             if key == "control":
                 controls += 1
-            _channel(channels, spec, key, offsets, carriers.get(key, "Beam"), names, controls)
+            _channel(channels, spec, key, offsets, carriers.get(key, head), names, controls)
         ET.SubElement(element, "Relations")
         ET.SubElement(element, "FTMacros")
     ET.SubElement(fixture, "Revisions").append(ET.Element("Revision", {"Text": "Openviz Fixture Builder", "UserID": "0"}))
@@ -758,6 +919,21 @@ def placeholder_spec(gdtf_bytes, type_name, in_use=None):
     return spec
 
 
+def _bar_mode(mode):
+    """A console's mode as an LED bar's might be, by its length alone: so many pixels of RGB or RGBW after
+    as few channels for the whole bar as leave a usual number of them. A guess, for the manual to correct."""
+    slots = len(mode["channels"]) if "pixels" not in mode["channels"] else mode_slots(mode)
+    whole = ["dimmer", "shutter", "control"] + ["unused"] * 9
+    if slots <= 8:
+        return {"name": mode["name"], "channels": (["red", "green", "blue"] if slots == 3 else ["red", "green", "blue", "white"] if slots == 4 else LAYOUTS["par"] + ["control", "unused"])[:slots]}
+    for extra in range(len(whole) + 1):
+        for pixel in ("rgb", "rgbw"):
+            count, left = divmod(slots - extra, len(PIXELS[pixel][1]))
+            if not left and count in (4, 5, 6, 8, 10, 12, 14, 15, 16, 18, 20, 24, 25, 28, 30, 32, 36, 40, 48, 50, 60, 64, 72, 80, 90, 96, 100, 120):
+                return {"name": mode["name"], "channels": whole[:extra] + ["pixels"], "pixels": count, "pixel": pixel}
+    return mode
+
+
 def from_template(key, spec=None, keep_modes=False):
     """A description with a template's figures: over `spec` where given (its maker, name and id kept,
     and with `keep_modes` its modes too: those of a console's placeholder, which knows the channel
@@ -768,8 +944,13 @@ def from_template(key, spec=None, keep_modes=False):
     out = dict(default_spec(found["kind"]) if spec is None else spec)
     out.update({key_: value for key_, value in found.items() if key_ not in ("colors", "layout")})
     out["colors"] = [{"name": name, "hex": hex_} for name, hex_ in DEFAULT_COLORS[:found["colors"]]]
+    out.pop("ranges", None)    # they named slots of the wheels that were here
     if not (keep_modes and spec and spec.get("modes")):
         out["modes"] = [{"name": "Standard" if found["layout"] != "dimmer" else "1 Channel", "channels": list(LAYOUTS[found["layout"]])}]
+        if found["layout"] == "bar":
+            out["modes"][0].update(pixels=found["pixels"], pixel="rgb")
+    elif found["layout"] == "bar":
+        out["modes"] = [_bar_mode(mode) for mode in out["modes"]]
     return out
 
 
@@ -779,5 +960,8 @@ def catalogue():
     for key, (label, group, _attribute, coarse) in FUNCTIONS.items():
         groups.setdefault(group, []).append({"key": key, "label": label, "fine_of": coarse})
     return {"groups": [{"name": name, "functions": entries} for name, entries in groups.items()], "layouts": LAYOUTS,
+            "pixels": [{"key": key, "label": label, "channels": len(each)} for key, (label, each) in PIXELS.items()],
             "patterns": GOBO_PATTERNS, "moving": default_spec("moving"), "static": default_spec("static"),
-            "templates": [{"key": key, "label": label} for key, label, _figures in TEMPLATES]}
+            "templates": [{"key": key, "label": label} for key, label, _figures in TEMPLATES],
+            "ranges": {key: [{"key": does, "label": label, "slot": manual_ranges.has_slot(key, does)} for does, label in entries]
+                       for key, entries in manual_ranges.DOES.items()}}

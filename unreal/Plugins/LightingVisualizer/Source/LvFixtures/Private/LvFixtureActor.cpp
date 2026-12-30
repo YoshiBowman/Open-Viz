@@ -1,7 +1,9 @@
 #include "LvFixtureActor.h"
 
 #include "Components/SceneComponent.h"
+#include "Camera/PlayerCameraManager.h"
 #include "Components/SpotLightComponent.h"
+#include "GameFramework/PlayerController.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
@@ -86,6 +88,97 @@ namespace
 		return MakeUniqueObjectName(Outer, USceneComponent::StaticClass(), FName(*Name));
 	}
 }
+
+namespace
+{
+	// Whether all that a beam lands on is one flat thing, told from how far it gets at the places it is felt
+	// at: along a plane, one over the reach changes evenly across the beam. Places where it lands on nothing
+	// say nothing either way. Up to `Spare` places of the outermost ring may be left out if they are what does
+	// not fit; one or two hits alone, further in, might be a truss chord, and are no flat thing.
+	bool LandsFlat(const float (&Reach)[kShadePlaces], double Furthest, int32 Spare)
+	{
+		constexpr int32 kRim = 7;    // the outermost ring's first place
+		const FVector2D* Places = ShadePlaces();
+		bool bLeftOut[kShadePlaces] = {};
+		for (int32 Round = 0;; ++Round)
+		{
+			double M[3][3] = {{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}};
+			double V[3] = {0.0, 0.0, 0.0};
+			int32 Hits = 0;
+			int32 Worst = INDEX_NONE;    // the place that fits least
+			double WorstBy = -1.0;
+			for (int32 Place = 0; Place < kShadePlaces; ++Place)
+			{
+				if (bLeftOut[Place] || Reach[Place] >= Furthest - 1.0)
+				{
+					continue;
+				}
+				const double Row[3] = {1.0, Places[Place].X, Places[Place].Y};
+				const double Inverse = 1.0 / FMath::Max(static_cast<double>(Reach[Place]), 1.0);
+				for (int32 I = 0; I < 3; ++I)
+				{
+					V[I] += Row[I] * Inverse;
+					for (int32 J = 0; J < 3; ++J)
+					{
+						M[I][J] += Row[I] * Row[J];
+					}
+				}
+				++Hits;
+				if (Inverse > WorstBy)    // of too few to tell a plane from: the nearest
+				{
+					WorstBy = Inverse;
+					Worst = Place;
+				}
+			}
+			if (Hits == 0)
+			{
+				return true;
+			}
+			// One over the reach as (a + b x + c y), fitted to the hits by least squares. Three always fit: where
+			// some have been left out there have to be more.
+			const double Det = M[0][0] * (M[1][1] * M[2][2] - M[1][2] * M[2][1]) - M[0][1] * (M[1][0] * M[2][2] - M[1][2] * M[2][0]) +
+				M[0][2] * (M[1][0] * M[2][1] - M[1][1] * M[2][0]);
+			if (Hits >= (Round == 0 ? 3 : 5) && FMath::Abs(Det) > 1e-6)    // else the hits lie in a line across the beam: a plane cannot be told from them
+			{
+				const double A = (V[0] * (M[1][1] * M[2][2] - M[1][2] * M[2][1]) - M[0][1] * (V[1] * M[2][2] - M[1][2] * V[2]) +
+					M[0][2] * (V[1] * M[2][1] - M[1][1] * V[2])) / Det;
+				const double B = (M[0][0] * (V[1] * M[2][2] - M[1][2] * V[2]) - V[0] * (M[1][0] * M[2][2] - M[1][2] * M[2][0]) +
+					M[0][2] * (M[1][0] * V[2] - V[1] * M[2][0])) / Det;
+				const double C = (M[0][0] * (M[1][1] * V[2] - V[1] * M[2][1]) - M[0][1] * (M[1][0] * V[2] - V[1] * M[2][0]) +
+					V[0] * (M[1][0] * M[2][1] - M[1][1] * M[2][0])) / Det;
+				bool bFlat = true;
+				WorstBy = -1.0;
+				for (int32 Place = 0; Place < kShadePlaces; ++Place)
+				{
+					if (bLeftOut[Place] || Reach[Place] >= Furthest - 1.0)
+					{
+						continue;
+					}
+					const double Inverse = A + B * Places[Place].X + C * Places[Place].Y;
+					bFlat = bFlat && FMath::Abs(Reach[Place] - 1.0 / FMath::Max(Inverse, 1e-7)) <= FMath::Max(6.0, 0.02 * Reach[Place]);
+					const double By = FMath::Abs(1.0 / FMath::Max(static_cast<double>(Reach[Place]), 1.0) - Inverse);
+					if (By > WorstBy)
+					{
+						WorstBy = By;
+						Worst = Place;
+					}
+				}
+				if (bFlat)
+				{
+					return true;
+				}
+			}
+			if (Round >= Spare || Worst < kRim)
+			{
+				return false;
+			}
+			bLeftOut[Worst] = true;
+		}
+	}
+}
+
+// For comparing: 0 draws every pixel of a bar on its own.
+static TAutoConsoleVariable<int32> CVarLvJoinPixels(TEXT("lv.JoinPixels"), 1, TEXT("Draw neighbouring pixels of a bar that show the same light as one beam."));
 
 struct ALvFixtureActor::FRuntime
 {
@@ -173,6 +266,14 @@ struct ALvFixtureActor::FRuntime
 	TArray<int32> DrawnBy;
 	TArray<float> Opening;
 	TArray<FVector> OpeningAt;
+	// Rows of pixels, end to end, whose neighbours may be drawn as one beam while they show the same (JoinPixels):
+	// each on one part and pointing one way; and how far apart, in centimetres.
+	struct FPixelRow
+	{
+		TArray<int32> Beams;
+		double Pitch = 0.0;
+	};
+	TArray<FPixelRow> PixelRows;
 	// This frame's light of each beam before it is added up: candela, and its colour.
 	TArray<float> Candela;
 	TArray<FLinearColor> Tint;
@@ -199,6 +300,27 @@ void ALvFixtureActor::SetPixelOrder(const viz::PixelOrder& Order, bool bOwn)
 	}
 	PixelMenu = Order;
 	PixelNow.set_menu(Order);
+}
+
+bool ALvFixtureActor::SetOwnGobos(const TArray<TTuple<FString, int32, UTexture2D*>>& Gobos)
+{
+	bool bSame = Gobos.Num() == OwnGobos.Num();
+	for (int32 Index = 0; bSame && Index < Gobos.Num(); ++Index)
+	{
+		bSame = OwnGobos[Index] == Gobos[Index].Get<2>() && OwnGoboPlaces[Index].Key == Gobos[Index].Get<0>() && OwnGoboPlaces[Index].Value == Gobos[Index].Get<1>();
+	}
+	if (bSame)
+	{
+		return false;
+	}
+	OwnGobos.Reset();
+	OwnGoboPlaces.Reset();
+	for (const TTuple<FString, int32, UTexture2D*>& Gobo : Gobos)
+	{
+		OwnGoboPlaces.Emplace(Gobo.Get<0>(), Gobo.Get<1>());
+		OwnGobos.Add(Gobo.Get<2>());
+	}
+	return true;
 }
 
 ALvFixtureActor::ALvFixtureActor()
@@ -579,6 +701,157 @@ void ALvFixtureActor::BuildComponents()
 		Runtime->Opening[Cluster.leader] = static_cast<float>(Cluster.radius * 100.0);
 		Light->SetSourceRadius(static_cast<float>(Cluster.radius * 100.0));
 	}
+
+	// The rows of pixels, broken where a pixel is drawn by a cluster, sits on another part, points elsewhere or is not
+	// where the row goes on.
+	Runtime->PixelRows.Reset();
+	for (const viz::PixelRow& Row : Runtime->Model->pixel_rows())
+	{
+		FRuntime::FPixelRow Run;
+		auto Finish = [this, &Run]()
+		{
+			if (Run.Beams.Num() >= 2)
+			{
+				Runtime->PixelRows.Add(Run);
+			}
+			Run = FRuntime::FPixelRow();
+		};
+		FVector Step = FVector::ZeroVector;
+		for (int32 Beam : Row.beams)
+		{
+			const USpotLightComponent* Light = BeamLights.IsValidIndex(Beam) && Runtime->DrawnBy[Beam] == Beam ? BeamLights[Beam].Get() : nullptr;
+			if (!Light)
+			{
+				Finish();
+				continue;
+			}
+			if (Run.Beams.Num() > 0)
+			{
+				const USpotLightComponent* Before = BeamLights[Run.Beams.Last()];
+				const USceneComponent* Part = Light->GetAttachParent();
+				const USceneComponent* PartBefore = Before->GetAttachParent();
+				const FVector Next = Light->GetComponentLocation() - Before->GetComponentLocation();
+				const bool bGoesOn = Part && PartBefore && Part->GetAttachParent() == PartBefore->GetAttachParent() &&
+					FVector::DotProduct(Light->GetForwardVector(), Before->GetForwardVector()) > 0.99999 &&
+					Next.Size() > 0.1 && (Run.Beams.Num() == 1 || Next.Equals(Step, 0.2));
+				if (!bGoesOn)
+				{
+					Finish();
+				}
+				else
+				{
+					Step = Next;
+					Run.Pitch = Next.Size();
+				}
+			}
+			Run.Beams.Add(Beam);
+		}
+		Finish();
+	}
+}
+
+void ALvFixtureActor::JoinPixels()
+{
+	// A bar of twenty pixels all blue is twenty narrow cones of the same blue, one inside the next from a hand's
+	// width on. A few neighbours that show the same are drawn as one beam as wide at the bar as they are together:
+	// the light is the same and a fifth of the work. As soon as one of them differs each is drawn by itself again.
+	FRuntime& R = *Runtime;
+	const bool bJoin = CVarLvJoinPixels.GetValueOnGameThread() != 0;
+	if (R.PixelRows.Num() == 0)
+	{
+		return;
+	}
+	// The pixels of a row from Begin up to End as one beam: their light added up, in their colour, or their mixed colour by how bright each is.
+	auto Join = [this, &R](const FRuntime::FPixelRow& Row, int32 Begin, int32 End)
+	{
+		float Sum = 0.0f;
+		FLinearColor Mixed(0.0f, 0.0f, 0.0f, 1.0f);
+		float Narrowest = 1.0e6f, Widest = 0.0f;
+		for (int32 At = Begin; At < End; ++At)
+		{
+			const int32 Beam = Row.Beams[At];
+			const viz::BeamState& State = R.State.beams[static_cast<size_t>(Beam)];
+			if (R.Gates.IsValidIndex(Beam) && R.Gates[Beam].bGated)
+			{
+				return;
+			}
+			Narrowest = FMath::Min(Narrowest, static_cast<float>(FMath::Max(State.field_angle, State.beam_angle)));
+			Widest = FMath::Max(Widest, static_cast<float>(FMath::Max(State.field_angle, State.beam_angle)));
+			Sum += R.Candela[Beam];
+			Mixed += R.Tint[Beam] * R.Candela[Beam];
+		}
+		if (Sum <= 0.0f || End - Begin < 2 || Widest - Narrowest > 0.05f)
+		{
+			return;
+		}
+		for (int32 At = Begin; At < End; ++At)
+		{
+			R.Candela[Row.Beams[At]] = 0.0f;
+		}
+		const int32 Lead = Row.Beams[(Begin + End - 1) / 2];
+		R.Candela[Lead] = Sum;
+		R.Tint[Lead] = FLinearColor(Mixed.R / Sum, Mixed.G / Sum, Mixed.B / Sum);
+		R.Opening[Lead] = static_cast<float>((End - Begin) * Row.Pitch * 0.5);
+		const FVector Middle = (BeamLights[Row.Beams[Begin]]->GetComponentLocation() + BeamLights[Row.Beams[End - 1]]->GetComponentLocation()) * 0.5;
+		R.OpeningAt[Lead] = BeamLights[Lead]->GetComponentTransform().InverseTransformPosition(Middle);
+	};
+	const APlayerController* Viewer = GetWorld() ? GetWorld()->GetFirstPlayerController() : nullptr;
+	const double Away = Viewer && Viewer->PlayerCameraManager ? FVector::Distance(Viewer->PlayerCameraManager->GetCameraLocation(), GetActorLocation()) : 1.0e5;
+	for (const FRuntime::FPixelRow& Row : R.PixelRows)
+	{
+		for (int32 Beam : Row.Beams)
+		{
+			R.Opening[Beam] = 0.0f;
+			R.OpeningAt[Beam] = FVector::ZeroVector;
+		}
+		if (!bJoin)
+		{
+			continue;
+		}
+		const viz::BeamState& First = R.State.beams[static_cast<size_t>(Row.Beams[0])];
+		const double Field = FMath::Clamp(FMath::Max(First.field_angle, First.beam_angle), 1.0, 160.0);
+		// No longer than the beam has spread by 60 cm from the bar: a narrow beam's pixels, a curtain of
+		// light, stay apart however alike they are. And no longer than a fortieth of how far off they are
+		// seen from: close by, in thick haze, one could tell where one group ends and the next begins.
+		const double Longest = FMath::Min(60.0 * FMath::Tan(FMath::DegreesToRadians(Field * 0.5)), Away * 0.025);
+		const int32 Most = FMath::FloorToInt32(Longest / Row.Pitch + 1e-3);
+		if (Most < 2)
+		{
+			continue;
+		}
+		const int32 Count = Row.Beams.Num();
+		const int32 Groups = FMath::DivideAndRoundUp(Count, Most);
+		for (int32 Group = 0; Group < Groups; ++Group)
+		{
+			const int32 Begin = Count * Group / Groups;
+			const int32 End = Count * (Group + 1) / Groups;    // one past the last
+			const int32 Lead = Row.Beams[(Begin + End - 1) / 2];
+			const float Candela = R.Candela[Lead];
+			const FLinearColor Tint = R.Tint[Lead];
+			bool bAlike = End - Begin >= 2 && Candela > 0.0f;
+			for (int32 At = Begin; At < End && bAlike; ++At)
+			{
+				const int32 Beam = Row.Beams[At];
+				const viz::BeamState& State = R.State.beams[static_cast<size_t>(Beam)];
+				bAlike = FMath::Abs(R.Candela[Beam] - Candela) <= 0.01f * Candela && R.Tint[Beam].Equals(Tint, 0.012f) &&
+					FMath::Abs(FMath::Max(State.field_angle, State.beam_angle) - FMath::Max(First.field_angle, First.beam_angle)) < 0.05 &&
+					FMath::Abs(State.beam_angle - First.beam_angle) < 0.05 && !(R.Gates.IsValidIndex(Beam) && R.Gates[Beam].bGated);
+			}
+			if (bAlike)
+			{
+				Join(Row, Begin, End);
+				continue;
+			}
+			// A rainbow, a chase: neighbours that differ are mixed only where they are seen from so far off that a hand's
+			// width from the bar, where they mix by themselves, cannot be told from the bar.
+			const int32 MostMixed = FMath::FloorToInt32(FMath::Min(Longest, Away * 0.0125) / Row.Pitch + 1e-3);
+			const int32 Parts = MostMixed >= 2 ? FMath::DivideAndRoundUp(End - Begin, MostMixed) : 0;
+			for (int32 Part = 0; Part < Parts; ++Part)
+			{
+				Join(Row, Begin + (End - Begin) * Part / Parts, Begin + (End - Begin) * (Part + 1) / Parts);
+			}
+		}
+	}
 }
 
 void ALvFixtureActor::SetTicking(bool bTick)
@@ -654,10 +927,13 @@ void ALvFixtureActor::SetDefaultLook(float DimmerLevel)
 		return;
 	}
 	std::vector<uint8_t> Frame = Runtime->Model->evaluator().default_frame();
-	Runtime->Model->set_dimmers(Frame, DimmerLevel);
 	if (DimmerLevel <= 0.0f)
 	{
 		Runtime->Model->set_dark(Frame);    // one without a dimmer too
+	}
+	else
+	{
+		Runtime->Model->set_full(Frame, DimmerLevel);    // colours and shutters that rest at nothing too
 	}
 	Runtime->Override = TArray<uint8>(Frame.data(), static_cast<int32>(Frame.size()));
 }
@@ -1136,6 +1412,7 @@ void ALvFixtureActor::Tick(float DeltaSeconds)
 		}
 		R.Candela[Cluster.leader] = Sum;
 	}
+	JoinPixels();
 
 	LitBeams = 0;
 	ShadedBeams = 0;
@@ -1301,62 +1578,16 @@ void ALvFixtureActor::Tick(float DeltaSeconds)
 		// Where all that a beam lands on is one flat thing (the floor, a wall, a backdrop), nothing
 		// stands in it, and where it ends is already seen: the surface hides what lies behind it.
 		// Only a beam with something in its way needs its shadow worked out, which is the dear
-		// part of drawing it. Flat is told from the reaches themselves: along a plane, one over
-		// the reach changes evenly across the beam. Places where the beam lands on nothing say
-		// nothing either way; one or two hits alone might be a truss chord, and count as in the way.
+		// part of drawing it.
 		bool bShade = bFeel;
 		if (bFeel)
 		{
-			const FVector2D* Places = ShadePlaces();
-			double M[3][3] = {{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}};
-			double V[3] = {0.0, 0.0, 0.0};
-			int32 Hits = 0;
-			for (int32 Place = 0; Place < kShadePlaces; ++Place)
-			{
-				if (Applied.Reach[Place] >= Furthest - 1.0)
-				{
-					continue;
-				}
-				const double Row[3] = {1.0, Places[Place].X, Places[Place].Y};
-				const double Inverse = 1.0 / FMath::Max(static_cast<double>(Applied.Reach[Place]), 1.0);
-				for (int32 I = 0; I < 3; ++I)
-				{
-					V[I] += Row[I] * Inverse;
-					for (int32 J = 0; J < 3; ++J)
-					{
-						M[I][J] += Row[I] * Row[J];
-					}
-				}
-				++Hits;
-			}
-			bool bFlat = Hits == 0;
-			if (Hits >= 3)
-			{
-				// One over the reach as (a + b x + c y), fitted to the hits by least squares.
-				const double Det = M[0][0] * (M[1][1] * M[2][2] - M[1][2] * M[2][1]) - M[0][1] * (M[1][0] * M[2][2] - M[1][2] * M[2][0]) +
-					M[0][2] * (M[1][0] * M[2][1] - M[1][1] * M[2][0]);
-				if (FMath::Abs(Det) > 1e-6)    // else the hits lie in a line across the beam: a plane cannot be told from them
-				{
-					const double A = (V[0] * (M[1][1] * M[2][2] - M[1][2] * M[2][1]) - M[0][1] * (V[1] * M[2][2] - M[1][2] * V[2]) +
-						M[0][2] * (V[1] * M[2][1] - M[1][1] * V[2])) / Det;
-					const double B = (M[0][0] * (V[1] * M[2][2] - M[1][2] * V[2]) - V[0] * (M[1][0] * M[2][2] - M[1][2] * M[2][0]) +
-						M[0][2] * (M[1][0] * V[2] - V[1] * M[2][0])) / Det;
-					const double C = (M[0][0] * (M[1][1] * V[2] - V[1] * M[2][1]) - M[0][1] * (M[1][0] * V[2] - V[1] * M[2][0]) +
-						V[0] * (M[1][0] * M[2][1] - M[1][1] * M[2][0])) / Det;
-					bFlat = true;
-					for (int32 Place = 0; Place < kShadePlaces && bFlat; ++Place)
-					{
-						const double Reach = Applied.Reach[Place];
-						if (Reach >= Furthest - 1.0)
-						{
-							continue;
-						}
-						const double Fitted = 1.0 / FMath::Max(A + B * Places[Place].X + C * Places[Place].Y, 1e-7);
-						bFlat = FMath::Abs(Reach - Fitted) <= FMath::Max(6.0, 0.02 * Reach);
-					}
-				}
-			}
-			bShade = !bFlat;
+			// Something that only touches the rim, where the light fades out, casts no shadow to be seen: a
+			// place or two of the outermost ring may disagree, by how bright the beam still is out there.
+			const double Fading = FMath::Clamp((0.9 - FMath::Tan(FMath::DegreesToRadians(static_cast<double>(Inner))) / TanHalf) /
+				FMath::Max(1.0 - FMath::Tan(FMath::DegreesToRadians(static_cast<double>(Inner))) / TanHalf, 1e-3), 0.0, 1.0);
+			const double AtRim = 1.0 - Fading * Fading * (3.0 - 2.0 * Fading);
+			bShade = !LandsFlat(Applied.Reach, Furthest, AtRim < 0.35 ? 2 : AtRim < 0.75 ? 1 : 0);
 		}
 		++LitBeams;
 		ShadedBeams += bShade ? 1 : 0;
@@ -1659,6 +1890,13 @@ bool ALvFixtureActor::BuildGateLook(int32 Index, float DeltaSeconds, double Fiel
 			continue;
 		}
 		UTexture2D* Picture = R.Definition->GetPicture(In.wheel, Slot);
+		for (int32 Own = 0; Picture && Own < OwnGoboPlaces.Num(); ++Own)    // a glass of the show's own in its place
+		{
+			if (OwnGoboPlaces[Own].Value == Slot && OwnGoboPlaces[Own].Key == LvToFString(In.wheel->name) && OwnGobos[Own])
+			{
+				Picture = OwnGobos[Own];
+			}
+		}
 		if (!Picture && In.slot == 0 && Library)
 		{
 			Picture = Library->GetOpenHole();    // an empty slot going past is still a hole with dark wheel either side

@@ -253,6 +253,14 @@ void ALvProjectorActor::Show(const FString& Kind, const FString& Value, float In
 		ULvScreenFeeds* Feeds = GetWorld() ? GetWorld()->GetSubsystem<ULvScreenFeeds>() : nullptr;
 		UMediaPlayer* Playing = nullptr;
 		UMediaTexture* Shown = nullptr;
+		if (UTexture* Exact = Feeds && Kind == TEXT("film") ? Feeds->TakeFilm(Value) : nullptr)    // for a video rendered frame by frame
+		{
+			HeldKind = Kind;
+			HeldValue = Value;
+			Picture = Exact;
+			Apply();
+			return;
+		}
 		if (Feeds && Feeds->Take(Kind, Value, Playing, Shown))
 		{
 			Player = Playing;
@@ -279,6 +287,19 @@ void ALvProjectorActor::Show(const FString& Kind, const FString& Value, float In
 			return;
 		}
 		Trouble = FString::Printf(TEXT("the media server stream %s cannot be received"), *Value);
+	}
+	else if (Kind == TEXT("view"))
+	{
+		ULvScreenFeeds* Feeds = GetWorld() ? GetWorld()->GetSubsystem<ULvScreenFeeds>() : nullptr;
+		if (UTexture* Seen = Feeds ? Feeds->TakeView(Value) : nullptr)
+		{
+			HeldKind = Kind;
+			HeldValue = Value;
+			Picture = Seen;
+			Apply();
+			return;
+		}
+		Trouble = FString::Printf(TEXT("\"%s\" is no stored view"), *Value);
 	}
 	else if (Kind != TEXT("pattern"))
 	{
@@ -314,6 +335,10 @@ FString ALvProjectorActor::Describe() const
 	if (Source == TEXT("off") || !Picture)
 	{
 		return TEXT("off");
+	}
+	if (Source == TEXT("view"))
+	{
+		return FString::Printf(TEXT("camera at view %s"), *SourceValue);
 	}
 	if (Source == TEXT("film") || Source == TEXT("ndi"))
 	{

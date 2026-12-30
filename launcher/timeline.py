@@ -38,7 +38,9 @@ MOST_MARKS = 2000
 AFTER_LAST = 10.0                # seconds a timeline without a sound goes on after its last mark's fade
 LOOK_BACK = 6                    # marks before a place that are run through to know the look there; older ones are laid down whole
 LATE = 1.0                       # a mark set while playing, up to this far behind the playhead, still happens
-GLIDE = 0.5                      # seconds the visualizer's camera takes from view to view
+THROUGH = 0.05                   # seconds between arriving at a view and leaving it for the next that are no rest there
+GLIDE = 0.5                      # seconds the visualizer's camera takes from view to view, unless a mark says otherwise ("glide")
+LONGEST_GLIDE = 600.0
 
 
 def empty():
@@ -53,11 +55,14 @@ def check_mark(entry, cues):
     if entry.get("cue") is not None:
         if entry["cue"] not in cues:
             raise CueError("That cue is not in the show.")
+        if entry.get("glide") is not None:
+            raise CueError("Only a view has a time to get there; a cue has its fade.")
         return {"at": at, "cue": entry["cue"]}
     view = entry["view"]
     if isinstance(view, bool) or not isinstance(view, int) or not 0 <= view <= 9:
         raise CueError("Views are numbered 0 (start) to 9.")
-    return {"at": at, "view": view}
+    glide = GLIDE if entry.get("glide") is None else round(show_control._number(entry["glide"], 0.1, LONGEST_GLIDE, "The camera gets there in 0.1 seconds to ten minutes."), 2)
+    return {"at": at, "view": view, **({"glide": glide} if glide != GLIDE else {})}
 
 
 def read(kept, cues):
@@ -93,7 +98,7 @@ def length_of(timeline, cues, sound=0.0):
     """How long a timeline is: as it says, else to the end of its sound (`sound` seconds long), and
     at any rate until the last mark is in and has been seen for a while."""
     fades = {cue["id"]: cue["fade"] for cue in cues}
-    last = max((mark["at"] + fades.get(mark.get("cue"), GLIDE) for mark in timeline["marks"]), default=0.0)
+    last = max((mark["at"] + fades.get(mark.get("cue"), mark.get("glide", GLIDE)) for mark in timeline["marks"]), default=0.0)
     if timeline["length"] > 0:
         return timeline["length"]
     heard = sound - timeline["sound_start"] if sound > 0 else 0.0
@@ -159,7 +164,7 @@ class Timeline:
             self.engine.now[universe] = bytearray(512)
         self.happened = {mark["id"] for mark in before}
         self.played, self.at = place, place
-        views = [mark["view"] for mark in before if "view" in mark]
+        views = [mark["view"] for mark in before if "view" in mark]    # at once: the playhead has jumped
         self.views = views[-1:]    # the camera goes to where it should be by now
 
     def place(self, now):
@@ -190,6 +195,12 @@ class Timeline:
         self._lay_down(min(max(at, 0.0), self.length))
         self.since = now if playing else None
 
+    def clock(self):
+        """How the tape runs, for whatever is to run with it (films on screens): whether it plays, a place, and the
+        time by the player's clock at which it is there. Another answer only when it was moved, started or stopped."""
+        playing = self.since is not None and not self.releasing
+        return playing, min(self.at, self.length), self.since if playing else None, self.length
+
     def nudge(self, at, now):
         """A little forward or back while it plays, to keep to a timecode: nothing is laid down anew."""
         if self.since is not None and not self.releasing:
@@ -213,13 +224,22 @@ class Timeline:
                     continue
                 self.happened.add(mark["id"])
                 if "view" in mark:
-                    self.views.append(mark["view"])
+                    self.views.append(self._go_to(mark))
                 else:
                     self.engine.start(mark["cue"], max(mark["at"], self.played))    # from its own time, so that it keeps to the music
             self.played = place
             if place >= self.length:
                 self.pause(now)    # the end: the last look stays until it is released
         return self.engine.step(place)
+
+    def _go_to(self, mark):
+        """A view as Launcher.visualizer takes it: "3", "3:12" over twelve seconds, or, where the next view comes
+        up before the camera has rested at this one, "3:12>5:8": on from there to view 5 in eight, flying through."""
+        after = next((other for other in self.marks if "view" in other and other["at"] > mark["at"]), None)
+        glide = mark.get("glide", GLIDE)
+        if after is not None and after["at"] <= mark["at"] + glide + THROUGH and after["view"] != mark["view"]:
+            return f"{mark['view']}:{after['at'] - mark['at']:.4g}>{after['view']}:{after.get('glide', GLIDE):.4g}"
+        return f"{mark['view']}:{glide:g}" if "glide" in mark else mark["view"]
 
     def take_views(self):
         views, self.views = self.views, []
@@ -257,16 +277,17 @@ def export(rig, cues, scenes, marks, length, path, rate=show_control.RATE):
 
 def camera_keys(marks):
     """The views on a timeline as a render's camera path (Launcher.camera_path's text): the camera
-    holds each until the next comes up, then goes there in the time it takes while watching."""
+    holds each until the next comes up, then goes there in the time the mark gives it. A view it does
+    not rest at, because the next comes up as it arrives, it flies through."""
     keys, at_view = [(0, 0.0)], 0
     views = [mark for mark in marks if "view" in mark]
     for index, mark in enumerate(views):
         if mark["at"] <= 0:
             keys, at_view = [(mark["view"], 0.0)], mark["view"]
             continue
-        there = mark["at"] + GLIDE
-        if index + 1 < len(views):
-            there = min(there, views[index + 1]["at"])
+        there = mark["at"] + mark.get("glide", GLIDE)
+        if index + 1 < len(views) and views[index + 1]["at"] <= there + THROUGH:
+            there = views[index + 1]["at"]
         keys += [(at_view, mark["at"]), (mark["view"], there)]
         at_view = mark["view"]
     return " ".join([str(keys[0][0])] + [f"{view}@{at:.3f}" for view, at in keys[1:]])

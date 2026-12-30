@@ -41,11 +41,15 @@ const Lengths = {
 };
 
 const stageKept = { name: null, panel: null, refresh: null, dispose: null };
+let stageWants = null;    // the view a Stage that is about to be opened is to begin in
+const editStage = (name) => { stageWants = "orbit"; go("show", { show: name, tab: "stage" }); };
 const stageViews = {};    // per show: how it was looked at, for when its tab is opened again
 
 function stagePanel(row) {
   const name = row.name;
-  if (stageKept.name === name && stageKept.panel) { gather(stageKept.refresh()); return stageKept.panel; }
+  const wants = stageWants;
+  stageWants = null;
+  if (stageKept.name === name && stageKept.panel) { gather(stageKept.refresh()); if (wants) stageKept.look(wants); return stageKept.panel; }
   if (stageKept.dispose) stageKept.dispose();
 
   // --------------------------------------------------------------------------- small arithmetic
@@ -73,7 +77,6 @@ function stagePanel(row) {
     const found = Math.abs(u[2]) > 0.999999 ? [Math.atan2(-w[1], v[1]) , y, 0] : [Math.atan2(v[2], w[2]), y, Math.atan2(u[1], u[0])];
     return found.map((angle) => Math.round(angle * 180 / Math.PI * 100) / 100 + 0);
   };
-  Lengths.feet = state.settings.stage_units === "imperial";
   const say2 = (value) => Lengths.say(value);
 
   // --------------------------------------------------------------------------- what is kept while the tab is open
@@ -112,6 +115,7 @@ function stagePanel(row) {
   try {
     drawer = new Stage3D(scene);
     if (kept.view) drawer.view = kept.view; else kept.view = drawer.view;
+    if (wants) drawer.view.mode = wants;
     drawer.setBox("#screen", [0.12, 0.2, 0.34], [-0.5, -0.03, 0], [1, 0.06, 1]);
     drawer.setBox("#projector", [0.3, 0.3, 0.33], [-0.25, -0.62, -0.14], [0.5, 0.6, 0.28]);
     drawer.setPlain("#focus", [[0.5, 0.5, 0], [0.5, 0.5, 1], [0, 0.5, 0.5], [1, 0.5, 0.5], [0.5, 0, 0.5], [0.5, 1, 0.5]],
@@ -243,7 +247,24 @@ function stagePanel(row) {
     if (last && last.key === key && !clear && !last.clear) Object.assign(last.wish, wish); else wishes.push(clear ? { key, ids, clear: true, wish: {} } : { key, ids, wish: Object.assign({}, wish) });
     grant();
   };
-  const CANNOT = { dimmer: "a dimmer", color: "colour", zoom: "zoom", aim: "pan and tilt", pan: "pan", tilt: "tilt", gobo: "that gobo", frost: "frost", iris: "an iris" };
+  // Where heads point as a row, each its own way: u runs from -1 at the audience's left end of the selection to 1 at its right.
+  const POSITIONS = [["Straight", "Down from where they hang, or up from the floor", (x, y, z) => [x, y, z > 2.5 ? 0 : z + 12]], ["Centre Stage", "All to the middle of the stage", () => [0, 0, 1.2]],
+    ["Fan Out", "Spread apart, toward the front of the stage", (x, y, z, u) => [x + u * 6, y - 3, z > 2.5 ? 0 : z + 7]], ["Cross", "Through each other", (x, y, z, u) => [x - u * 9, y - 3, z > 2.5 ? 0 : z + 7]],
+    ["Audience", "Level, into the house", (x, y) => [x, y - 18, 2]], ["Air Fan", "Spread over the heads of the audience", (x, y, z, u) => [x + u * 10, y - 14, Math.max(z, 3) + 2.5]]];
+  const point = (way) => {
+    const heads = lamps(), across = heads.map((item) => item.at[9] / 1000), low = Math.min(...across), high = Math.max(...across);
+    if (!building || !heads.length) return;
+    aimedAt = null;
+    heads.forEach((item, n) => {
+      const [x, y, z] = item.at.slice(9, 12).map((part) => part / 1000), wish = { aim: way(x, y, z, high - low > 0.05 ? (across[n] - low) / (high - low) * 2 - 1 : 0).map(mm) };
+      if ((building.asked[item.id] || {}).dimmer === undefined) wish.dimmer = 1;
+      building.asked[item.id] = Object.assign({}, building.asked[item.id], wish);
+      wishes.push({ key: `one|${item.id}`, ids: [item.id], wish });
+    });
+    grant();
+    drawInspector();
+  };
+  const CANNOT = { dimmer: "a dimmer", color: "colour", zoom: "zoom", aim: "pan and tilt", pan: "pan", tilt: "tilt", gobo: "that gobo", goboturn: "gobo rotation", prism: "a prism", frost: "frost", iris: "an iris" };
   const grant = async () => {    // one request at a time; what is asked meanwhile goes together in the next
     if (asking || !wishes.length || !building) return;
     asking = true;
@@ -429,8 +450,32 @@ function stagePanel(row) {
   };
 
   // --------------------------------------------------------------------------- looking
-  const frameAll = () => { const seen = shown.filter((item) => !(item.kind === "piece" && item.what === "crowd")); if (!seen.length || !drawer) return; drawer.resize(); framed = true; drawer.frame(...boxAll(seen)); wake(); };
+  const frameAll = () => { const seen = shown.filter((item) => !(item.kind === "piece" && item.what === "crowd")); if (!seen.length || !drawer) return; drawer.resize(); framed = true; drawer.frame(...boxAll(seen)); drawer.view.span = Math.max(drawer.view.span, 12); wake(); };    // never closer than a small stage: the first deck of a new show is not the whole window
   const frameChosen = () => { const some = picked(); if (some.length) { drawer.frame(...boxAll(some)); drawer.view.span = Math.max(drawer.view.span * 1.6, 3); wake(); } else frameAll(); };
+  // The visualizer's camera sees 90 degrees across a 16:9 picture, this one less: a view is stored from nearer, or
+  // seen here from farther, so that both show the same.
+  const WIDE = 9 / 16;
+  const goTo = (view) => {
+    const all = items.filter((item) => item.parts), out = view.way.map((part) => -part), [low, high] = all.length ? boxAll(all) : [[0, 0, 0], [0, 0, 3]];
+    const deep = Math.max(2, Math.min(200, view.way.reduce((sum, part, k) => sum + part * ((low[k] + high[k]) / 2 - view.eye[k]), 0)));
+    Object.assign(drawer.view, { mode: "orbit", centre: view.eye.map((part, k) => part + view.way[k] * deep), span: 2 * deep * WIDE,
+      pitch: Math.asin(Math.max(-1, Math.min(1, out[2]))) * 180 / Math.PI, yaw: Math.atan2(out[0], -out[1]) * 180 / Math.PI });
+    drawBar(); wake();
+  };
+  const storeView = () => dialog("Store This View", (close) => {
+    const said = el("div", { class: "grow" }), free = [1, 2, 3, 4, 5, 6, 7, 8, 9].find((number) => !data.views.includes(number)) || 9;
+    const pick = el("select", { "aria-label": "View number", autofocus: true }, [1, 2, 3, 4, 5, 6, 7, 8, 9].map((number) =>
+      el("option", { value: String(number), selected: number === free }, data.views.includes(number) ? `View ${number} (replace)` : `View ${number}`)));
+    const store = el("button", { class: "primary" }, "Store View");
+    store.addEventListener("click", busy(store, async () => {
+      const { out } = drawer.axes(), away = drawer.view.span / 2 / WIDE;
+      Object.assign(data, await api("/api/stage/view", { json: { name, number: Number(pick.value), eye: drawer.view.centre.map((part, k) => part + out[k] * away), way: out.map((part) => -part) } }));
+      close(); drawBar(); drawInspector(); say(`View ${pick.value} stored.`, "ok");
+    }, said));
+    return [[el("label", { class: "field" }, el("span", {}, "Store As"), pick),
+      el("p", { class: "help" }, "Views are the numbers 1 to 9 in the visualizer. A video, the timeline and the client presentation move between them, and a screen can show what a camera standing at one sees.")],
+      [said, el("button", { onclick: close }, "Cancel"), store]];
+  });
   const look = (mode) => { drawer.view.mode = mode; drawBar(); frameChosen(); };
   const zoom = (x, y, factor) => {
     const { right, up } = drawer.axes(), view = drawer.view;
@@ -907,8 +952,9 @@ function stagePanel(row) {
   const widen = (on) => { kept.wide = on; panel.classList.toggle("full", on); drawBar(); wake(); };
   const SNAPS = { metres: [[0, "Off"], [0.01, "1 cm"], [0.05, "5 cm"], [0.1, "10 cm"], [0.25, "25 cm"], [0.5, "50 cm"], [1, "1 m"]], feet: [[0, "Off"], [0.0254, "1 in"], [0.0762, "3 in"], [0.1524, "6 in"], [0.3048, "1 ft"], [0.6096, "2 ft"], [1.524, "5 ft"]] };
   const measureIn = async (feet) => {    // for every show, and kept
-    try { state.settings = (await api("/api/settings", { json: { stage_units: feet ? "imperial" : "metric" } })).settings || Object.assign({}, state.settings, { stage_units: feet ? "imperial" : "metric" }); } catch (error) { say(error.message, "error"); return; }
-    Lengths.feet = feet;
+    try { await api("/api/settings", { json: { units: feet ? "imperial" : "metric" } }); } catch (error) { say(error.message, "error"); return; }
+    state.units = feet ? "imperial" : "metric";
+    setUnits();
     kept.snap = feet ? 0.1524 : 0.1;
     drawBar(); drawInspector(); wake();
   };
@@ -938,6 +984,9 @@ function stagePanel(row) {
         ...[["fixtures", "Fixtures"], ["scenery", "MVR Scenery"], ["pieces", "Set Pieces"], ["screens", "Screens"]].map(([key, label]) => ({ label: ticked(kept.locked[key], `Lock ${label}`), run: () => lock(key) })), "-",
         { label: ticked(!Lengths.feet, "Metres"), run: () => measureIn(false) }, { label: ticked(Lengths.feet, "Feet and Inches"), hint: "Lengths can be typed either way whichever is shown", run: () => measureIn(true) }, "-",
         { label: "Mouse and Keys…", run: helpDialog }], { wide: true }),
+      menuButton("Views", [
+        ...data.view_places.map((view) => ({ label: `Go to ${view.name}`, run: () => goTo(view) })), data.view_places.length ? "-" : null,
+        { label: "Store This View…", hint: mode === "orbit" ? "Under a number, for the visualizer, videos and cameras on stage" : "In the 3D view", disabled: mode !== "orbit", run: storeView }].filter(Boolean), { wide: true }),
       menuButton("Light", [
         ...[[null, "Plain Drawing"], ["full", "Full Rig"], ["live", "From the Console"], ...data.scenes.slice(0, 14).map((scene) => [scene.id, scene.name])].map(([key, label]) =>
           ({ label: ticked(kept.light === key, label), hint: key === "live" ? "As it is this moment; choose it again to look again" : key === "full" ? "Every dimmer up" : undefined, disabled: !!building, run: () => { kept.light = key; drawBar(); relight(0); } })), "-",
@@ -1078,13 +1127,15 @@ function stagePanel(row) {
     try { types = await libraryTypes(); } catch (error) { say(error.message, "error"); return; }
     dialog("Add Fixtures", (close) => {
       if (!types.length) return [el("p", { class: "muted" }, "Your fixture library is empty. Download fixture types under Fixture Library, or drop GDTF files on this window."), [el("button", { onclick: close }, "Close")]];
+      // Patched and numbered from the next that is free: a universe of their own, the IDs going on.
+      const next = (key, most) => { const used = items.filter((item) => item.kind === "fixture").map((item) => Number(item[key])).filter((value) => Number.isInteger(value) && value > 0 && value < most); return used.length ? Math.max(...used) + 1 : 1; };
       const told = el("div");
       const type = el("select", { "aria-label": "Fixture type", class: "wide", autofocus: true }, types.map((entry) => el("option", { value: entry.file }, typeName(entry.file))));
       const mode = el("select", { "aria-label": "Mode", class: "wide" });
       const modes = () => mode.replaceChildren(...types.find((entry) => entry.file === type.value).modes.map((entry) => el("option", { value: entry.name }, `${entry.name} (${plural(entry.footprint, "slot")})`)));
       type.addEventListener("change", modes);
       modes();
-      const count = small("Quantity", 6, { inputmode: "numeric" }), universe = small("Universe", 0, { inputmode: "numeric" }), address = small("Start address", 1, { inputmode: "numeric" }), firstId = small("First fixture ID", 0, { inputmode: "numeric" });
+      const count = small("Quantity", 6, { inputmode: "numeric" }), universe = small("Universe", next("universe", 32767), { inputmode: "numeric" }), address = small("Start address", 1, { inputmode: "numeric" }), firstId = small("First fixture ID", next("number", 999999), { inputmode: "numeric" });
       const [all, on] = runPicker("In a row, at the centre of the view");
       on.children[0].after(el("option", { value: "wall" }, "As a wall of panels, facing the house"));
       const spacing = small("Spacing", L(Lengths.feet ? 0.9144 : 1)), height = small("Height", L(0));
@@ -1113,7 +1164,7 @@ function stagePanel(row) {
       }, told));
       return [[labelled("Fixture Type", type), el("div", { class: "grid2" }, labelled("Mode", mode), many), labelled("Position", on), row, wall,
         el("div", { class: "grid3" }, labelled("Universe", universe), labelled("Start Address", address), labelled("First Fixture ID", firstId)),
-        el("p", { class: "help" }, "Universe 0 leaves them unpatched; ID 0 leaves them unnumbered."), told], [el("button", { onclick: close }, "Cancel"), go]];
+        el("p", { class: "help" }, "The next free universe and ID. Universe 0 leaves them unpatched, ID 0 unnumbered."), told], [el("button", { onclick: close }, "Cancel"), go]];
     });
   }
 
@@ -1162,10 +1213,14 @@ function stagePanel(row) {
       const own = el("input", { type: "color", value: "#ffffff", title: "Any colour", "aria-label": "Any colour" });
       own.addEventListener("change", () => paint(own.value));
       const swatches = COLOURS.map(([label, hex]) => { const node = el("button", { class: "swatch", title: label, "aria-label": label, onclick: () => paint(hex) }); node.style.background = hex; if (colour && JSON.stringify(colour) === JSON.stringify(linear(hex))) node.classList.add("on"); return node; });
-      const gobo = el("select", { "aria-label": "Gobo", onchange: (event) => ask({ gobo: Number(event.target.value) }) }, el("option", { value: "1" }, "Open"), [...Array(9)].map((_, n) => el("option", { value: String(n + 2), selected: shared("gobo") === n + 2 }, `Gobo ${n + 1}`)));
+      const gobo = el("select", { "aria-label": "Gobo", onchange: (event) => { ask({ gobo: Number(event.target.value) }); drawInspector(); } }, el("option", { value: "1" }, "Open"), [...Array(9)].map((_, n) => el("option", { value: String(n + 2), selected: shared("gobo") === n + 2 }, `Gobo ${n + 1}`)));
       return el("div", { class: "light-block" }, el("h4", {}, "Light"), slide("Intensity", "dimmer", 0, 100, 0.01, "%", 0),
-        el("div", { class: "swatches" }, swatches, own), slide("Zoom", "zoom", 2, 70, 1, "°", 20),
-        el("div", { class: "fields tight" }, el("button", { class: aiming ? "on-mark" : "", "aria-pressed": String(aiming), title: "Then click or drag on the stage: the light follows (A)", onclick: () => aimMode(!aiming) }, aiming ? "Aiming: Click on the Stage" : "Aim…"), field2("Gobo", gobo), el("button", { class: "subtle", title: "Back to how it rests, dark", onclick: () => { ask({}, true); drawInspector(); } }, "Clear")));
+        el("div", { class: "swatches" }, swatches, own), slide("Zoom", "zoom", 2, 70, 1, "°", 20), (shared("gobo") || 1) > 1 ? slide("Gobo Rotation", "goboturn", -180, 180, 1, "°", 0) : null,
+        el("div", { class: "fields tight" }, el("button", { class: aiming ? "on-mark" : "", "aria-pressed": String(aiming), title: "Then click or drag on the stage: the light follows (A)", onclick: () => aimMode(!aiming) }, aiming ? "Aiming: Click on the Stage" : "Aim…"), field2("Gobo", gobo), el("button", { class: "subtle", title: "Back to how it rests, dark", onclick: () => { ask({}, true); drawInspector(); } }, "Clear")),
+        el("div", { class: "positions", role: "group", "aria-label": "Positions" }, POSITIONS.map(([label, title, way]) => el("button", { class: "small", title, onclick: () => point(way) }, label))),
+        el("details", { open: kept.moreLight, ontoggle: (event) => { kept.moreLight = event.target.open; } }, el("summary", {}, "Frost, Iris and Prism"),
+          slide("Frost", "frost", 0, 100, 0.01, "%", 0), slide("Iris", "iris", 0, 100, 0.01, "%", 100),
+          el("label", { class: "check small-text" }, el("input", { type: "checkbox", checked: (shared("prism") || 0) > 0, onchange: (event) => ask({ prism: event.target.checked ? 1 : 0 }) }), "Prism")));
     };
     const field2 = (label, control) => el("label", { class: "beside" }, el("span", {}, label), control);
     // What hangs on truss that is selected, and how heavy it is.
@@ -1279,12 +1334,13 @@ function stagePanel(row) {
       el("button", { class: "subtle small", onclick: () => choose([], false) }, "Clear")), el("div", { class: "card-body" }, lightBlock(), body.flat(Infinity).filter(Boolean), load(), actions));
   };
   const screenShows = (item, send) => {
-    const screen = item.screen, kinds = [["pattern", "Test Pattern"], ["picture", "Picture"], ["film", "Video File"], ["ndi", "NDI Stream"], ["citp", "Media Server (CITP)"], ["pixels", "DMX Pixels"], ["off", "Off"]];
+    const screen = item.screen, kinds = [["pattern", "Test Pattern"], ["picture", "Picture"], ["film", "Video File"], ["ndi", "NDI Stream"], ["citp", "Media Server (CITP)"], ["view", "Camera on Stage"], ["pixels", "DMX Pixels"], ["off", "Off"]];
     if ((screen.replaces || []).length) kinds.unshift(["fixtures", "Fixtures (DMX as patched)"]);
     if (screen.columns) return el("p", { class: "help" }, `Split into ${screen.columns * screen.rows} sections, each with its own picture.`);
     const out = [el("h4", {}, "Shows"), el("select", { "aria-label": `Source for ${nameOf(item)}`, class: "wide", onchange: (event) => send(event.target.value === "pixels" ? { source: "pixels", value: `1.1 ${Math.max(1, Math.min(1024, Math.round(screen.width / 100)))}x${Math.max(1, Math.min(1024, Math.round(screen.height / 100)))}` } : { source: event.target.value, value: "" }) },
       kinds.map(([key, label]) => el("option", { value: key, selected: key === screen.source }, label)))];
     if (screen.source === "picture" || screen.source === "film") out.push(el("div", { class: "fields tight" }, el("button", { title: screen.value, onclick: busy(null, async () => { const found = await api("/api/screen/choose", { json: { kind: screen.source } }); if (found.path) await send({ value: found.path }); }, said) }, screen.value ? screen.value.split(/[\\/]/).pop() : "Browse…")));
+    else if (screen.source === "view") out.push(el("div", { class: "fields tight" }, cameraFields(screen, nameOf(item), data.views, (chosen) => send(chosen))));
     else if (isStream(screen.source)) { const names = el("datalist", { id: "stage-streams" }); findStreams(screen.source).then(() => names.replaceChildren(...(STREAMS[screen.source].found || []).map((one) => el("option", { value: one })))).catch(() => {}); out.push(names, el("input", { type: "text", class: "wide", list: "stage-streams", "aria-label": "Stream", placeholder: STREAMS[screen.source].placeholder, value: screen.value, onchange: (event) => send({ value: event.target.value.trim() }) })); }
     return out;
   };
@@ -1348,7 +1404,7 @@ function stagePanel(row) {
   panel.classList.toggle("full", kept.wide);
   const watcher = new ResizeObserver(() => { if (!framed && items.length) frameAll(); wake(); });
   watcher.observe(area);
-  Object.assign(stageKept, { name, panel, refresh, dispose: () => { disposed = true; watcher.disconnect(); document.removeEventListener("keydown", keys); if (drawer) drawer.dispose(); stageKept.name = stageKept.panel = null; } });
+  Object.assign(stageKept, { name, panel, refresh, look: (mode) => { if (drawer) look(mode); }, dispose: () => { disposed = true; watcher.disconnect(); document.removeEventListener("keydown", keys); if (drawer) drawer.dispose(); stageKept.name = stageKept.panel = null; } });
   put(inspector, el("div", { class: "card-body" }, el("p", { class: "muted" }, "Loading stage…")));
   gather(refresh());
   return panel;

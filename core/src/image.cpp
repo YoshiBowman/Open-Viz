@@ -299,6 +299,53 @@ Image gobo_transmission(const Image& picture) {
     return out;
 }
 
+Image gobo_from_picture(const Image& picture, bool dark_passes) {
+    Image out;
+    if (picture.empty() || picture.width < 1 || picture.height < 1) return out;
+    int left = picture.width, right = -1, top = picture.height, bottom = -1;    // what is not see-through
+    for (int y = 0; y < picture.height; ++y) {
+        for (int x = 0; x < picture.width; ++x) {
+            if (picture.rgba[(static_cast<size_t>(y) * static_cast<size_t>(picture.width) + static_cast<size_t>(x)) * 4 + 3] < 8) continue;
+            left = std::min(left, x), right = std::max(right, x), top = std::min(top, y), bottom = std::max(bottom, y);
+        }
+    }
+    if (right < left) return out;
+    constexpr int kSide = 512, kLooks = 3;
+    const double width = right - left + 1, height = bottom - top + 1, half = kSide * 0.5;
+    const bool square = std::fabs(width - height) <= 0.06 * std::max(width, height);
+    const double scale = square ? std::max(width, height) / kSide : std::hypot(width, height) / (kSide * 0.96);    // picture pixels to one of the gobo's
+    const double middle_x = left + width * 0.5, middle_y = top + height * 0.5;
+    out.width = out.height = kSide;
+    out.rgba.assign(static_cast<size_t>(kSide) * kSide * 4, 0);
+    for (int y = 0; y < kSide; ++y) {
+        for (int x = 0; x < kSide; ++x) {
+            double sum[3] = {0, 0, 0}, inside = 0.0;
+            for (int look = 0; look < kLooks * kLooks; ++look) {
+                const double u = x + (look % kLooks + 0.5) / kLooks - half, v = y + (look / kLooks + 0.5) / kLooks - half;
+                if (u * u + v * v > half * half) continue;
+                inside += 1.0;
+                const int px = static_cast<int>(std::floor(middle_x + u * scale)), py = static_cast<int>(std::floor(middle_y + v * scale));
+                double alpha = 0.0, colour[3] = {0, 0, 0};
+                if (px >= left && px <= right && py >= top && py <= bottom) {
+                    const uint8_t* from = &picture.rgba[(static_cast<size_t>(py) * static_cast<size_t>(picture.width) + static_cast<size_t>(px)) * 4];
+                    alpha = from[3] / 255.0;
+                    for (int c = 0; c < 3; ++c) colour[c] = from[c] / 255.0;
+                }
+                if (dark_passes) {    // over white, and turned round: what is dark shines
+                    const double light = 0.299 * colour[0] + 0.587 * colour[1] + 0.114 * colour[2];
+                    for (double& part : sum) part += alpha * (1.0 - light);
+                } else {
+                    for (int c = 0; c < 3; ++c) sum[c] += alpha * colour[c];
+                }
+            }
+            uint8_t* to = &out.rgba[(static_cast<size_t>(y) * kSide + static_cast<size_t>(x)) * 4];
+            if (inside > 0.0) for (int c = 0; c < 3; ++c) to[c] = static_cast<uint8_t>(std::lround(255.0 * sum[c] / inside));
+            to[3] = static_cast<uint8_t>(std::lround(255.0 * inside / (kLooks * kLooks)));
+        }
+    }
+    return out;
+}
+
 double mean_transmission(const Image& transmission) {
     if (transmission.empty()) return 1.0;
     double table[256];

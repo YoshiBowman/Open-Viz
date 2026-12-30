@@ -133,7 +133,7 @@ class Stage:
         for point in self._focus_list(path):
             items.append({"kind": "focus", "id": point["id"], "name": point["name"], "added": True, "at": upright(point["x"], point["y"], point["z"], 0)})
         removed = [{"kind": "fixture", "id": row["uuid"], "name": row["name"], "number": row["id"]} for row in self._removed_fixtures(name)]
-        return {"name": name, "items": items, "gone": removed + gone, "unplaced": unplaced, "history": self.history(name), "watching": self._watching() == name,
+        return {"name": name, "items": items, "gone": removed + gone, "unplaced": unplaced, "views": self.stored_views(name), "view_places": self._present_views(self._show_path(name)), "history": self.history(name), "watching": self._watching() == name,
                 "kinds": [{"kind": kind, "label": usual["label"]} for kind, usual in self.PIECES.items()], "models": [entry["name"] for entry in self.models()],
                 "edited": self._edited(path), "scenes": [{"id": scene["id"], "name": scene["name"]} for scene in self._cue_file(path)["scenes"]]}
 
@@ -244,6 +244,33 @@ class Stage:
         if row.get("face"):
             face = row["face"]
             row["face"] = [round(number, 7) for start in (0, 3, 6) for number in turned(face[start:start + 3], move["turn"])] + moved(face[9:12], move)
+
+    def stage_view(self, name, number, eye, way):
+        """Stores a view under a number, as the number keys in the visualizer do: where the camera is, in
+        metres on the stage, and the way it looks. A visualizer that has the show open takes it up."""
+        path = self._show_path(name)
+        if isinstance(number, bool) or number not in range(1, 10):
+            raise Problem("A view is stored under a number from 1 to 9.")
+        for three in (eye, way):
+            if (not isinstance(three, list) or len(three) != 3 or any(isinstance(part, bool) or not isinstance(part, (int, float)) or not math.isfinite(part) or abs(part) > 10000 for part in three)):
+                raise Problem("That is not a place to look from.")
+        long = math.sqrt(sum(part * part for part in way))
+        if long < 1e-6:
+            raise Problem("That is not a way to look.")
+        # As the visualizer writes them: centimetres with Y the other way, pitch and yaw in degrees.
+        pitch, yaw = math.degrees(math.asin(max(-1.0, min(1.0, way[2] / long)))), math.degrees(math.atan2(-way[1], way[0]))
+        line = f"{number} {eye[0] * 100:.2f} {-eye[1] * 100:.2f} {eye[2] * 100:.2f} {pitch:.3f} {yaw:.3f} 0.000"
+        views = path[:-4] + ".views.txt"
+        with self._lock:
+            try:
+                with open(views, encoding="utf-8", errors="replace") as handle:
+                    kept = [entry for entry in handle.read().splitlines() if entry.split() and entry.split()[0] != str(number)]
+            except OSError:
+                kept = []
+            with open(views + ".part", "w", encoding="utf-8") as handle:
+                handle.write("\n".join(sorted(kept + [line])) + "\n")
+            os.replace(views + ".part", views)
+        return {"views": self.stored_views(name), "view_places": self._present_views(path)}
 
     def stage_remove(self, name, items, restore=False):
         """Takes things off a stage; with `restore`, puts back what came with the MVR and was removed.

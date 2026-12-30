@@ -42,6 +42,14 @@ namespace viz {
 // PixelSwap are the pixel order its fixtures are set to (see PixelOrder), as their own menus would
 // be set alike; a fixture may have its own in the edits. An entry may carry any of these without
 // a File: they then apply to the rig file's own type.
+// A glass of the show's own in a gobo wheel: whose picture replaces the one the fixture's file has in that slot.
+struct GoboSwap {
+    std::string wheel;    // the wheel's name in the file in force
+    int slot = 0;         // from 1
+    std::string file;     // a picture in the application's gobos folder (gobos_folder), a plain file name; a PNG as GDTF's gobos are
+    bool operator==(const GoboSwap& other) const { return wheel == other.wheel && slot == other.slot && file == other.file; }
+};
+
 struct TypeSwap {
     std::string type;                                          // the rig file's GDTFSpec, as written there
     std::string file;                                          // a file name in the fixture library, with its ending; empty: no stand-in
@@ -52,10 +60,11 @@ struct TypeSwap {
     double tilt_offset = 0.0;
     DimmerCurve dimmer = DimmerCurve::Linear;                  // how its dimmer's level becomes light
     PixelOrder pixels;                                         // how its fixtures order their pixels
+    std::vector<GoboSwap> gobos;                               // the show's own glasses in its wheels
 
     bool stands_in() const { return !file.empty(); }
     bool corrects() const {
-        return invert_pan || invert_tilt || pan_offset != 0.0 || tilt_offset != 0.0 || dimmer != DimmerCurve::Linear || !pixels.empty();
+        return invert_pan || invert_tilt || pan_offset != 0.0 || tilt_offset != 0.0 || dimmer != DimmerCurve::Linear || !pixels.empty() || !gobos.empty();
     }
     VIZCORE_API const std::string* mode_for(std::string_view mode) const;    // null if the mode has no counterpart
     VIZCORE_API const std::string* mode_back(std::string_view mode) const;   // the other way, for an export
@@ -82,6 +91,8 @@ struct TypeSwaps {
     VIZCORE_API void set_dimmer_curve(std::string_view gdtf_spec, DimmerCurve curve);
     // Sets the pixel order of a type's fixtures and leaves the rest as it is.
     VIZCORE_API void set_pixel_order(std::string_view gdtf_spec, PixelOrder order);
+    // Puts a glass of the show's own into a type's wheel, or with no file takes it out again.
+    VIZCORE_API void set_gobo(std::string_view gdtf_spec, GoboSwap gobo);
     bool empty() const { return swaps.empty(); }
 };
 
@@ -89,6 +100,9 @@ struct TypeSwaps {
 VIZCORE_API bool same_type(std::string_view a, std::string_view b);
 
 // Entries without a type, or with neither a file nor a correction, are left out.
+// Where those glasses' pictures are: gobos_folder("<library>/fixtures") is "<library>/gobos".
+VIZCORE_API std::string gobos_folder(const std::string& fixture_library);
+
 VIZCORE_API TypeSwaps parse_type_swaps(std::string_view xml);
 VIZCORE_API std::string write_type_swaps(const TypeSwaps& swaps);
 // "rig.mvr" -> "rig.types.xml", in the same folder.
@@ -141,6 +155,7 @@ struct RigFixture {
     double tilt_offset = 0.0;
     DimmerCurve dimmer = DimmerCurve::Linear;    // its type's dimmer curve in this show
     PixelOrder pixels;            // how it orders its pixels: its own setting, else its type's in this show
+    std::vector<GoboSwap> gobos;  // the show's own glasses in its type's wheels
     bool own_pixels = false;      // the setting is its own (an edit), not its type's
     BarnDoors barn_doors;         // its barn doors as set in the show (none: all leaves open)
     bool own_invert_pan = false;  // the fixture's own inversion alone, as the file or an edit has it

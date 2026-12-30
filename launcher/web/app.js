@@ -287,6 +287,15 @@ function dialog(title, build, options = {}) {
 // ------------------------------------------------------------------------------------- shows
 
 let pendingDownload = null;     // a revision to fetch once logged in
+// An empty show, to build on the Stage from the fixture library.
+const newShow = () => dialog("New Show", (close) => {
+  const named = el("input", { type: "text", class: "wide", "aria-label": "Show name", placeholder: "New Show", autocomplete: "off", autofocus: true }), told = el("div");
+  const make = el("button", { class: "primary" }, "Create Show");
+  make.addEventListener("click", busy(make, async () => { const made = await api("/api/shows/new", { json: { name: named.value } }); close(); go("show", { show: made.name, tab: "stage" }); }, told));
+  named.addEventListener("keydown", (event) => { if (event.key === "Enter") make.click(); });
+  return [[el("label", { class: "field" }, el("span", {}, "Name"), named),
+    el("p", { class: "help" }, "Starts empty. Add truss, decks, screens and fixtures from your Fixture Library on its Stage; Export MVR hands the rig to a console or to Vectorworks."), told], [el("button", { onclick: close }, "Cancel"), make]];
+});
 const typesKept = {};           // per show: what GDTF Share had for its types and what was last said under each, kept while the page is drawn again
 const patchKept = {};           // per show: the patch list's filter, selection, sort and what was last said, kept likewise
 const paperKept = {};           // per show: the paperwork page's fixture filter
@@ -344,10 +353,13 @@ function showIssues(row) {
   return issues;
 }
 
+// How many fixtures, types and universes a show has now: as edited, not as its MVR came.
+const rigOf = (row) => row.rig || { fixtures: row.fixtures || 0, types: row.types.length, universes: row.universes || 0 };
+
 function showCard(row) {
   const open = () => go("show", { show: row.name, tab: route.show === row.name ? route.tab : "stage" });
   const stats = row.error || row.unchecked ? [] : [
-    [row.fixtures || 0, "Fixtures"], [row.types.length, "Types"], [row.universes || 0, "Universes"], row.objects_with_shape || row.pieces ? [(row.objects_with_shape || 0) + (row.pieces || 0), "Set Pieces"] : null,
+    [rigOf(row).fixtures, "Fixtures"], [rigOf(row).types, "Types"], [rigOf(row).universes, "Universes"], row.objects_with_shape || row.pieces ? [(row.objects_with_shape || 0) + (row.pieces || 0), "Set Pieces"] : null,
   ].filter(Boolean);
   const issues = showIssues(row);
   const badges = [];
@@ -355,7 +367,8 @@ function showCard(row) {
   if (row.edited) badges.push(el("span", { class: "badge info", title: "Fixtures changed, added or removed since the MVR" }, `${row.edited} edited`));
   if ((row.placeholders || []).length) badges.push(el("span", { class: "badge warn" }, plural(row.placeholders.length, "placeholder type")));
   if (row.unplaced) badges.push(el("span", { class: "badge warn" }, `${row.unplaced.toLocaleString()} unpositioned`));
-  if (!badges.length && !row.error && !row.unchecked && !issues.length) badges.push(el("span", { class: "badge good" }, "Ready"));
+  const empty = !rigOf(row).fixtures && !row.objects && !row.pieces;    // a new show nothing has been put on yet
+  if (!badges.length && !row.error && !row.unchecked && !issues.length) badges.push(empty ? el("span", { class: "badge" }, "Empty") : el("span", { class: "badge good" }, "Ready"));
   const card = el("div", { class: "show-card", tabindex: "0", role: "button", "aria-label": `Open ${bare(row.name)}`,
     onclick: open, onkeydown: (event) => { if ((event.key === "Enter" || event.key === " ") && event.target === card) { event.preventDefault(); open(); } } },
     el("div", { class: "head" },
@@ -365,7 +378,8 @@ function showCard(row) {
       el("span", { onclick: (event) => event.stopPropagation(), onkeydown: (event) => event.stopPropagation() }, showMenu(row, false))),
     stats.length ? el("div", { class: "stats" }, stats.map(([value, label]) => el("div", { class: "stat" }, el("b", {}, value.toLocaleString()), el("span", {}, label)))) : null,
     el("div", { class: "badges" }, badges),
-    el("div", { class: "foot" }, el("button", { class: "subtle", onclick: (event) => { event.stopPropagation(); open(); } }, "Open"), watchButton(row)));
+    el("div", { class: "foot" }, el("button", { class: "subtle", onclick: (event) => { event.stopPropagation(); open(); } }, "Open"),
+      row.error || row.unchecked ? null : el("button", { title: "Opens the show's Stage in 3D: move, add and remove fixtures, truss, set pieces and LED walls", onclick: (event) => { event.stopPropagation(); editStage(row.name); } }, icon("edit"), "Edit in 3D"), watchButton(row)));
   return card;
 }
 
@@ -409,13 +423,13 @@ async function drawShowsPage() {
         loadXchange();
       }) }, icon("download"), offer.have ? "Import Again" : "Import")))))];
   put($("shows-page"),
-    pageHead("Shows", "Your rigs, imported as MVR. Open a show to work on its patch, fixture types, set and paperwork.",
-      el("button", { onclick: () => $("file").click() }, icon("upload"), "Import…")),
+    pageHead("Shows", "Your rigs: imported as MVR, or built here. Open a show to work on its stage, patch, fixture types and paperwork.",
+      el("button", { onclick: () => $("file").click() }, icon("upload"), "Import…"), el("button", { onclick: newShow }, icon("plus"), "New Show…")),
     kept || el("div", { class: "page-notice" }),
     setupNotice(), drop, how, found, offered,
     el("h2", {}, answer.shows.length ? `${plural(answer.shows.length, "Show")}` : "Shows"),
     answer.shows.length ? el("div", { class: "shows" }, answer.shows.map(showCard))
-      : el("div", { class: "empty" }, el("b", {}, "No shows yet"), "Drop an MVR file above, or import one from your console's export folder."),
+      : el("div", { class: "empty" }, el("b", {}, "No shows yet"), "Drop an MVR file above, import one from your console's export folder, or ", el("button", { class: "link", onclick: newShow }, "start a new show"), " and build the rig on its stage."),
     removedShows(answer.removed));
 }
 
@@ -514,7 +528,7 @@ async function refreshShowTop(name) {
 
 function showTop(row, tab) {
   const facts = row.error || row.unchecked ? [size(row.size)] : [
-    plural(row.fixtures || 0, "fixture"), plural(row.types.length, "fixture type"), row.universes ? `universes up to ${row.universes}` : null,
+    plural(rigOf(row).fixtures, "fixture"), plural(rigOf(row).types, "fixture type"), rigOf(row).universes ? `universes up to ${rigOf(row).universes}` : null,
     row.objects_with_shape ? `${plural(row.objects_with_shape, "set piece")} in the MVR` : null, size(row.size)].filter(Boolean);
   const step = (which) => busy(null, async () => {
     const answer = await api(`/api/${which}`, { json: { name: row.name } });
@@ -735,8 +749,18 @@ const NOTES = { moved: "moved", repatched: "re-patched", remoded: "mode changed"
   notype: "fixture type missing (excluded)", nomode: "mode not found (first mode used)", added: "added in Openviz", removed: "removed from show",
   unplaced: "no position (hidden)", retyped: "fixture type replaced" };
 const CHANGED = ["moved", "repatched", "remoded", "renamed", "reinverted", "retyped"];    // what "Reset to MVR" undoes
-// Positions are shown and typed in metres, to the millimetre; rotations in degrees, to the hundredth.
-const metres = (millimetres) => String(Math.round(millimetres) / 1000);
+// Lengths are shown in the window's units (Lengths, stage.js) and typed in them or with a unit of their own; rotations in degrees, to the hundredth.
+const metres = (millimetres) => Lengths.field(millimetres / 1000);
+const placeText = (place) => place.map((value) => metres(value)).join(", ") + (Lengths.feet ? "" : " m");
+const weightText = (kg) => { const value = Lengths.feet ? kg * 2.2046226 : kg; return `${value >= 100 ? Math.round(value).toLocaleString() : value.toFixed(1)} ${Lengths.feet ? "lb" : "kg"}`; };
+const inUnits = (title) => title.replace("(m)", `(${Lengths.unit()})`);
+const lengthIn = (box, what) => {    // in millimetres
+  const value = Lengths.read(box.value);
+  if (!Number.isFinite(value)) throw new Error(`${what} is a length, such as ${Lengths.feet ? `12' 6" or 3.8 m` : `3.5 or 12' 6"`}.`);
+  return Math.round(value * 1e6) / 1000;
+};
+// The window's units, whenever the settings have been read or changed.
+const setUnits = () => { Lengths.feet = state.units === "imperial"; };
 const degrees = (value) => String(Math.round(value * 100) / 100);
 const newPatchKept = () => ({ filter: "", only: false, ticked: new Set(), note: null, sort: null, down: false });
 
@@ -777,7 +801,7 @@ function patchPanel(detail) {
   const onStage = detail.fixtures.filter((row) => !row.notes.includes("notype") && !row.notes.includes("removed")).length;
   const all = detail.fixtures.filter((row) => !row.notes.includes("notype")).length;
   const facts = [[onStage.toLocaleString(), onStage === all ? "Fixtures" : `of ${all.toLocaleString()} fixtures in show`], [String(detail.universes.length), "Universes"]];
-  if (totals && totals.weight) facts.push([`${totals.weight >= 100 ? Math.round(totals.weight).toLocaleString() : totals.weight.toFixed(1)} kg`, "Weight"]);
+  if (totals && totals.weight) facts.push([`${weightText(totals.weight)}`, "Weight"]);
   if (totals && totals.power) facts.push([totals.power >= 1000 ? `${(totals.power / 1000).toFixed(1)} kW` : `${Math.round(totals.power)} W`, "Power"]);
   const clash = detail.conflicts.length ? el("span", { class: "badge bad" }, plural(detail.conflicts.length, "address conflict"))
     : adrift ? null : el("span", { class: "badge good" }, "No address conflicts");
@@ -806,11 +830,11 @@ function patchPanel(detail) {
   const count = el("span", { class: "muted small-text" });
   let shown = [];
   // Headings that sort the list: once by that column, again the other way round.
-  const heads = [["ID", "id"], ["Name", "name"], ["Address", "address"], ["Fixture Type", "type"], ["Mode", "mode"], ["Slots", "slots"], ["Position (m)", "place"], ["Layer", "layer"]]
+  const heads = [["ID", "id"], ["Name", "name"], ["Address", "address"], ["Fixture Type", "type"], ["Mode", "mode"], ["Slots", "slots"], [inUnits("Position (m)"), "place"], ["Layer", "layer"]]
     .map(([title, key]) => {
       const arrow = el("span", { "aria-hidden": "true" });
       const cell = el("th", { class: ["id", "address", "slots", "place"].includes(key) ? "num" : "" },
-        el("button", { class: "sort", title: `Sort by ${title.replace(" (m)", "").toLowerCase()}`, onclick: () => {
+        el("button", { class: "sort", title: `Sort by ${title.replace(/ \(.*\)/, "").toLowerCase()}`, onclick: () => {
           if (kept.sort === key) kept.down = !kept.down; else { kept.sort = key; kept.down = false; }
           draw();
         } }, title, arrow));
@@ -935,7 +959,7 @@ function patchPanel(detail) {
     `${loose.length === 1 ? "It is" : "They are"} hidden, since ${loose.length === 1 ? "it" : "they"} would all light up in one spot. Select ${loose.length === 1 ? "it" : "them"}, give the first a position and set the spacing for the rest, or place them on the Stage tab.`, "info");
 
   const wrap = el("div", { class: "tablewrap" }, el("table", { class: "select" },
-    el("thead", {}, el("tr", {}, ["", "ID", "Name", "Address", "Fixture Type", "Mode", "Slots", "Position (m)", "Layer", "Remarks"].map((title) => {
+    el("thead", {}, el("tr", {}, ["", "ID", "Name", "Address", "Fixture Type", "Mode", "Slots", inUnits("Position (m)"), "Layer", "Remarks"].map((title) => {
       const head = heads.find((h) => h.title === title);
       return head ? head.cell : el("th", {}, title);
     }))), body));
@@ -949,7 +973,7 @@ function patchPanel(detail) {
         el("div", { class: "toolbar" }, el("div", { class: "search" }, icon("search"), filter),
           el("label", { class: "check small-text" }, problemsOnly, "Problems only"), selectMenu, count),
         wrap,
-        el("p", { class: "help" }, "Addresses are universe.slot of each fixture's first DMX break. Positions are x, y, z in metres: x toward stage left (house right), y upstage, z up. " +
+        el("p", { class: "help" }, "Addresses are universe.slot of each fixture's first DMX break. Positions are x, y, z: x toward stage left (house right), y upstage, z up. " +
           (detail.open ? "This show is open in the visualizer: edits appear there within half a second." : "A show that is open in the visualizer picks up edits immediately.") +
           " The MVR file itself is never modified; Export MVR writes a new one.")),
       inspector));
@@ -1078,9 +1102,9 @@ function fixtureInspector(detail, chosen, kept) {
     }
     if (mode && mode.value && !(one && mode.value === one.mode)) changes.mode = mode.value;
     ["x", "y", "z"].forEach((axis, index) => {
-      if (at[index].value.trim() && !(placed && was(at[index], metres(one.place[index])))) changes[axis] = number(at[index], `Position ${axis}`) * 1000;
-      if (many && step[index].value.trim()) changes[`step${axis}`] = number(step[index], `Spacing ${axis}`) * 1000;
-      if (by[index].value.trim()) changes[`d${axis}`] = number(by[index], `Move by ${axis}`) * 1000;
+      if (at[index].value.trim() && !(placed && was(at[index], metres(one.place[index])))) changes[axis] = lengthIn(at[index], `Position ${axis}`);
+      if (many && step[index].value.trim()) changes[`step${axis}`] = lengthIn(step[index], `Spacing ${axis}`);
+      if (by[index].value.trim()) changes[`d${axis}`] = lengthIn(by[index], `Move by ${axis}`);
     });
     ["rx", "ry", "rz"].forEach((key, index) => {
       if (turn[index].value.trim() && !(one && one.place && was(turn[index], degrees(one.place[3 + index])))) changes[key] = number(turn[index], "Rotation");
@@ -1152,12 +1176,7 @@ function fixtureInspector(detail, chosen, kept) {
   aimKeep.addEventListener("click", () => {
     let place;
     try {
-      place = aimAt.map((box, index) => {
-        const text = box.value.trim().replace(",", ".");
-        const value = Number(text);
-        if (!text || !Number.isFinite(value)) throw new Error(`Aim At ${"XYZ"[index]} must be a number of metres.`);
-        return Math.round(value * 1000);
-      });
+      place = aimAt.map((box, index) => lengthIn(box, `Aim At ${"XYZ"[index]}`));
     } catch (error) { said.replaceChildren(notice(error.message, "error")); return; }
     dialog("Save as Focus Point", (close) => {
       const told = el("div");
@@ -1167,27 +1186,22 @@ function fixtureInspector(detail, chosen, kept) {
       keep.addEventListener("click", busy(keep, async () => {
         await api("/api/focus/add", { json: { name: detail.name, point: named.value, place } });
         close();
-        kept.note = [`Focus point ${named.value.trim()} saved at ${place.map((value) => metres(value)).join(", ")} m.`, "ok"];
+        kept.note = [`Focus point ${named.value.trim()} saved at ${placeText(place)}.`, "ok"];
         loadShows();
       }, told));
       named.addEventListener("keydown", (event) => { if (event.key === "Enter") keep.click(); });
-      return [[el("p", { class: "muted" }, `At ${place.map((value) => metres(value)).join(", ")} m. Focus points are marked on the plot, and the paperwork lists the fixtures aimed at each. Rename, move or remove them on the Paperwork tab.`),
+      return [[el("p", { class: "muted" }, `At ${placeText(place)}. Focus points are marked on the plot, and the paperwork lists the fixtures aimed at each. Rename, move or remove them on the Paperwork tab.`),
         el("label", { class: "field" }, el("span", {}, "Name"), named), told],
         [el("button", { onclick: close }, "Cancel"), keep]];
     });
   });
   const unaimed = { moves: "they pan or tilt, so the console aims them", unplaced: "they have no position yet", nobeam: "they have no beam", unreadable: "their fixture type cannot be read" };
   aimButton.addEventListener("click", busy(aimButton, async () => {
-    const point = aimAt.map((box, index) => {
-      const text = box.value.trim().replace(",", ".");
-      const value = Number(text);
-      if (!text || !Number.isFinite(value)) throw new Error(`Aim At ${"XYZ"[index]} must be a number of metres.`);
-      return Math.round(value * 1000);
-    });
+    const point = aimAt.map((box, index) => lengthIn(box, `Aim At ${"XYZ"[index]}`));
     const answer = await api("/api/show/set", { json: { name: detail.name, uuids: still.map((row) => row.uuid), changes: { aimx: point[0], aimy: point[1], aimz: point[2] } } });
     const reasons = [...new Set(answer.not_aimed.map((entry) => unaimed[entry.why] || entry.why))];
     if (!answer.aimed.length) throw new Error(`Nothing was aimed: ${reasons.join("; ")}.`);
-    kept.note = [`${plural(answer.aimed.length, "fixture")} aimed at ${point.map((value) => metres(value)).join(", ")} m.` +
+    kept.note = [`${plural(answer.aimed.length, "fixture")} aimed at ${placeText(point)}.` +
       (answer.not_aimed.length ? ` ${plural(answer.not_aimed.length, "fixture")} not aimed: ${reasons.join("; ")}.` : ""), "ok"];
     loadShows();
   }, said));
@@ -1205,7 +1219,7 @@ function fixtureInspector(detail, chosen, kept) {
       }
       const trusses = answer.pieces.filter((piece) => ["truss", "triangle", "pipe"].includes(piece.kind));
       if (!trusses.length) return;
-      const pick = el("select", { "aria-label": "Truss", class: "wide" }, trusses.map((truss) => el("option", { value: truss.id }, `${truss.name} (${metres(truss.width)} m)`)));
+      const pick = el("select", { "aria-label": "Truss", class: "wide" }, trusses.map((truss) => el("option", { value: truss.id }, `${truss.name} (${Lengths.say(truss.width / 1000)})`)));
       const hangButton = el("button", {}, "Hang");
       hangButton.addEventListener("click", busy(hangButton, () => {
         const truss = trusses.find((piece) => piece.id === pick.value);
@@ -1316,14 +1330,14 @@ function fixtureInspector(detail, chosen, kept) {
         el("h4", {}, "DMX"),
         el("div", { class: "grid2" }, field("Universe", universe), field(many ? "Start Address" : "Address", address)),
         mode ? field("Mode", mode) : null,
-        el("h4", {}, many ? "Position of First (m)" : "Position (m)"),
+        el("h4", {}, inUnits(many ? "Position of First (m)" : "Position (m)")),
         el("div", { class: "grid3" }, at.map((box, index) => field(["X", "Y", "Z"][index], box))),
-        many ? [el("h4", {}, "Spacing (m)"), el("div", { class: "grid3" }, step.map((box, index) => field(["X", "Y", "Z"][index], box)))] : null,
-        el("h4", {}, "Move By (m)"),
+        many ? [el("h4", {}, inUnits("Spacing (m)")), el("div", { class: "grid3" }, step.map((box, index) => field(["X", "Y", "Z"][index], box)))] : null,
+        el("h4", {}, inUnits("Move By (m)")),
         el("div", { class: "grid3" }, by.map((box, index) => field(["X", "Y", "Z"][index], box))),
         el("h4", {}, "Rotation (°)"),
         el("div", { class: "grid3" }, turn.map((box, index) => field(["X", "Y", "Z"][index], box))),
-        still.length ? [el("h4", {}, "Aim At (m)"),
+        still.length ? [el("h4", {}, inUnits("Aim At (m)")),
           el("div", { class: "grid3" }, aimAt.map((box, index) => field(["X", "Y", "Z"][index], box))),
           el("div", { class: "fields tight" }, aimPieces, aimButton, aimKeep),
           el("p", { class: "help" }, `Rotates ${still.length === 1 ? "the fixture" : `each of the ${still.length} fixtures`} where it hangs so that its beam points at this spot. ` +
@@ -1492,7 +1506,7 @@ function typesPanel(name) {
       }
       const ok = entry.standin && entry.standin_state === "ok";
       head.append(entry.bare && !ok ? el("span", { class: "badge warn" }, "Placeholder") : ok ? el("span", { class: "badge good" }, "Replaced")
-        : entry.standin ? el("span", { class: "badge bad" }, "Replacement missing") : el("span", { class: "badge" }, "From MVR"));
+        : entry.standin ? el("span", { class: "badge bad" }, "Replacement missing") : el("span", { class: "badge", title: entry.added_only ? "Of fixtures added here; its file is in your fixture library" : "As the MVR packs it" }, entry.added_only ? "From Library" : "From MVR"));
       const inUse = entry.modes.map((mode) => `${mode.name} (${slots(mode.slots)}${entry.modes.length > 1 ? `, ${plural(mode.fixtures, "fixture")}` : ""})`).join(", ");
       lines.push(el("div", { class: "sub" }, `${plural(entry.fixtures, "fixture")} · ${entry.modes.length > 1 ? "modes" : "mode"} ${inUse}`,
         entry.removed ? [` · ${entry.removed} removed (`, el("button", { class: "link", onclick: () => act("/api/types/remove", { type: entry.spec, restore: true }, (next) => `${typeName(entry.name)}: ${plural(next.count, "fixture")} restored.`, entry.spec) }, "restore"), ")"] : null));
@@ -1583,19 +1597,21 @@ function typesPanel(name) {
       curveBox.addEventListener("change", () => act("/api/types/curve", { type: entry.spec, curve: curveBox.value },
         () => `${typeName(entry.name)}: dimmer curve ${CURVES.find(([value]) => value === curveBox.value)[1]}.`, entry.spec));
       moves.push(el("label", { class: "check small-text" }, "Dimmer curve", curveBox));
+      if (entry.glasses) moves.push(el("button", { class: entry.gobos.length ? "small on-mark" : "small", title: "Puts a picture of your own, such as a client's logo, in a slot of its gobo wheels",
+        onclick: () => gobosDialog(name, entry, (next) => { entry.gobos = next; draw(answer); refreshShowTop(name); }) }, entry.gobos.length ? `Custom Gobos (${entry.gobos.length})…` : "Custom Gobos…"));
       // How its pixels are ordered, as the fixtures' own menus are set: for every fixture of the type that has no setting of its own.
       const order = entry.pixel_rows.length ? pixelOrderControls(entry.pixel_rows, entry.pixel_swaps, { invert: entry.pixel_invert, swap: entry.pixel_swap },
         (next) => act("/api/types/pixels", { type: entry.spec, invert: next.invert, swap: next.swap }, () => `${typeName(entry.name)}: ${pixelOrderSaid(next)}.`, entry.spec)) : null;
       // A type the MVR describes can be replaced too: a console's generic dimmer by a PAR or a profile, say.
-      const replaceToo = !replacing ? el("button", { class: "small subtle",
+      const replaceToo = !replacing && !entry.added_only ? el("button", { class: "small subtle",
         title: ok ? "Choose another file from your library or GDTF Share, or edit it in the Fixture Builder"
           : "Replace this fixture type with one from your library, from GDTF Share or built in the Fixture Builder",
         onclick: () => { kept.open[entry.spec] = true; draw(answer); } }, ok ? "Change Replacement…" : "Replace Type…") : null;
       // What is done to the type as a whole sits at its head; how its fixtures are read, below.
-      head.append(el("span", { class: "grow" }), replaceToo,
-        el("button", { class: "small subtle", title: `Excludes ${entry.fixtures === 1 ? "this fixture" : `all ${entry.fixtures} fixtures of this type`} from the visualizer, the plot and the patch. The MVR keeps them; Restore brings them back.`,
+      head.append(...[el("span", { class: "grow" }), replaceToo,
+        entry.added_only ? null : el("button", { class: "small subtle", title: `Excludes ${entry.fixtures === 1 ? "this fixture" : `all ${entry.fixtures} fixtures of this type`} from the visualizer, the plot and the patch. The MVR keeps them; Restore brings them back.`,
           onclick: () => act("/api/types/remove", { type: entry.spec }, (next) => `${typeName(entry.name)}: ${plural(next.count, "fixture")} removed from the show.`, entry.spec) },
-          "Remove from Show"));
+          "Remove from Show")].filter(Boolean));
       lines.push(el("div", { class: "fields tight" }, moves));
       if (order) lines.push(el("div", { class: "fields tight" }, el("span", { class: "small-text muted" }, "Pixel order"), order.flat()));
       // What came of the last click on this type, and the sign-in a download may be waiting for: here, where the click was.
@@ -1613,7 +1629,7 @@ function typesPanel(name) {
     put(panel,
       el("div", { class: "toolbar" }, el("p", { class: "muted grow" }, todo.length
         ? "Console placeholders carry only a channel count and a dimmer. Replace each with the manufacturer's GDTF to get colour, gobos, pan and tilt; modes are matched by channel count. The MVR is not modified."
-        : replaced.length ? "Every placeholder in this show has been replaced with a real fixture type." : "The MVR describes every fixture type in this show."),
+        : replaced.length ? "Every placeholder in this show has been replaced with a real fixture type." : !answer.types.length ? "This show has no fixtures yet: add them on the Stage or in the Patch tab." : answer.types.every((entry) => entry.added_only) ? "Every fixture type in this show comes from your fixture library." : "Every fixture type in this show is described in full."),
         matchable.length ? el("button", { class: "primary", onclick: () => act("/api/types/all", {}, (next) =>
           `Replaced from your library: ${next.done.map((entry) => typeName(entry.type)).join(", ")}.${next.left.length ? ` Still placeholders: ${next.left.map(typeName).join(", ")}.` : ""}`) },
           `Auto-Match from Library (${matchable.length})`) : null),
@@ -1621,7 +1637,7 @@ function typesPanel(name) {
       el("div", { class: "stack" },
         card("Needs Attention", "Placeholders, and replacements that are missing or do not match", rest),
         card("Replaced", "Read from a file in your fixture library", replaced),
-        card("Described by the MVR", "", plain),
+        card(answer.types.some((entry) => entry.added_only) ? "Described in Full" : "Described by the MVR", "", plain),
         card("Removed from Show", "", gone)),
       el("p", { class: "help" }, "A file matches when it has a mode with the same channel count as each mode in use; check the channel order on first use. " +
         "Manufacturers' files and console profiles sometimes disagree on which side of a moving head is the front: if a type points backwards, invert tilt; if it then pans the wrong way, invert pan too; if it is a fixed angle off, set an offset. " +
@@ -1731,8 +1747,13 @@ async function builderDialog(from, again) {
   }
   const catalogue = start.catalogue;
   const spec = JSON.parse(JSON.stringify(start.spec));
+  spec.ranges = spec.ranges || {};
+  spec.pixels = spec.pixels || 16;
   // What the console's placeholder takes in each mode: a replacement must take as many.
-  const consoleLengths = again ? again.console : from.show && !start.file ? Object.fromEntries(spec.modes.map((mode) => [mode.name, mode.channels.length])) : {};
+  // How many DMX channels a mode takes: one a row, and a bar's pixels as many as they have.
+  const pixelSlots = (mode) => (mode.pixels || spec.pixels || 16) * (catalogue.pixels.find((entry) => entry.key === (mode.pixel || "rgb")) || { channels: 3 }).channels;
+  const slotsOf = (mode) => mode.channels.reduce((sum, key) => sum + (key === "pixels" ? pixelSlots(mode) : 1), 0);
+  const consoleLengths = again ? again.console : from.show && !start.file ? Object.fromEntries(spec.modes.map((mode) => [mode.name, slotsOf(mode)])) : {};
   const labels = {};
   for (const group of catalogue.groups) for (const entry of group.functions) labels[entry.key] = entry.label;
   const field = (text, control, help) => el("label", { class: "field" }, el("span", {}, text), control, help ? el("span", { class: "help" }, help) : null);
@@ -1757,7 +1778,11 @@ async function builderDialog(from, again) {
     const said = el("div", { class: "grow" });
     const movement = el("div", { class: "stack" }, el("h4", {}, "Movement"),
       el("div", { class: "grid2" }, numberBox("pan_range", "Pan Range (°)"), numberBox("tilt_range", "Tilt Range (°)")));
-    const showKind = () => { movement.hidden = spec.kind === "static"; };
+    const bar = numberBox("pixels", "Pixels Along the Bar");
+    const showKind = () => {
+      movement.hidden = spec.kind === "static"; bar.hidden = spec.kind !== "bar";
+      movement.querySelector("[aria-label^='Pan Range']").closest("label").hidden = spec.kind === "bar";
+    };
     showKind();
 
     // The colour wheel: slot 1 is open; each colour after it is a slot.
@@ -1767,12 +1792,76 @@ async function builderDialog(from, again) {
       pick.addEventListener("input", () => { colour.hex = pick.value; });
       const named = el("input", { type: "text", value: colour.name, "aria-label": `Name of slot ${index + 2}`, autocomplete: "off" });
       named.addEventListener("input", () => { colour.name = named.value; });
+      named.addEventListener("change", () => drawModes());
       return el("div", { class: "builder-row" }, el("span", { class: "slot" }, String(index + 2)), pick, named,
-        el("button", { class: "subtle icon-only small", "aria-label": `Remove ${colour.name}`, title: "Remove", onclick: () => { spec.colors.splice(index, 1); drawColours(); } }, icon("close")));
+        el("button", { class: "subtle icon-only small", "aria-label": `Remove ${colour.name}`, title: "Remove", onclick: () => {
+          spec.colors.splice(index, 1);
+          // Ranges name slots: those after it move up by one, its own become the open one.
+          for (const entry of spec.ranges.color_wheel || []) if (entry.slot === index + 2) entry.slot = 1; else if (entry.slot > index + 2) entry.slot -= 1;
+          drawColours(); drawModes();
+        } }, icon("close")));
     }), el("div", { class: "button-row tight" },
-      el("button", { class: "small", disabled: spec.colors.length >= 30, onclick: () => { spec.colors.push({ name: "Colour", hex: "#ffffff" }); drawColours(); } }, icon("plus"), "Add Colour"),
+      el("button", { class: "small", disabled: spec.colors.length >= 30, onclick: () => { spec.colors.push({ name: "Colour", hex: "#ffffff" }); drawColours(); drawModes(); } }, icon("plus"), "Add Colour"),
       spec.colors.length ? null : el("span", { class: "small-text faint" }, "No colour wheel.")));
     drawColours();
+
+    // What each stretch of a channel's values does, as the manual lists it: shown below the channel it is asked for.
+    let opened = "";
+    const rangesOf = (key) => {
+      const block = el("div", { class: "builder-ranges" }, el("span", { class: "small-text faint" }, "Loading…"));
+      const trouble = el("div");
+      const slots = () => key === "color_wheel" ? ["Open", ...spec.colors.map((colour) => colour.name)] : ["Open", ...catalogue.patterns.slice(0, spec.gobos)];
+      const kinds = catalogue.ranges[key];
+      const draw = (entries, unread = []) => {
+        const keep = () => { spec.ranges[key] = entries; };
+        const lines = entries.map((entry, index) => {
+          const from = el("input", { type: "number", min: "0", max: "255", step: "1", value: String(entry.from), "aria-label": `Range ${index + 1} from` });
+          from.addEventListener("change", () => { entry.from = from.value.trim() === "" ? NaN : Number(from.value); entries.sort((a, b) => a.from - b.from); keep(); draw(entries, unread); });
+          const does = el("select", { "aria-label": `Range ${index + 1} does` }, kinds.map((kind) => el("option", { value: kind.key, selected: kind.key === entry.does }, kind.label)));
+          does.addEventListener("change", () => {
+            entry.does = does.value;
+            if (kinds.find((kind) => kind.key === entry.does).slot) entry.slot = entry.slot || 1; else delete entry.slot;
+            keep(); draw(entries, unread.filter((line) => line[0] !== entry.from));
+          });
+          const slot = !kinds.find((kind) => kind.key === entry.does).slot ? null : el("select", { "aria-label": `Range ${index + 1} slot` },
+            slots().map((name, at) => el("option", { value: String(at + 1), selected: at + 1 === entry.slot }, `${at + 1} ${name}`)));
+          if (slot) slot.addEventListener("change", () => { entry.slot = Number(slot.value); keep(); });
+          const missed = unread.find((line) => line[0] === entry.from);
+          const to = index + 1 < entries.length ? entries[index + 1].from - 1 : 255;
+          return el("div", { class: "builder-row" }, from, el("span", { class: "to" }, `– ${to}`), does, slot,
+            missed ? el("span", { class: "badge warn", title: missed[1] || "The table says nothing here" }, "Check") : null,
+            el("button", { class: "subtle icon-only small", title: "Remove Range", "aria-label": `Remove range ${index + 1}`, disabled: entries.length === 1, onclick: () => { entries.splice(index, 1); if (index === 0) entries[0].from = 0; keep(); draw(entries, unread); } }, icon("close")));
+        });
+        const pasted = el("textarea", { rows: "6", spellcheck: "false", "aria-label": "Table from the manual", placeholder: "0–9  Open\n10–19  Red\n20–29  Blue\n128–255  Rotation, slow to fast" });
+        const read = el("button", { class: "small primary" }, "Read Table");
+        const paste = el("div", { class: "stack", hidden: true }, pasted,
+          el("div", { class: "button-row tight" }, read, el("span", { class: "small-text faint" }, `Copy this channel's lines out of the manual.${key === "color_wheel" ? " The colours it names become the wheel, in its order." : key === "gobo" ? " The gobos it names become the wheel." : ""}`)));
+        read.addEventListener("click", busy(read, async () => {
+          const answer = await api("/api/builder/ranges", { json: { key, text: pasted.value, colors: spec.colors, gobos: spec.gobos } });
+          spec.ranges[key] = answer.ranges;
+          if (key === "color_wheel") { spec.colors.splice(0, spec.colors.length, ...answer.colors); drawColours(); }
+          if (key === "gobo") { spec.gobos = answer.gobos; gobos.querySelector("select").value = String(answer.gobos); }
+          draw(answer.ranges, answer.unread);
+          if (answer.unread.length) trouble.replaceChildren(notice(`Read ${plural(answer.ranges.length, "range")}. Check ${answer.unread.map((line) => `${line[0]} "${line[1]}"`).join(", ")}: ${key === "color_wheel" ? "choose what it does, or its colour in the wheel" : "choose what it does"}.`, "info"));
+          marks();
+        }, trouble));
+        const more = el("button", { class: "small", onclick: () => { paste.hidden = !paste.hidden; if (!paste.hidden) pasted.focus(); } }, "Paste From Manual…");
+        trouble.replaceChildren();
+        put(block, lines, el("div", { class: "button-row tight" }, more,
+          el("button", { class: "small", disabled: entries.length >= 128 || entries[entries.length - 1].from >= 255, onclick: () => {
+            entries.push({ from: Math.min(255, entries[entries.length - 1].from + 10), does: "nothing" }); keep(); draw(entries, unread); marks(); } }, icon("plus"), "Add Range"),
+          spec.ranges[key] ? el("button", { class: "small subtle", title: "The usual ranges for this kind of channel, in place of these", onclick: async () => { delete spec.ranges[key]; await usual(); marks(); } }, "Reset to Usual") : null),
+          paste, trouble);
+      };
+      const usual = async () => {
+        try { draw((await api("/api/builder/ranges", { json: { key, colors: spec.colors, gobos: spec.gobos } })).ranges); }
+        catch (error) { block.replaceChildren(notice(error.message, "error")); }
+      };
+      if (spec.ranges[key]) draw(spec.ranges[key]); else usual();
+      return block;
+    };
+    // Which channels have ranges of their own is said on their buttons.
+    const marks = () => { for (const button of modes.querySelectorAll("button[data-ranges]")) button.classList.toggle("set", !!spec.ranges[button.dataset.ranges]); };
 
     // The DMX modes, one at a time, each a list of channels in DMX order.
     let current = 0;
@@ -1793,41 +1882,56 @@ async function builderDialog(from, again) {
         return el("span", { class: "pair" }, pair ? el("span", { class: "badge", title: "The console's placeholder joins these two channels: a 16-bit channel and its Fine channel" },
           slot === pair[0] ? `16-bit with ${pair[1]}` : `Fine of ${pair[0]}`) : null);
       };
+      let next = 1;    // the DMX channel the next row begins at
       const rows = mode.channels.map((key, index) => {
-        const box = functionBox(key, `Channel ${index + 1}`);
-        box.addEventListener("change", () => { mode.channels[index] = box.value; });
-        return el("div", { class: "builder-row" }, el("span", { class: "slot" }, String(index + 1)), box, pairNote(index + 1),
+        const slot = next;
+        next += key === "pixels" ? pixelSlots(mode) : 1;
+        const box = functionBox(key, `Channel ${slot}`);
+        box.addEventListener("change", () => {
+          mode.channels[index] = box.value;
+          if (box.value === "pixels") Object.assign(mode, { pixels: mode.pixels || spec.pixels || 16, pixel: mode.pixel || "rgb" });
+          drawModes();
+        });
+        const many = key !== "pixels" ? null : el("input", { type: "number", min: "1", max: "170", step: "1", value: String(mode.pixels), "aria-label": "Number of pixels", title: "How many pixels this mode drives" });
+        if (many) many.addEventListener("change", () => { mode.pixels = Math.max(1, Math.round(Number(many.value)) || 1); drawModes(); });
+        const each = key !== "pixels" ? null : el("select", { "aria-label": "Channels of each pixel" }, catalogue.pixels.map((entry) => el("option", { value: entry.key, selected: entry.key === mode.pixel }, `× ${entry.label}`)));
+        if (each) each.addEventListener("change", () => { mode.pixel = each.value; drawModes(); });
+        const ranged = catalogue.ranges[key];
+        const line = el("div", { class: "builder-row" }, el("span", { class: key === "pixels" ? "slot wide" : "slot" }, key === "pixels" ? `${slot}–${next - 1}` : String(slot)), box, many, each, pairNote(slot),
+          ranged ? el("button", { class: spec.ranges[key] ? "small subtle set" : "small subtle", "data-ranges": key, "aria-expanded": String(opened === key),
+            title: `What each range of ${labels[key]}'s values does, as the manual lists it`, onclick: () => { opened = opened === key ? "" : key; drawModes(); } }, "Ranges") : null,
           el("button", { class: "subtle icon-only small", title: "Move Up", "aria-label": `Move channel ${index + 1} up`, disabled: index === 0, onclick: () => move(index, index - 1) }, icon("up")),
           el("button", { class: "subtle icon-only small", title: "Move Down", "aria-label": `Move channel ${index + 1} down`, disabled: index === mode.channels.length - 1, onclick: () => move(index, index + 1) }, icon("down")),
           el("button", { class: "subtle icon-only small", title: "Insert Channel Below", "aria-label": `Insert a channel after ${index + 1}`, disabled: mode.channels.length >= 512,
             onclick: () => { mode.channels.splice(index + 1, 0, "unused"); delete mode.pairs; drawModes(); } }, icon("plus")),
           el("button", { class: "subtle icon-only small", title: "Remove Channel", "aria-label": `Remove channel ${index + 1}`, disabled: mode.channels.length === 1,
             onclick: () => { mode.channels.splice(index, 1); delete mode.pairs; drawModes(); } }, icon("close")));
+        return ranged && opened === key ? [line, rangesOf(key)] : line;
       });
       const wanted = consoleLengths[mode.name];
-      const layouts = [["beam", "Beam Moving Head"], ["spot", "Spot Moving Head"], ["wash", "Wash Moving Head"], ["par", "LED Par"]];
+      const layouts = [["beam", "Beam Moving Head"], ["spot", "Spot Moving Head"], ["wash", "Wash Moving Head"], ["par", "LED Par"], ["bar", "LED Bar"]];
       put(modes,
         el("div", { class: "toolbar" }, el("div", { class: "seg" }, spec.modes.map((entry, index) =>
-          el("button", { class: index === current ? "on" : "", onclick: () => { current = index; drawModes(); } }, `${entry.name || "Mode"} · ${entry.channels.length}`))),
+          el("button", { class: index === current ? "on" : "", onclick: () => { current = index; drawModes(); } }, `${entry.name || "Mode"} · ${slotsOf(entry)}`))),
           el("span", { class: "grow" }),
           menuButton([icon("more")], [
             { label: "Add Mode", icon: "plus", disabled: spec.modes.length >= 12, run: () => {
-              spec.modes.push({ name: `Mode ${spec.modes.length + 1}`, channels: [...mode.channels] }); current = spec.modes.length - 1; drawModes(); } },
+              spec.modes.push({ ...mode, name: `Mode ${spec.modes.length + 1}`, channels: [...mode.channels], pairs: undefined }); current = spec.modes.length - 1; drawModes(); } },
             { label: "Remove This Mode", icon: "trash", danger: true, disabled: spec.modes.length === 1, run: () => { spec.modes.splice(current, 1); current = 0; drawModes(); } },
             "-",
             ...layouts.map(([key, words]) => ({ label: `Channels of a Typical ${words}`, hint: `${catalogue.layouts[key].length} channels, replacing these`,
-              run: () => { mode.channels = [...catalogue.layouts[key]]; delete mode.pairs; drawModes(); } })),
+              run: () => { mode.channels = [...catalogue.layouts[key]]; if (key === "bar") Object.assign(mode, { pixels: spec.pixels || 16, pixel: "rgb" }); delete mode.pairs; drawModes(); } })),
           ], { class: "small subtle icon-only", title: "Mode actions" })),
         field("Mode Name", named),
-        wanted && wanted !== mode.channels.length ? notice(`The console uses ${plural(wanted, "channel")} in this mode and this has ${mode.channels.length}. ` +
+        wanted && wanted !== slotsOf(mode) ? notice(`The console uses ${plural(wanted, "channel")} in this mode and this has ${slotsOf(mode)}. ` +
           "A fixture type can only replace a placeholder whose channel count it matches.", "error") : null,
         el("div", { class: "builder-list" }, rows),
         el("div", { class: "button-row tight" }, el("button", { class: "small", disabled: mode.channels.length >= 512, onclick: () => { mode.channels.push("unused"); drawModes(); } }, icon("plus"), "Add Channel"),
-          el("span", { class: "small-text faint" }, "16-bit channels are a channel and its Fine channel, as the manual lists them.")));
+          el("span", { class: "small-text faint" }, "16-bit channels are a channel and its Fine channel, as the manual lists them. Ranges says which values bring which colour, gobo or strobe; it holds for every mode.")));
     };
     drawModes();
 
-    const gobos = choiceBox("gobos", "Gobos", [[0, "None"], ...catalogue.patterns.map((pattern, index) => [index + 1, String(index + 1)])]);
+    const gobos = choiceBox("gobos", "Gobos", [[0, "None"], ...catalogue.patterns.map((pattern, index) => [index + 1, String(index + 1)])], () => drawModes());
     // A template's typical figures over what is here; the dialog opens again with them.
     const fromConsole = Object.keys(consoleLengths).length > 0;
     const template = el("select", { "aria-label": "Start from a template", class: "wide" }, el("option", { value: "" }, "Choose…"),
@@ -1855,7 +1959,8 @@ async function builderDialog(from, again) {
         el("div", { class: "stack" },
           el("h4", {}, "Fixture"),
           el("div", { class: "grid2" }, textBox("manufacturer", "Manufacturer"), textBox("name", "Name")),
-          choiceBox("kind", "Kind", [["moving", "Moving head"], ["static", "Static fixture"]], showKind),
+          choiceBox("kind", "Kind", [["moving", "Moving head"], ["static", "Static fixture"], ["bar", "LED bar"]], showKind),
+          bar,
           el("h4", {}, "Beam"),
           el("div", { class: "grid3" }, choiceBox("lamp", "Light Source", [["LED", "LED"], ["Discharge", "Discharge lamp"], ["Tungsten", "Tungsten"]]),
             choiceBox("beam_type", "Beam Type", [["Beam", "Beam"], ["Spot", "Spot"], ["Wash", "Wash"]]), numberBox("lumens", "Output (lm)")),
@@ -1928,11 +2033,9 @@ function piecesPanel(name) {
       };
       const field = (text, control) => el("label", { class: "field" }, el("span", {}, text), control);
       const length = (key, label) => {
-        const box = el("input", { type: "text", class: "narrow", value: metres(piece[key]), "aria-label": `${piece.name}: ${label}, metres`, autocomplete: "off" });
+        const box = el("input", { type: "text", class: "narrow", value: metres(piece[key]), "aria-label": `${piece.name}: ${label}`, autocomplete: "off" });
         box.addEventListener("change", () => {
-          const value = Number(box.value.trim().replace(",", "."));
-          if (!box.value.trim() || !Number.isFinite(value)) { said.replaceChildren(notice("Enter a number of metres.", "error")); return; }
-          send({ [key]: Math.round(value * 1000) }, box);
+          try { send({ [key]: lengthIn(box, label.replace(/ \(.*\)/, "")) }, box); } catch (error) { said.replaceChildren(notice(error.message, "error")); }
         });
         return field(label, box);
       };
@@ -1986,8 +2089,8 @@ function piecesPanel(name) {
         el("div", { class: "entry-head" }, el("span", { class: "badge" }, kind ? title(kind.label) : piece.kind), el("span", { class: "grow" }),
           el("button", { class: "small", title: "Adds a copy beside it", onclick: () => act("/api/piece/remove", { id: piece.id, copy: true }) }, "Duplicate"),
           el("button", { class: "small subtle danger", onclick: () => act("/api/piece/remove", { id: piece.id }) }, icon("trash"), "Remove")),
-        el("div", { class: "fields" }, field("Name", named), model, MEASURES[piece.kind].map(([key, label]) => length(key, `${label} (m)`)),
-          length("x", "X (m)"), length("y", "Y (m)"), length("z", "Z (m)"), field("Rotation (°)", turn), moves,
+        el("div", { class: "fields" }, field("Name", named), model, MEASURES[piece.kind].map(([key, label]) => length(key, inUnits(`${label} (m)`))),
+          length("x", inUnits("X (m)")), length("y", inUnits("Y (m)")), length("z", inUnits("Z (m)")), field("Rotation (°)", turn), moves,
           piece.kind === "model" ? null : field("Colour", colour), piece.kind === "model" || piece.kind === "mirror" || piece.kind === "ball" ? null : choose("finish", FINISHES, "Finish"),
           piece.kind === "drape" && !piece.picture ? choose("fullness", FULLNESS.some(([value]) => value === piece.fullness) ? FULLNESS : [...FULLNESS, [piece.fullness, `${Math.round(piece.fullness * 100)}%`]], "Folds") : null,
           piece.kind === "deck" ? choose("legs", UNDER, "Underneath") : null, picture, follows),
@@ -2009,7 +2112,7 @@ function piecesPanel(name) {
     ], { class: "primary" });
     put(panel,
       el("div", { class: "toolbar" }, el("p", { class: "muted grow" }, answer.pieces.length
-        ? "Everything on stage besides the rig. Sizes and positions are in metres; a position is the centre of the piece at floor level."
+        ? "Everything on stage besides the rig. A position is the centre of the piece at floor level."
         : "Rigs from consoles often arrive without a stage. Add decks, drapes, truss, boxes, figures for scale, or a 3D model of the venue."), adds),
       said,
       answer.pieces.length ? el("div", { class: "card" }, answer.pieces.map(line))
@@ -2055,6 +2158,18 @@ const lookForStreams = (contents, fills) => {
     if (contents.some((one) => one.source === kind)) findStreams(kind).then(() => { for (const fill of fills()) fill(); }, () => {});
   }
 };
+
+// A camera on the stage itself (IMAG): which of the show's stored views it stands at, and its lens.
+function cameraFields(target, label, views, send) {
+  const [number, lens] = String(target.value || "1@30").split("@");
+  const stored = views || [1, 2, 3, 4, 5, 6, 7, 8, 9];
+  const view = el("select", { "aria-label": `View the camera for ${label} stands at`, onchange: () => send({ value: `${view.value}@${lens}` }) },
+    [1, 2, 3, 4, 5, 6, 7, 8, 9].map((one) => el("option", { value: String(one), selected: String(one) === number }, stored.includes(one) ? `View ${one}` : `View ${one} (not stored)`)));
+  const wide = el("input", { type: "text", class: "narrow", value: lens, "aria-label": `Lens of the camera for ${label}, degrees`, autocomplete: "off", inputmode: "decimal",
+    title: "How wide the camera sees: about 10° for a face from the back of the house, 30° for a band, 60° for the whole stage", onchange: () => send({ value: `${view.value}@${wide.value.trim()}` }) });
+  return [el("label", { class: "field" }, el("span", {}, "Stands At"), view), el("label", { class: "field" }, el("span", {}, "Lens (°)"), wide),
+    stored.includes(Number(number)) ? null : el("span", { class: "small-text faint" }, `While watching the show, fly to where the camera stands and store it as view ${number}.`)];
+}
 
 // The Stream field of a screen, a section or a projector: a menu of the streams found, the one chosen if it
 // is not among them, and a name typed by hand for a stream not sent yet; Refresh looks again. `fills` keeps
@@ -2123,7 +2238,6 @@ function screensPanel(name) {
     Object.assign(word, fresh);
   };
 
-  const length = (mm) => (mm / 1000).toFixed(2);
   // After a change: the page may have been built again meanwhile (the window came back to the front while a
   // dialog was open), and then it is that page's panel that has to show it.
   const redraw = (answer) => { draw(answer); if (!panel.isConnected) loadShows(); };
@@ -2141,7 +2255,7 @@ function screensPanel(name) {
     const content = (screen, target, label, send, extent) => {
       // DMX pixels start out a hand's width apart, from universe 1: the numbers are there to be changed.
       const firstPixels = `1.1 ${Math.max(1, Math.min(1024, Math.round(extent[0] / 100)))}x${Math.max(1, Math.min(1024, Math.round(extent[1] / 100)))}`;
-      const kinds = [["pattern", "Test Pattern"], ["picture", "Picture"], ["film", "Video File"], ["ndi", "NDI Stream"], ["citp", "Media Server (CITP)"], ["pixels", "DMX Pixels"], ["off", "Off"]];
+      const kinds = [["pattern", "Test Pattern"], ["picture", "Picture"], ["film", "Video File"], ["ndi", "NDI Stream"], ["citp", "Media Server (CITP)"], ["view", "Camera on Stage"], ["pixels", "DMX Pixels"], ["off", "Off"]];
       if (screen.replaces.length) kinds.unshift(["fixtures", "Fixtures (DMX as patched)"]);
       const source = el("select", { "aria-label": `Source for ${label}`, onchange: (event) =>
         send(event.target.value === "pixels" ? { source: "pixels", value: firstPixels } : { source: event.target.value, value: "" }) },
@@ -2185,7 +2299,8 @@ function screensPanel(name) {
           field("Colour Order", pick("order", "Colour order", ["RGB", "GRB", "BGR", "RBG", "GBR", "BRG", "RGBW", "GRBW"].map((order) => [order, order]))),
           field("Wiring", pick("wiring", "Wiring", [["rows", "Rows, left to right"], ["snake", "Rows, snake"], ["columns", "Columns, top to bottom"], ["snake-columns", "Columns, snake"]])));
       }
-      if (["picture", "film", "ndi", "citp"].includes(target.source)) {
+      if (target.source === "view") controls.push(cameraFields(target, label, answer.views, send));
+      if (["picture", "film", "ndi", "citp", "view"].includes(target.source)) {
         // Which part of the picture: all of it, a half, a section's share of the screen's picture (so that one
         // picture spreads over the sections), or any other part, drawn on the picture or typed in pixels (Custom).
         const same = (one, other) => one.every((edge, index) => Math.abs(edge - other[index]) < 0.0005);
@@ -2228,7 +2343,7 @@ function screensPanel(name) {
       const split = screen.sections.length > 0;
       const where = screen.replaces.length ? `over ${plural(screen.replaces.length, "fixture")}${screen.stands_for < screen.replaces.length ? ` (${screen.replaces.length - screen.stands_for} no longer there)` : ""}`
         : screen.added ? "added in Openviz" : `from the MVR${screen.layer ? `, layer ${screen.layer}` : ""}`;
-      const head = el("div", { class: "entry-head" }, el("span", { class: "name" }, title), el("span", { class: "muted small-text" }, `${length(screen.width)} × ${length(screen.height)} m · ${where}`),
+      const head = el("div", { class: "entry-head" }, el("span", { class: "name" }, title), el("span", { class: "muted small-text" }, `${Lengths.say(screen.width / 1000)} × ${Lengths.say(screen.height / 1000)} · ${where}`),
         !screen.added && screen.named ? el("span", { class: "faint small-text" }, `MVR source: ${screen.named}`) : null);
       const block = el("div", { class: "entry" }, head, !split && screen.trouble ? notice(screen.trouble, "error") : null);
       if (!split) {
@@ -2265,13 +2380,16 @@ function screensPanel(name) {
         const number = (label, key, scale, step) => field(label, el("input", { type: "number", class: "narrow", step: String(step), value: String(+(screen[key] / scale).toFixed(3)), "data-key": key, "data-scale": String(scale) }));
         const named = el("input", { type: "text", class: "mid", value: screen.name, "aria-label": "Name", "data-key": "name" });
         const wall = screen.replaces.length > 0;    // as large as its fixtures and where they hang: only its name is its own
-        const numbers = wall ? [] : [number("Width (m)", "width", 1000, 0.1), number("Height (m)", "height", 1000, 0.1), number("X (m)", "x", 1000, 0.1), number("Y (m)", "y", 1000, 0.1),
-          number("Bottom Edge Z (m)", "z", 1000, 0.1), number("Rotation (°)", "turn", 1, 5), number("Curve (°)", "curve", 1, 5)];
+        const span = (label, key) => field(inUnits(label), el("input", { type: "text", class: "narrow", value: metres(screen[key]), "data-length": key, "aria-label": label.replace(" (m)", ""), autocomplete: "off" }));
+        const numbers = wall ? [] : [span("Width (m)", "width"), span("Height (m)", "height"), span("X (m)", "x"), span("Y (m)", "y"),
+          span("Bottom Edge Z (m)", "z"), number("Rotation (°)", "turn", 1, 5), number("Curve (°)", "curve", 1, 5)];
         const place = el("details", { class: "how" }, el("summary", {}, wall ? "Name" : "Name, Size and Position"),
           el("div", { class: "fields" }, field("Name", named), numbers,
             el("button", { class: "primary", onclick: () => {
               const changes = { name: named.value };
               for (const input of place.querySelectorAll("input[type=number]")) changes[input.dataset.key] = Number(input.value) * Number(input.dataset.scale);
+              try { for (const input of place.querySelectorAll("input[data-length]")) if (input.value !== metres(screen[input.dataset.length])) changes[input.dataset.length] = lengthIn(input, input.getAttribute("aria-label")); }
+              catch (error) { said.replaceChildren(notice(error.message, "error")); return; }
               change(screen.id, changes);
             } }, "Apply")),
           el("p", { class: "help" }, wall ? "This screen covers the fixtures it replaces. While it shows its own content, those fixtures are hidden in the visualizer; set to Fixtures, or removed, it gives them back."
@@ -2290,7 +2408,7 @@ function screensPanel(name) {
         el("div", { class: "sub" }, "Fixtures hung edge to edge as one surface. Convert them to a screen to show a picture, video or NDI stream across them, or across some sections while the rest stay DMX-driven."))),
       answer.walls.map((wall) => el("div", { class: "entry" }, el("div", { class: "entry-head" },
         el("span", { class: "name" }, wall.count === 1 ? wall.first : `${wall.first} – ${wall.last}`),
-        el("span", { class: "muted small-text" }, `${plural(wall.count, "fixture")} of ${typeName(wall.type)} · ${length(wall.width)} × ${length(wall.height)} m`),
+        el("span", { class: "muted small-text" }, `${plural(wall.count, "fixture")} of ${typeName(wall.type)} · ${Lengths.say(wall.width / 1000)} × ${Lengths.say(wall.height / 1000)}`),
         el("span", { class: "grow" }),
         el("button", { class: "small", onclick: busy(null, async () => {
           redraw(await api("/api/screen/wall", { json: { name, fixtures: wall.uuids } }));
@@ -2307,7 +2425,7 @@ function screensPanel(name) {
       said,
       walls,
       blocks.length ? el("div", { class: "card" }, blocks) : null,
-      el("p", { class: "help" }, `New screens are 4 m wide and stand upstage. Pictures: ${answer.pictures.join(", ").toUpperCase()}. Video: ${answer.films.join(", ").toUpperCase()} in H.264, HEVC or ProRes (HAP and DXV are not supported). Content is stretched to the screen. NDI streams are named as NDI lists them, for example Resolume's output with NDI enabled.`));
+      el("p", { class: "help" }, `New screens are ${Lengths.say(4)} wide and stand upstage. Pictures: ${answer.pictures.join(", ").toUpperCase()}. Video: ${answer.films.join(", ").toUpperCase()} in H.264, HEVC or ProRes (HAP and DXV are not supported). Content is stretched to the screen. NDI streams are named as NDI lists them, for example Resolume's output with NDI enabled.`));
   };
   gather(api(`/api/show/screens?name=${encodeURIComponent(name)}`)).then((answer) => { draw(answer); watchRun(panel, hearVisualizer); })
     .catch((error) => put(panel, notice(error.message, "error")));
@@ -2362,7 +2480,7 @@ function projectorsPanel(name) {
       named.addEventListener("change", () => send({ name: named.value.trim() }, true));
 
       // What it throws.
-      const kinds = [["pattern", "Test Pattern"], ["picture", "Picture"], ["film", "Video File"], ["ndi", "NDI Stream"], ["citp", "Media Server (CITP)"], ["off", "Off"]];
+      const kinds = [["pattern", "Test Pattern"], ["picture", "Picture"], ["film", "Video File"], ["ndi", "NDI Stream"], ["citp", "Media Server (CITP)"], ["view", "Camera on Stage"], ["off", "Off"]];
       const source = el("select", { "aria-label": `Source for ${label}`, onchange: (event) => send({ source: event.target.value, value: "" }) },
         kinds.map(([key, text]) => el("option", { value: key, selected: key === projector.source }, text)));
       const content = [field("Source", source)];
@@ -2377,7 +2495,8 @@ function projectorsPanel(name) {
       } else if (isStream(projector.source)) {
         content.push(streamField(projector, label, send, () => fills, said));
       }
-      if (["picture", "film", "ndi", "citp"].includes(projector.source)) {
+      if (projector.source === "view") content.push(cameraFields(projector, label, answer.views, send));
+      if (["picture", "film", "ndi", "citp", "view"].includes(projector.source)) {
         const same = (one, other) => one.every((edge, index) => Math.abs(edge - other[index]) < 0.0005);
         const parts = [["whole", "Whole Picture", [0, 0, 1, 1]], ["left", "Left Half", [0, 0, 0.5, 1]], ["right", "Right Half", [0.5, 0, 1, 1]]];
         const now = projector.map ? null : parts.find((entry) => same(entry[2], projector.part));
@@ -2395,7 +2514,7 @@ function projectorsPanel(name) {
         known ? null : el("option", { value: String(projector.aspect), selected: true }, `${projector.aspect.toFixed(3)}:1`));
       const across = 10000 / projector.throw;
       const lens = [number("Throw Ratio", "throw", 1, 0.1), field("Shape", aspect), number("Shift Across (%)", "shift_x", 0.01, 5), number("Shift Up (%)", "shift_y", 0.01, 5),
-        el("span", { class: "small-text faint" }, `At 10 m: ${(across / 1000).toFixed(2)} × ${(across / projector.aspect / 1000).toFixed(2)} m`)];
+        el("span", { class: "small-text faint" }, `At ${Lengths.say(10)}: ${Lengths.say(across / 1000)} × ${Lengths.say(across / projector.aspect / 1000)}`)];
 
       // Soft edges, for two pictures that overlap and blend into one.
       const edges = ["Left", "Right", "Top", "Bottom"].map((side, index) => {
@@ -2412,9 +2531,14 @@ function projectorsPanel(name) {
       // Where it stands and where it throws.
       const fit = !answer.screens.length ? null : el("select", { "aria-label": `Fit ${label} to a screen`, onchange: (event) => { if (event.target.value) send({ fit: event.target.value }); } },
         el("option", { value: "", selected: true }, "Fit to Screen…"), answer.screens.map((screen) => el("option", { value: screen.id }, screen.name)));
-      const place = [number("X (m)", "x", 1000, 0.1), number("Y (m)", "y", 1000, 0.1), number("Z (m)", "z", 1000, 0.1), number("Rotation (°)", "turn", 1, 5), number("Tilt (°)", "tilt", 1, 5), number("Roll (°)", "roll", 1, 90), fit];
+      const spot = (axis) => {
+        const box = el("input", { type: "text", class: "narrow", value: metres(projector[axis]), "aria-label": `${label}: ${axis.toUpperCase()}`, autocomplete: "off" });
+        box.addEventListener("change", () => { try { projector[axis] = lengthIn(box, axis.toUpperCase()); send({ [axis]: projector[axis] }, true); } catch (error) { said.replaceChildren(notice(error.message, "error")); } });
+        return field(inUnits(`${axis.toUpperCase()} (m)`), box);
+      };
+      const place = [spot("x"), spot("y"), spot("z"), number("Rotation (°)", "turn", 1, 5), number("Tilt (°)", "tilt", 1, 5), number("Roll (°)", "roll", 1, 90), fit];
 
-      const where = `${(projector.x / 1000).toFixed(1)}, ${(projector.y / 1000).toFixed(1)}, ${(projector.z / 1000).toFixed(1)} m`;
+      const where = [projector.x, projector.y, projector.z].map((value) => Lengths.say(value / 1000)).join(", ");
       return el("div", { class: "entry" },
         el("div", { class: "entry-head" }, el("span", { class: "name" }, projector.name), el("span", { class: "muted small-text" }, `${+projector.throw.toFixed(2)}:1 · ${Math.round(projector.lumens).toLocaleString()} lm · at ${where}`),
           el("span", { class: "grow" }),
@@ -2477,6 +2601,44 @@ function atTyped(text) {
 }
 
 // The cues and views of a show along a song. `cues` is what the Cues tab has: { name, data(), send, took(state) }.
+// A show's own glasses in a type's gobo wheels: every slot with its picture; one is clicked to put another in.
+function gobosDialog(name, entry, changed) {
+  const wheels = el("div", { class: "stack" }), told = el("div"), choice = el("div");
+  let data = null, at = null;    // { wheel, slot } that is being changed
+  const urls = [];
+  const picture = (base64) => { const url = URL.createObjectURL(new Blob([Uint8Array.from(atob(base64), (letter) => letter.charCodeAt(0))], { type: "image/png" })); urls.push(url); return url; };
+  const set = async (what) => {
+    put(told, notice("Saving…", "info"));
+    try {
+      data = await api("/api/types/gobo", { json: Object.assign({ name, type: entry.spec, wheel: at.wheel, slot: at.slot }, what) });
+      put(told, notice(data.file ? `${data.file.replace(/\.png$/, "")} is in ${at.wheel}, slot ${at.slot}. A visualizer that is open shows it.` : `The fixture's own gobo is back in ${at.wheel}, slot ${at.slot}.`, "ok"));
+      changed(data.wheels.flatMap((wheel) => wheel.slots.filter((slot) => slot.own).map((slot) => ({ wheel: wheel.name, slot: slot.slot, file: slot.own }))));
+      draw();
+    } catch (error) { put(told, notice(error.message, "error")); }
+  };
+  const draw = () => {
+    urls.splice(0).forEach((url) => URL.revokeObjectURL(url));
+    put(wheels, data.wheels.length ? data.wheels.map((wheel) => el("div", {}, el("h4", {}, wheel.name), el("div", { class: "gobos" }, wheel.slots.map((slot) => {
+      const chosen = at && at.wheel === wheel.name && at.slot === slot.slot;
+      return el("button", { class: chosen ? "gobo on" : slot.own ? "gobo own" : "gobo", "aria-pressed": String(!!chosen), title: slot.own ? `${slot.own.replace(/\.png$/, "")}, in the place of the fixture's own` : slot.name,
+        onclick: () => { at = { wheel: wheel.name, slot: slot.slot }; put(told); draw(); } }, el("img", { src: picture(slot.picture), alt: "" }), el("span", {}, `${slot.slot} ${slot.own ? slot.own.replace(/\.png$/, "") : slot.name}`));
+    })))) : el("p", {}, "This fixture type has no gobos with a picture."));
+    if (!at) return put(choice, el("p", { class: "help" }, "Click the gobo to replace."));
+    const slot = data.wheels.find((wheel) => wheel.name === at.wheel).slots.find((row) => row.slot === at.slot);
+    const dark = el("input", { type: "checkbox" });
+    const pick = el("button", { class: "primary", onclick: busy(null, async () => { const chosen = await api("/api/gobo/choose", { json: {} }); if (chosen.path) await set({ source: chosen.path, dark: dark.checked }); }, told) }, "Choose Picture…");
+    const made = el("select", { "aria-label": "A gobo made before" }, el("option", { value: "" }, "Made before…"), data.gobos.map((file) => el("option", { value: file, selected: file === slot.own }, file.replace(/\.png$/, ""))));
+    made.addEventListener("change", () => { if (made.value) set({ file: made.value }); });
+    put(choice, el("h4", {}, `${at.wheel}, Slot ${at.slot}`), el("div", { class: "fields" }, pick, data.gobos.length ? made : null,
+      el("label", { class: "check small-text", title: "For a dark logo on a white or see-through background" }, dark, "Dark parts let the light through"),
+      slot.own ? el("button", { class: "subtle", onclick: () => set({}) }, "Use the Fixture's Own") : null),
+      el("p", { class: "help" }, "The picture's bright parts let the light through, in their colour; a square picture fills the gobo, any other is fitted inside it. It is kept with this show, for every fixture of this type."));
+  };
+  dialog(`Custom Gobos: ${typeName(entry.name)}`, (close) => [[wheels, choice, told], [el("button", { onclick: close }, "Done")]], { wide: true });
+  put(wheels, el("p", { class: "muted" }, "Reading the wheels…"));
+  api(`/api/types/gobos?name=${encodeURIComponent(name)}&type=${encodeURIComponent(entry.spec)}`).then((answer) => { data = answer; draw(); }).catch((error) => put(wheels, notice(error.message, "error")));
+}
+
 // What a set piece is like, beyond its size and colour (Set Pieces and Stage).
 const FINISHES = [["", "Standard"], ["matte", "Matte"], ["satin", "Satin"], ["gloss", "Gloss"], ["metal", "Metal"]];
 const FULLNESS = [[0, "Flat"], [0.25, "Light (25%)"], [0.5, "Half (50%)"], [1, "Full (100%)"]];    // how much more cloth than width: what a drape shop calls its fullness
@@ -2647,6 +2809,17 @@ function timelineCard(cues) {
     const film = el("button", { disabled: !at.marks.some((each) => each.cue), title: "The timeline with its sound and its views, frame by frame, in the size set under Visualizer. The show opens in the visualizer to do it.", onclick: busy(null, async () => {
       await api("/api/timeline/render", { json: { name } }); said.replaceChildren(notice("Rendering. The bar at the foot of the window shows how far it is, and the video when it is done.", "ok")); watchRun();
     }, said) }, "Render to Video");
+    const overBox = (each) => {    // how long the camera takes to get there
+      const box = el("input", { type: "text", class: "narrow", inputmode: "decimal", value: String(each.glide || 0.5), "aria-label": `${told(each)}: seconds the camera takes`, title: "A long time makes a slow move from the view before", autocomplete: "off" });
+      box.addEventListener("change", () => { const value = Number(box.value.replace(",", ".")); if (box.value.trim() && Number.isFinite(value)) send("/api/mark/set", { id: each.id, changes: { glide: value } }); else said.replaceChildren(notice("Enter a number of seconds.", "error")); });
+      // Where the time runs up to the next view the camera does not rest here: it flies through, in one curve.
+      const next = at.marks.filter((other) => other.view !== undefined && other.at > each.at).sort((a, b) => a.at - b.at)[0];
+      if (!next || next.view === each.view) return box;
+      const gap = Math.round((next.at - each.at) * 100) / 100, on = (each.glide || 0.5) >= gap - 0.05;
+      const flies = el("input", { type: "checkbox", checked: on, "aria-label": `${told(each)}: fly on to the next view` });
+      flies.addEventListener("change", () => send("/api/mark/set", { id: each.id, changes: { glide: flies.checked ? Math.max(0.1, gap) : 0.5 } }));
+      return el("span", { class: "badges" }, box, el("label", { class: "check", title: "The camera takes until the next view comes up, and flies through this one without stopping" }, flies, "Fly On"));
+    };
     const row = (each) => {
       const when = el("input", { type: "text", class: "narrow", value: atText(each.at), "aria-label": `${told(each)}: time`, autocomplete: "off" });
       when.addEventListener("change", () => { const value = atTyped(when.value); if (value !== null) send("/api/mark/set", { id: each.id, changes: { at: value } }); else said.replaceChildren(notice("A time is minutes and seconds, such as 1:12.5.", "error")); });
@@ -2654,11 +2827,12 @@ function timelineCard(cues) {
         el("td", {}, el("select", { "aria-label": `At ${atText(each.at)}`, onchange: (event) => { const [kind, value] = event.target.value.split(":"); send("/api/mark/set", { id: each.id, changes: kind === "view" ? { view: Number(value) } : { cue: value } }); } },
           data.cues.map((cue) => el("option", { value: `cue:${cue.id}`, selected: cue.id === each.cue }, `Cue ${cue.number} ${cueName(cue, data.scenes)}`.trim())),
           [...new Set([0, ...data.views, ...(each.view !== undefined ? [each.view] : [])])].sort().map((view) => el("option", { value: `view:${view}`, selected: view === each.view }, view ? `View ${view}` : "Start View")))),
+        el("td", {}, each.view === undefined ? el("span", { class: "muted" }, "Cue's fade") : overBox(each)),
         el("td", {}, el("span", { class: "badges" }, el("button", { class: "small", onclick: () => goTo(each.at) }, "Go To"),
           el("button", { class: "small subtle danger icon-only", "aria-label": `Remove ${told(each)} at ${atText(each.at)}`, onclick: () => send("/api/mark/remove", { id: each.id }) }, icon("trash")))));
     };
     put(card,
-      el("div", { class: "card-head" }, el("div", { class: "grow" }, el("h3", {}, "Timeline"), el("div", { class: "sub" }, "Cues and stored views at set times, along a song.")), keep, film, tap, mark),
+      el("div", { class: "card-head" }, el("div", { class: "grow" }, el("h3", {}, "Timeline"), el("div", { class: "sub" }, "Cues and stored views at set times, along a song. Video files on screens run with it.")), keep, film, tap, mark),
       el("div", { class: "card-body" },
         said, at.trouble ? notice(at.trouble, "error") : null,
         at.length > 0 ? [el("div", { class: "toolbar" }, play, stop, clockText, el("span", { class: "grow" }), zoomed), scroller] : el("p", { class: "muted" }, "Choose a song, or add a mark, to begin."),
@@ -2672,7 +2846,7 @@ function timelineCard(cues) {
             at.follow ? codeText : null)),
           at.follow ? el("label", { class: "field" }, el("span", {}, "Timeline Starts at Timecode"), from) : null),
         at.marks.length ? el("details", { open: timelineCard.open.has(name), ontoggle: (event) => event.target.open ? timelineCard.open.add(name) : timelineCard.open.delete(name) }, el("summary", {}, plural(at.marks.length, "mark")),
-          el("div", { class: "tablewrap" }, el("table", { class: "select cues" }, el("thead", {}, el("tr", {}, ["Time", "Brings In", ""].map((text) => el("th", {}, text)))), el("tbody", {}, at.marks.map(row))))) : null));
+          el("div", { class: "tablewrap" }, el("table", { class: "select cues" }, el("thead", {}, el("tr", {}, ["Time", "Brings In", "Over (s)", ""].map((text) => el("th", {}, text)))), el("tbody", {}, at.marks.map(row))))) : null));
     drawMarks();
     drawWave();
     const wanted = at.sound && !at.trouble ? at.sound : "";
@@ -2798,6 +2972,26 @@ function cuesPanel(name) {
       data.scenes.length ? "-" : null,
       ...sceneItems(captureCue).map((item) => Object.assign(item, { label: `New Scene: ${item.label}` }))], { class: "primary", wide: true });
 
+    // A cue's effect: another look the rig swings to and back from, each fixture a little later than the one before.
+    const effectDialog = (cue) => dialog(`Effect of Cue ${cue.number}`, (close) => {
+      const others = data.scenes.filter((scene) => scene.id !== cue.scene), told = el("div");
+      if (!others.length) return [el("p", {}, "An effect moves between two looks. Add another scene first: one that differs from this cue's in what is to move."), [el("button", { onclick: close, autofocus: true }, "Close")]];
+      const now = cue.effect || { scene: others[0].id, seconds: 4, shape: "smooth", spread: 1, order: "left" };
+      const pickOne = (label, options, value) => el("select", { "aria-label": label }, options.map(([key, text]) => el("option", { value: String(key), selected: String(key) === String(value) }, text)));
+      const scene = pickOne("Moves to", others.map((row) => [row.id, row.name]), now.scene);
+      const seconds = el("input", { type: "text", class: "narrow", inputmode: "decimal", value: String(now.seconds), "aria-label": "Seconds for a round", autocomplete: "off" });
+      const shape = pickOne("Movement", [["smooth", "Smooth, there and back"], ["step", "Step from one to the other"], ["chase", "Chase: a quarter of the time there"], ["ramp", "Ramp up, then jump back"]], now.shape);
+      const SPREADS = [[0, "All Together"], [0.25, "A Quarter Wave"], [0.5, "Half a Wave"], [1, "One Wave"], [2, "Two Waves"], [4, "Four Waves"]];
+      const spread = pickOne("Across the rig", SPREADS.some(([value]) => value === now.spread) ? SPREADS : [...SPREADS, [now.spread, `${now.spread} Waves`]], now.spread);
+      const order = pickOne("Runs", [["left", "Left to Right"], ["right", "Right to Left"], ["out", "From the Middle Out"], ["back", "From the House Upstage"], ["number", "One after Another, by Patch"], ["random", "At Random"]], now.order);
+      const save = el("button", { class: "primary" }, "Apply");
+      const keep = async (effect) => { if (await send("/api/cue/set", { id: cue.id, changes: { effect } }, { said: told })) close(); };
+      save.addEventListener("click", () => keep({ scene: scene.value, seconds: Number(seconds.value.replace(",", ".")), shape: shape.value, spread: Number(spread.value), order: order.value }));
+      return [[el("p", { class: "help" }, `While the cue is in, the rig moves between ${cueName(cue, data.scenes) || "its scene"} and the look chosen here. What differs between the two is what moves: where heads point, colours, intensity.`),
+        el("div", { class: "fields" }, labelled3("Moves To", scene), labelled3("Every (s)", seconds), labelled3("Movement", shape), labelled3("Across the Rig", spread), labelled3("Runs", order)), told],
+        [cue.effect ? el("button", { class: "subtle danger", onclick: () => keep(null) }, "Remove Effect") : null, el("button", { onclick: close }, "Cancel"), save].filter(Boolean)];
+    });
+    const labelled3 = (label, control) => el("label", { class: "field" }, el("span", {}, label), control);
     const cueRow = (cue) => {
       const label = `Cue ${cue.number}`;
       const change = (changes, options) => send("/api/cue/set", { id: cue.id, changes }, options);
@@ -2810,6 +3004,8 @@ function cuesPanel(name) {
         el("td", {}, typed(cue.name, `${label}: name`, "mid", (box) => quiet("name", box.value.trim()), { placeholder: cueName(cue, data.scenes) })),
         el("td", {}, el("select", { "aria-label": `${label}: scene`, onchange: (event) => change({ scene: event.target.value }) }, data.scenes.map((scene) => el("option", { value: scene.id, selected: scene.id === cue.scene }, scene.name)))),
         el("td", {}, typed(String(cue.fade), `${label}: fade, seconds`, "narrow", (box) => { const value = asNumber(box, "A fade"); if (value !== null) quiet("fade", value); }, { inputmode: "decimal" })),
+        el("td", {}, el("button", { class: cue.effect ? "small on-mark" : "small", title: cue.effect ? "The rig swings between this cue's scene and another while the cue is in" : "Has the rig swing between this cue's scene and another", onclick: () => effectDialog(cue) },
+          cue.effect ? `${(data.scenes.find((scene) => scene.id === cue.effect.scene) || {}).name}, ${cue.effect.seconds} s` : "Add…")),
         el("td", {}, el("span", { class: "badges" }, follow, after)),
         el("td", {}, el("span", { class: "badges" }, el("button", { class: "small", title: "Brings this cue in now", onclick: press("start", cue.id) }, icon("play"), "Start"),
           el("button", { class: "small subtle danger icon-only", "aria-label": `Remove cue ${cue.number}`, onclick: () => send("/api/cue/remove", { id: cue.id }) }, icon("trash")))));
@@ -2878,7 +3074,7 @@ function cuesPanel(name) {
         el("div", { class: "card-head" }, el("div", { class: "grow" }, el("h3", {}, "Cue List"), el("div", { class: "sub" }, "Each cue brings a scene in. Cues run in the order of their numbers.")),
           el("label", { class: "check small-text" }, loop, "Start Over after the Last Cue"), keep, addCue),
         data.cues.length ? el("div", { class: "card-body" }, el("div", { class: "tablewrap" }, el("table", { class: "select cues" },
-          el("thead", {}, el("tr", {}, ["Cue", "Name", "Scene", "Fade (s)", "Next Cue", ""].map((head) => el("th", {}, head)))), el("tbody", {}, data.cues.map(cueRow)))))
+          el("thead", {}, el("tr", {}, ["Cue", "Name", "Scene", "Fade (s)", "Effect", "Next Cue", ""].map((head) => el("th", {}, head)))), el("tbody", {}, data.cues.map(cueRow)))))
           : el("div", { class: "card-body" }, el("p", { class: "muted" }, data.live ? "No cues yet. Set a look on the console, then Add Cue, New Scene: Capture from Console; and again for each look." : "No cues yet. Add Cue makes one from the rig, a recording, or the console while it is sending."))),
       el("div", { class: "card" },
         el("div", { class: "card-head" }, el("div", { class: "grow" }, el("h3", {}, "Scenes"), el("div", { class: "sub" }, "Looks of the whole rig, kept with the show.")), menuButton([icon("plus"), "Add Scene"], sceneItems(addScene), { wide: true })),
@@ -2892,6 +3088,7 @@ function cuesPanel(name) {
         data.schedule.length ? data.schedule.map(eventRow) : el("div", { class: "card-body" }, el("p", { class: "muted" }, "Nothing scheduled."))),
       el("details", { class: "how" }, el("summary", {}, "How cues run"),
         el("p", {}, el("b", {}, "Fades. "), "Intensity, position, colour mixing, zoom and focus run from one scene to the next over the cue's fade; gobo and colour wheels, shutters and control channels jump as it begins, as on a console."),
+        el("p", {}, el("b", {}, "Effects. "), "Two looks make an effect: heads aimed left and heads aimed right sweep, blue and red run through each other, a look and the dark make a chase. Each fixture follows a little after the one before it. A cue's effect goes on until the next cue; it plays on the timeline, in recordings and in rendered videos too."),
         el("p", {}, el("b", {}, "The console. "), "While cues run, the console's DMX is still shown under DMX Input but does not reach the visualizer. Release fades the dimmers out over two seconds and lets it through again."),
         el("p", {}, el("b", {}, "Where it goes. "), "Cues are sent to the visualizer on this computer only, never to the lighting network."),
         el("p", {}, el("b", {}, "From a control surface. "), "OSC /openviz/cue/go, /openviz/cue/back and /openviz/cue/release, and /openviz/cue with a cue's number (Connections, Receive OSC). /openviz/timeline/play, /pause and /stop work the timeline."),
@@ -3002,11 +3199,13 @@ function controlPanel(name) {
       out.push(field("Screen", pick(`${label}: screen`, data.choices.screen.map((entry) => [`${entry.id}\u0000${entry.section === null ? "" : entry.section}`, entry.name]), row.value.screen ? key : "", (chosen) => {
         const [screen, section] = chosen.split("\u0000");
         change({ value: { ...row.value, screen, section: section === "" ? null : Number(section) } });
-      })), field("Shows", pick(`${label}: what the screen shows`, [["pattern", "Test Pattern"], ["picture", "Picture"], ["film", "Video File"], ["ndi", "NDI Stream"], ["citp", "Media Server (CITP)"], ["off", "Off"]], row.value.source,
+      })), field("Shows", pick(`${label}: what the screen shows`, [["pattern", "Test Pattern"], ["picture", "Picture"], ["film", "Video File"], ["ndi", "NDI Stream"], ["citp", "Media Server (CITP)"], ["view", "Camera on Stage"], ["off", "Off"]], row.value.source,
         (source) => change({ value: { ...row.value, source, value: "" } }))));
       if (["picture", "film"].includes(row.value.source)) {
         out.push(field("File", el("span", { class: "badges" }, typed(row.value.value, `${label}: file`, "mid", (box) => change({ value: { ...row.value, value: box.value.trim() } }), { placeholder: "Full path of the file" }),
           el("button", { onclick: busy(null, async () => { const chosen = await api("/api/screen/choose", { json: { kind: row.value.source } }); if (chosen.path) await change({ value: { ...row.value, value: chosen.path } }); }, said) }, "Browse…"))));
+      } else if (row.value.source === "view") {
+        out.push(cameraFields(row.value, label, null, (chosen) => change({ value: { ...row.value, ...chosen } })));
       } else if (isStream(row.value.source)) {
         out.push(field("Stream", typed(row.value.value, `${label}: stream`, "mid", (box) => change({ value: { ...row.value, value: box.value.trim() } }), { placeholder: STREAMS[row.value.source].placeholder })));
       }
@@ -3224,6 +3423,8 @@ function presentationCard(data) {
   };
   const seconds = el("input", { type: "text", class: "narrow", value: String(data.seconds), inputmode: "decimal", "aria-label": "Seconds for each look", autocomplete: "off", onchange: (event) => change({ seconds: Number(event.target.value.replace(",", ".")) }) });
   const rate = el("select", { "aria-label": "Frame rate", onchange: (event) => change({ rate: Number(event.target.value) }) }, [24, 25, 30, 50, 60].map((fps) => el("option", { value: String(fps), selected: fps === data.rate }, `${fps} fps`)));
+  const flies = el("select", { "aria-label": "Camera", title: "Views are stored in the visualizer (1 to 9) or on the Stage", onchange: (event) => change({ camera: event.target.value }) },
+    [["rest", "Rests at Each View"], ["fly", "Flies Through the Views"]].map(([value, label]) => el("option", { value, selected: value === data.camera }, label)));
   const page = el("button", { class: "primary" }, icon("download"), "Export for Browser");
   page.addEventListener("click", busy(page, async () => {
     said.replaceChildren(el("p", { class: "muted" }, "Writing the presentation…"));
@@ -3241,7 +3442,7 @@ function presentationCard(data) {
   put(card,
     el("div", { class: "card-head" }, el("div", {}, el("h3", {}, "Client Presentation"), el("div", { class: "sub" }, "The rig in 3D, lit in its looks, as one page for any web browser; or as a video from the visualizer."))),
     el("div", { class: "card-body" },
-      el("div", { class: "fields" }, el("div", { class: "grow" }, field("Title", title)), field("Seconds per Look", seconds), field("Video", rate)),
+      el("div", { class: "fields" }, el("div", { class: "grow" }, field("Title", title)), field("Seconds per Look", seconds), field("Video", rate), field("Camera", flies)),
       field("Notes", notes),
       el("h4", {}, "Looks"),
       el("div", { class: "fields tight" }, data.scenes.map((scene) => pick("looks", scene.id, scene.name + (scene.trouble ? " (levels missing)" : ""), !!scene.trouble)), pick("looks", "full", "Full Rig")),
@@ -3295,7 +3496,7 @@ function paperPanel(detail, settings) {
     } catch (error) { preview.replaceChildren(notice(error.message, "error")); }
   });
   const totals = detail.totals;
-  const rig = totals && (totals.weight || totals.power) ? `${plural(totals.fixtures, "fixture")} · ${totals.weight >= 100 ? Math.round(totals.weight).toLocaleString() : totals.weight.toFixed(1)} kg · ${totals.power >= 1000 ? `${(totals.power / 1000).toFixed(1)} kW` : `${Math.round(totals.power)} W`}` : "";
+  const rig = totals && (totals.weight || totals.power) ? `${plural(totals.fixtures, "fixture")} · ${weightText(totals.weight)} · ${totals.power >= 1000 ? `${(totals.power / 1000).toFixed(1)} kW` : `${Math.round(totals.power)} W`}` : "";
   const exportCard = el("div", { class: "card" },
     el("div", { class: "card-head" }, el("div", {}, el("h3", {}, "Export"), el("div", { class: "sub" }, "Light plot: plan, front and side views and a light-level map, to scale. Paperwork: summary, fixture schedule and patch list."))),
     el("div", { class: "card-body" },
@@ -3343,10 +3544,7 @@ function paperPanel(detail, settings) {
     focusPick.addEventListener("change", () => change({ focus: focusPick.value }));
     const focusSaid = el("div");
     const inMillimetres = (box, axis) => {
-      const text = box.value.trim().replace(",", ".");
-      const value = Number(text);
-      if (!text || !Number.isFinite(value)) throw new Error(`${axis} must be a number of metres.`);
-      return Math.round(value * 1000);
+      return lengthIn(box, axis);
     };
     const focusRows = (detail.focus_points || []).map((point) => {
       if (!point.own) {
@@ -3384,13 +3582,13 @@ function paperPanel(detail, settings) {
         el("div", { class: "sub" }, "Where lights are aimed: marked on the plot and listed in the paperwork with the fixtures focused on each."))),
       el("div", { class: "card-body" },
         el("div", { class: "tablewrap" }, el("table", {},
-          el("thead", {}, el("tr", {}, el("th", {}, "Name"), el("th", { class: "num" }, "X (m)"), el("th", { class: "num" }, "Y (m)"), el("th", { class: "num" }, "Z (m)"), el("th", {}, "Source"), el("th", {}))),
+          el("thead", {}, el("tr", {}, el("th", {}, "Name"), el("th", { class: "num" }, inUnits("X (m)")), el("th", { class: "num" }, inUnits("Y (m)")), el("th", { class: "num" }, inUnits("Z (m)")), el("th", {}, "Source"), el("th", {}))),
           el("tbody", {}, focusRows,
             el("tr", {}, el("td", {}, newFocus.name), ...newFocus.at.map((box) => el("td", { class: "num" }, box)), el("td", {}), el("td", {}, addFocus))))),
         focusSaid,
         el("div", { class: "fields" }, field("Focus Points on the Plot", focusPick)),
         el("details", { class: "how" }, el("summary", {}, "How fixtures are matched to focus points"),
-          el("p", { class: "help" }, "X is toward stage left, Y upstage and Z up, in metres from the rig's origin. A fixture that does not pan or tilt counts as focused on a point when its beam points within 3° of it: " +
+          el("p", { class: "help" }, "X is toward stage left, Y upstage and Z up, from the rig's origin. A fixture that does not pan or tilt counts as focused on a point when its beam points within 3° of it: " +
             "aim it there in the Patch tab (select it, Aim At, choose the focus point) or rotate it toward the point in the Unreal Editor. A fixture the MVR itself aims at a focus point is listed with that point. " +
             "Moving heads are aimed by the console and are not listed."))));
 
@@ -3641,6 +3839,7 @@ async function save(changes, redraw) {
   try {
     await api("/api/settings", { json: changes });
     state = await api("/api/state");
+    setUnits();
   } catch (error) {
     pageNotice().replaceChildren(notice(error.message, "error"));
     return;
@@ -4043,7 +4242,7 @@ function partDialog(name, screen, target, label, extent, send, others = []) {
       for (const key of ["x", "y", "w", "h"]) if (document.activeElement !== inputs[key]) inputs[key].value = String(Math.round(rect[key]));
       if (document.activeElement !== inputs.turn) inputs.turn.value = String(turn);
       const off = (rect.h / rect.w) / shape - 1;
-      facts.replaceChildren(`Part ${Math.round(rect.w)} × ${Math.round(rect.h)} of ${W} × ${H} pixels${upright() ? "" : `, rotated ${turn}°`}. The screen is ${(extent[0] / 1000).toFixed(2)} × ${(extent[1] / 1000).toFixed(2)} m`,
+      facts.replaceChildren(`Part ${Math.round(rect.w)} × ${Math.round(rect.h)} of ${W} × ${H} pixels${upright() ? "" : `, rotated ${turn}°`}. The screen is ${Lengths.say(extent[0] / 1000)} × ${Lengths.say(extent[1] / 1000)}`,
         Math.abs(off) > 0.02 ? `: the picture is stretched ${off > 0 ? "across" : "up and down"} by ${Math.round(Math.abs(off) * 100)}% to fit it.` : ", the same shape: nothing is stretched.");
     }
     // A typed number; with the screen's shape kept, a width typed sets the height and a height the width.
@@ -4447,7 +4646,7 @@ function renderForm() {
         renderSound.path ? [el("span", { class: "small-text faint" }, "starting"), soundStart, el("span", { class: "small-text faint" }, "seconds in")] : null),
       renderNotice,
       el("p", { class: "help" }, `The movie is the visualizer window's size (${(state.settings.resolution || "").replace("x", " × ")}, under Visualizer). Every frame is rendered in full, so a heavy look takes longer, not less smooth. ` +
-        "Only the recording drives the fixtures. Camera moves glide between stored views: “3@8 5@15” reaches view 3 at 8 seconds and view 5 at 15; naming a view twice holds it. " +
+        "Only the recording drives the fixtures. Camera moves glide between stored views: “3@8 5@15” reaches view 3 at 8 seconds and view 5 at 15; naming a view twice holds it, and a view named once is flown through without a stop. " +
         "With a sound file (the song the recording was made to), the video carries it: “starting 12.5 seconds in” if the recording began 12.5 seconds into the song, a negative number if it began before. The movie appears under Videos and is converted to MP4.")));
 }
 
@@ -4896,6 +5095,13 @@ function renderSystem() {
     el("div", { id: "setup" }, el("div", { class: "group" }, el("div", { class: "setting" }, el("div", { class: "what" }, el("span", {}, "Looking at this computer…"))))),
     el("h2", {}, "Updates"),
     el("div", { id: "updates" }),
+    el("h2", {}, "Units"),
+    el("div", { class: "group" },
+      setting("Lengths", "Positions and sizes on every tab of a show. Whichever is chosen, a length can be typed either way: 3.8 m, 350 cm, 12' 6\". Paperwork has its own choice.",
+        el("select", { "aria-label": "Units of length", onchange: async (event) => {
+          const units = event.target.value;
+          try { await api("/api/settings", { json: { units } }); state = await api("/api/state"); setUnits(); renderSystem(); } catch (error) { pageNotice().replaceChildren(notice(error.message, "error")); }
+        } }, [["auto", "As This Computer's Region"], ["metric", "Metres"], ["imperial", "Feet and Inches"]].map(([value, label]) => el("option", { value, selected: value === s.units }, label))))),
     el("h2", {}, "Engine and Files"),
     el("div", { class: "group" },
       setting("Unreal Engine Folder", "Where Unreal Engine 5.8 is installed. Found by itself in the usual places.",
@@ -5154,6 +5360,7 @@ function renderRun(run) {
       said);
   }
   put(bar, el("span", { class: "dot" }), el("div", { class: "body" }, el("div", { class: "title" }, title), el("div", { class: "lines" }, lines), steer),
+    run.running && run.kind === "show" && !run.editor && !run.rendering ? el("button", { class: "small", title: "Opens the show's Stage in 3D: what is changed there is seen in the visualizer at once", onclick: () => editStage(run.name) }, icon("edit"), "Edit in 3D") : null,
     run.running ? el("button", { class: "small", onclick: async (event) => { event.currentTarget.disabled = true; renderRun(await api("/api/stop", { json: {} })); } }, icon("stop"), "Stop")
       : el("button", { class: "small", onclick: () => { bar.hidden = true; } }, "Dismiss"));
 }
@@ -5172,6 +5379,7 @@ function pollRun() {
 async function start() {
   try {
     state = await api("/api/state");
+    setUnits();
   } catch (error) {
     put(document.querySelector("main"), el("div", { class: "page" }, notice(error.code === "forbidden"
       ? "This page must be opened by Openviz itself. Close it and start Openviz again."

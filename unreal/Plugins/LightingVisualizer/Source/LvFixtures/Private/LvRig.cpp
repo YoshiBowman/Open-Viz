@@ -193,7 +193,7 @@ namespace
 	 * what the rig file itself says of it, which edits are measured against. True if anything
 	 * that shows was different.
 	 */
-	bool Describe(ALvFixtureActor& Fixture, const viz::RigFixture& Wanted, const FRigType& Type)
+	bool Describe(ALvFixtureActor& Fixture, const viz::RigFixture& Wanted, const FRigType& Type, const FString& LibraryFolder)
 	{
 		bool bChanged = false;
 		const FTransform Placement = PlaceOf(Wanted.world);
@@ -223,6 +223,17 @@ namespace
 		Fixture.TypeDimmerCurve = Curve;
 		bChanged = bChanged || Fixture.GetPixelOrder() != Wanted.pixels;
 		Fixture.SetPixelOrder(Wanted.pixels, Wanted.own_pixels);
+		TArray<TTuple<FString, int32, UTexture2D*>> Gobos;
+		for (const viz::GoboSwap& Gobo : Wanted.gobos)
+		{
+			ULvFixtureLibrary* Library = ULvFixtureLibrary::Get();
+			UTexture2D* Picture = Library && !LibraryFolder.IsEmpty() ? Library->GetGoboFile(LvToFString(viz::gobos_folder(LvToStd(LibraryFolder))) / LvToFString(Gobo.file)) : nullptr;
+			if (Picture)
+			{
+				Gobos.Emplace(LvToFString(Gobo.wheel), Gobo.slot, Picture);
+			}
+		}
+		bChanged = Fixture.SetOwnGobos(Gobos) || bChanged;
 		bChanged = bChanged || Fixture.GetBarnDoors() != Wanted.barn_doors;
 		Fixture.SetBarnDoors(Wanted.barn_doors);
 		Fixture.bInvertPan = Wanted.own_invert_pan;
@@ -286,7 +297,7 @@ namespace
 		return bChanged;
 	}
 
-	ALvFixtureActor* Build(UWorld& World, const viz::RigFixture& Wanted, const FRigType& Type, FLvRigReport& OutReport)
+	ALvFixtureActor* Build(UWorld& World, const viz::RigFixture& Wanted, const FRigType& Type, const FString& LibraryFolder, FLvRigReport& OutReport)
 	{
 		// A rig is rebuilt from its file each time it is opened; it never belongs in a saved level.
 		FActorSpawnParameters Spawn;
@@ -313,7 +324,7 @@ namespace
 				}
 			}
 		}
-		Describe(*Fixture, Wanted, Type);
+		Describe(*Fixture, Wanted, Type, LibraryFolder);
 		return Fixture;
 	}
 
@@ -389,7 +400,7 @@ bool LvRig::Reconcile(UWorld& World, const FString& MvrPath, const FString& Libr
 		}
 		if (Fixture && Fixture->TypeKey == Type.Key)
 		{
-			OutChanges.Changed += Describe(*Fixture, Wanted, Type) ? 1 : 0;
+			OutChanges.Changed += Describe(*Fixture, Wanted, Type, LibraryFolder) ? 1 : 0;
 		}
 		else
 		{
@@ -399,7 +410,7 @@ bool LvRig::Reconcile(UWorld& World, const FString& MvrPath, const FString& Libr
 				Fixture->Destroy();
 				++OutChanges.Rebuilt;
 			}
-			Fixture = Build(World, Wanted, Type, OutReport);
+			Fixture = Build(World, Wanted, Type, LibraryFolder, OutReport);
 			if (!Fixture)
 			{
 				++OutReport.Skipped;

@@ -88,6 +88,19 @@ ACameraActor* LvStage::Build(UWorld& World, float ExposureCompensation)
 			Variable->Set(128, ECVF_SetByCode);
 		}
 	}
+	// MegaLights picks a few of the lights that reach a point, by how bright each looks there, and gives the
+	// ones it seldom picks a larger weight in return. The engine caps that weight at 20 and leaves out what adds less than
+	// a thousandth. Where many coloured lights overlap both take from the dim-looking ones, and red and blue
+	// look dim beside green: a rainbow of 480 pixels, white together, made a green floor (2026-12-30, against
+	// the engine's exact calculation, -LvMegaLights=0). Costs nothing to be measured.
+	const TPair<const TCHAR*, float> Sampling[] = {{TEXT("r.MegaLights.MaxShadingWeight"), 1000.0f}, {TEXT("r.MegaLights.MinSampleWeight"), 1.0e-6f}};
+	for (const TPair<const TCHAR*, float>& One : Sampling)
+	{
+		if (IConsoleVariable* Variable = IConsoleManager::Get().FindConsoleVariable(One.Key))
+		{
+			Variable->Set(One.Value, ECVF_SetByCode);
+		}
+	}
 	float BeamResolution = 100.0f;
 	if (FParse::Value(FCommandLine::Get(), TEXT("LvBeamRes="), BeamResolution))
 	{

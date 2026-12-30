@@ -28,6 +28,7 @@
 #include "LvRig.h"
 #include "LvSceneryActor.h"
 #include "LvScreenActor.h"
+#include "LvScreenFeeds.h"
 #include "LvProjectorActor.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
@@ -222,6 +223,7 @@ void ULvShowSubsystem::Start(UWorld& InWorld)
 	// Openviz's picture settings, for what is changed there while the show is open. What they
 	// say when the show starts is what the command line says: only later changes count.
 	FParse::Value(CommandLine, TEXT("LvPicture="), PictureFile, false);
+	FParse::Value(CommandLine, TEXT("LvFilmClock="), FilmClockFile, false);
 	PictureStamp = PictureFile.IsEmpty() ? FDateTime::MinValue() : IFileManager::Get().GetTimeStamp(*PictureFile);
 	// And its word to this window while it is open: what is in the file now was said to an earlier one.
 	FParse::Value(CommandLine, TEXT("LvCommands="), CommandsFile, false);
@@ -1534,6 +1536,33 @@ void ULvShowSubsystem::SetBeamDetail(float Percent)
 	}
 }
 
+void ULvShowSubsystem::FollowFilmClock()
+{
+	// A few numbers, read as they are ten times a second: a file's time only says in which second it changed.
+	FString Text;
+	TSharedPtr<FJsonObject> Clock;
+	if (FilmClockFile.IsEmpty() || !FFileHelper::LoadFileToString(Text, *FilmClockFile, FFileHelper::EHashOptions::None, FILEREAD_Silent) || Text == FilmClockText)
+	{
+		return;
+	}
+	if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text), Clock) || !Clock.IsValid())
+	{
+		return;
+	}
+	FilmClockText = Text;
+	bool bFollow = false, bPlaying = false;
+	double At = 0.0, Epoch = 0.0, Until = 0.0;
+	Clock->TryGetBoolField(TEXT("follow"), bFollow);
+	Clock->TryGetBoolField(TEXT("playing"), bPlaying);
+	Clock->TryGetNumberField(TEXT("at"), At);
+	Clock->TryGetNumberField(TEXT("epoch"), Epoch);
+	Clock->TryGetNumberField(TEXT("until"), Until);
+	if (ULvScreenFeeds* Feeds = GetWorld() ? GetWorld()->GetSubsystem<ULvScreenFeeds>() : nullptr)
+	{
+		Feeds->SetFilmClock(bFollow, bPlaying, At, Epoch, Until);
+	}
+}
+
 void ULvShowSubsystem::FollowPictureFile(UWorld& World)
 {
 	if (PictureFile.IsEmpty())
@@ -2440,7 +2469,7 @@ void ULvShowSubsystem::ReportScreens()
 			continue;
 		}
 		const bool bDone = Screen->IsSettled();
-		bWatch = bWatch || !bDone || Screen->Source == TEXT("ndi") || Screen->Source == TEXT("citp") || Screen->Source == TEXT("pixels");    // either may start, or stop, at any time
+		bWatch = bWatch || !bDone || Screen->Source == TEXT("ndi") || Screen->Source == TEXT("citp") || Screen->Source == TEXT("view") || Screen->Source == TEXT("pixels");    // either may start, or stop, at any time
 		if (!bDone && Elapsed < 30.0)
 		{
 			continue;
@@ -2631,15 +2660,23 @@ void ULvShowSubsystem::UpdateCamera()
 	}
 	if (bGliding)
 	{
-		// Half a second, easing in and out. Any flying of one's own takes over at once.
-		const double Along = FMath::Clamp((Elapsed - GlideStarted) / 0.5, 0.0, 1.0);
-		const double Eased = Along * Along * (3.0 - 2.0 * Along);
-		Pawn->SetActorLocation(FMath::Lerp(GlideFrom, GlideEnd, Eased));
-		Controller->SetControlRotation(FQuat::Slerp(GlideFromTurn, GlideEndTurn, Eased).Rotator());
+		// Half a second or as long as was asked, easing in and out; through a view it does not rest at, at its
+		// speed there. Told of the next view a little late it coasts on. Any flying of one's own takes over at once.
+		const double Late = FMath::Min(Elapsed - GlideEnd.seconds, kCoast);
+		viz::CameraKey Now = viz::between(GlideFrom, GlideLeaving, GlideEnd, GlideReaching, Elapsed);
+		if (Late > 0.0 && GlidesOn())
+		{
+			for (size_t Axis = 0; Axis < 3; ++Axis)
+			{
+				Now.place[Axis] += GlideReaching.place[Axis] * Late;
+				Now.turn[Axis] += GlideReaching.turn[Axis] * Late;
+			}
+		}
+		PlaceCamera(*Controller, *Pawn, Now);
 		const bool bFlying = Controller->IsInputKeyDown(EKeys::W) || Controller->IsInputKeyDown(EKeys::A) || Controller->IsInputKeyDown(EKeys::S) ||
 			Controller->IsInputKeyDown(EKeys::D) || Controller->IsInputKeyDown(EKeys::Q) || Controller->IsInputKeyDown(EKeys::E) ||
 			Controller->IsInputKeyDown(EKeys::RightMouseButton) || Controller->IsInputKeyDown(EKeys::MiddleMouseButton);
-		if (Along >= 1.0 || bFlying)
+		if (Elapsed >= GlideEnd.seconds + (GlidesOn() ? kCoast : 0.0) || bFlying)
 		{
 			bGliding = false;
 		}
@@ -2692,6 +2729,11 @@ void ULvShowSubsystem::LoadViews()
 	{
 		return;
 	}
+	ViewsStamp = IFileManager::Get().GetTimeStamp(*ViewsPath());
+	for (FView& View : Views)
+	{
+		View.bStored = false;
+	}
 	int32 Found = 0;
 	for (const FString& Line : Lines)
 	{
@@ -2725,6 +2767,28 @@ void ULvShowSubsystem::LoadViews()
 	}
 }
 
+void ULvShowSubsystem::FollowViewsFile()
+{
+	// Views are stored in Openviz too, on its Stage.
+	if (!ViewsPath().IsEmpty() && IFileManager::Get().FileExists(*ViewsPath()) && IFileManager::Get().GetTimeStamp(*ViewsPath()) != ViewsStamp)
+	{
+		LoadViews();
+		TellViews();
+	}
+}
+
+void ULvShowSubsystem::TellViews() const
+{
+	// Screens may show what a camera at a stored view sees.
+	if (ULvScreenFeeds* Feeds = GetWorld() ? GetWorld()->GetSubsystem<ULvScreenFeeds>() : nullptr)
+	{
+		for (int32 Index = 0; Index < 9; ++Index)
+		{
+			Feeds->SetView(Index + 1, Views[Index].bStored, Views[Index].Location, Views[Index].Rotation);
+		}
+	}
+}
+
 void ULvShowSubsystem::SaveViews() const
 {
 	if (ViewsPath().IsEmpty())
@@ -2745,6 +2809,7 @@ void ULvShowSubsystem::SaveViews() const
 	{
 		UE_LOG(LogLvShow, Warning, TEXT("LvShow: note: the views could not be saved to %s"), *ViewsPath());
 	}
+	ViewsStamp = IFileManager::Get().GetTimeStamp(*ViewsPath());
 }
 
 FBox ULvShowSubsystem::StageBounds() const
@@ -2880,7 +2945,7 @@ void ULvShowSubsystem::UpdateOrthoCamera(APlayerController& Controller, APawn& P
 		}
 		else
 		{
-			const double Along = FMath::Clamp((Elapsed - GlideStarted) / 0.5, 0.0, 1.0);
+			const double Along = FMath::Clamp((Elapsed - GlideStarted) / GlideSeconds, 0.0, 1.0);
 			const double Eased = Along * Along * (3.0 - 2.0 * Along);
 			OrthoPivot = FMath::Lerp(OrthoGlideFrom, OrthoGlideTo, Eased);
 			OrthoTurn = FQuat::Slerp(OrthoGlideFromTurn, OrthoGlideToTurn, Eased).Rotator();
@@ -3107,6 +3172,34 @@ void ULvShowSubsystem::MarkSelected()
 	}
 }
 
+void ULvShowSubsystem::AskView(const FString& Value)
+{
+	if (Value == TEXT("top") || Value == TEXT("front") || Value == TEXT("side"))
+	{
+		PlanView(Value);
+	}
+	else if (Value.Len() == 1 && FChar::IsDigit(Value[0]))
+	{
+		RecallView(Value[0] - TEXT('0'));
+	}
+	else if (Value.Len() > 2 && FChar::IsDigit(Value[0]) && Value[1] == TEXT(':'))
+	{
+		// "3:12": to that view over so many seconds, as a timeline asks for a slow move. "3:12>5:8": and on
+		// from there, without resting, to view 5 in another eight.
+		FString There = Value, Then;
+		Value.Split(TEXT(">"), &There, &Then);
+		GlideWanted = FMath::Clamp(FCString::Atod(*There.Mid(2)), 0.05, 600.0);
+		if (Then.Len() > 2 && FChar::IsDigit(Then[0]) && Then[1] == TEXT(':'))
+		{
+			GlideThen = Then[0] - TEXT('0');
+			GlideThenSeconds = FMath::Clamp(FCString::Atod(*Then.Mid(2)), 0.05, 600.0);
+		}
+		RecallView(Value[0] - TEXT('0'));
+		GlideWanted = 0.5;
+		GlideThen = -1;
+	}
+}
+
 void ULvShowSubsystem::FollowCommands()
 {
 	if (CommandsFile.IsEmpty())
@@ -3138,14 +3231,7 @@ void ULvShowSubsystem::FollowCommands()
 	CommandSerial = static_cast<int64>(Serial);
 	if (Command == TEXT("view"))
 	{
-		if (Value == TEXT("top") || Value == TEXT("front") || Value == TEXT("side"))
-		{
-			PlanView(Value);
-		}
-		else if (Value.Len() == 1 && FChar::IsDigit(Value[0]))
-		{
-			RecallView(Value[0] - TEXT('0'));
-		}
+		AskView(Value);
 	}
 	else if (Command == TEXT("store") && Value.Len() == 1 && Value[0] >= TEXT('1') && Value[0] <= TEXT('9'))
 	{
@@ -3194,6 +3280,21 @@ void ULvShowSubsystem::FollowCommands()
 	}
 }
 
+viz::CameraKey ULvShowSubsystem::CameraKeyOf(const FVector& Location, const FRotator& Rotation, double Seconds)
+{
+	viz::CameraKey Key;
+	Key.seconds = Seconds;
+	Key.place = {Location.X, Location.Y, Location.Z};
+	Key.turn = {FRotator::NormalizeAxis(Rotation.Pitch), Rotation.Yaw, FRotator::NormalizeAxis(Rotation.Roll)};
+	return Key;
+}
+
+void ULvShowSubsystem::PlaceCamera(APlayerController& Controller, APawn& Pawn, const viz::CameraKey& Key)
+{
+	Pawn.SetActorLocation(FVector(Key.place[0], Key.place[1], Key.place[2]));
+	Controller.SetControlRotation(FRotator(Key.turn[0], Key.turn[1], Key.turn[2]));
+}
+
 void ULvShowSubsystem::GlideTo(const FVector& Location, const FRotator& Rotation)
 {
 	APlayerController* Controller = GetWorld()->GetFirstPlayerController();
@@ -3202,6 +3303,7 @@ void ULvShowSubsystem::GlideTo(const FVector& Location, const FRotator& Rotation
 	{
 		return;
 	}
+	GlideSeconds = GlideWanted;
 	if (bOrtho && bOrthoChosen)
 	{
 		// Orthographic by choice: to the view as the orthographic camera frames it, gliding there.
@@ -3230,12 +3332,33 @@ void ULvShowSubsystem::GlideTo(const FVector& Location, const FRotator& Rotation
 		Controller->SetControlRotation(Rotation);
 		return;
 	}
+	// From where the camera is and as fast as it is going, if it was told to fly on through where it is.
+	const bool bGoingOn = bGliding && GlidesOn();
+	const viz::CameraSpeed Going = !bGoingOn ? viz::CameraSpeed()
+		: Elapsed >= GlideEnd.seconds ? GlideReaching : viz::speed_between(GlideFrom, GlideLeaving, GlideEnd, GlideReaching, Elapsed);
+	GlideFrom = CameraKeyOf(Pawn->GetActorLocation(), Controller->GetControlRotation(), Elapsed);
+	GlideEnd = CameraKeyOf(Location, Rotation, Elapsed + GlideSeconds);
+	GlideLeaving = Going;
+	GlideReaching = viz::CameraSpeed();
+	FVector ThenAt;
+	FRotator ThenTurn;
+	if (GlideThen >= 0 && ViewOf(GlideThen, ThenAt, ThenTurn))
+	{
+		GlideReaching = viz::speed_through(GlideFrom, GlideEnd, CameraKeyOf(ThenAt, ThenTurn, Elapsed + GlideSeconds + GlideThenSeconds));
+	}
 	bGliding = true;
-	GlideStarted = Elapsed;
-	GlideFrom = Pawn->GetActorLocation();
-	GlideEnd = Location;
-	GlideFromTurn = Controller->GetControlRotation().Quaternion();
-	GlideEndTurn = Rotation.Quaternion();
+}
+
+bool ULvShowSubsystem::GlidesOn() const
+{
+	for (size_t Axis = 0; Axis < 3; ++Axis)
+	{
+		if (GlideReaching.place[Axis] != 0.0 || GlideReaching.turn[Axis] != 0.0)
+		{
+			return true;
+		}
+	}
+	return false;
 }
 
 void ULvShowSubsystem::StoreView(int32 Index)
@@ -3251,6 +3374,7 @@ void ULvShowSubsystem::StoreView(int32 Index)
 	Views[Index - 1].Location = !bOrtho ? Pawn->GetActorLocation() : bOrthoMoved ? ViewFromOrtho() : PerspectiveFrom;
 	Views[Index - 1].Rotation = !bOrtho ? Controller->GetControlRotation() : bOrthoMoved ? OrthoTurn : PerspectiveTurn;
 	SaveViews();
+	TellViews();
 	UE_LOG(LogLvShow, Display, TEXT("LvShow: view %d stored"), Index);
 	GEngine->AddOnScreenDebugMessage(0x4C77, 2.0f, FColor(170, 170, 170), FString::Printf(TEXT("View %d stored"), Index));
 }
@@ -3465,6 +3589,32 @@ void ULvShowSubsystem::StepViewTest()
 		break;
 	case 18:
 		Check(!bOrtho && Pawn->GetActorLocation().Equals(StartView.Location, 1.0), TEXT("and 0 goes back to the starting view, in perspective"));
+		// As a timeline asks: on through view 6, half way, to view 7. Neither is written to the show's file.
+		Views[5] = Views[6] = StartView;
+		Views[5].Location += FVector(0.0, 300.0, 100.0);
+		Views[6].Location += FVector(300.0, 600.0, 0.0);
+		AskView(TEXT("6:0.6>7:0.6"));
+		ViewTestAt = Elapsed + 0.55;
+		break;
+	case 19:
+		ViewTestFrom = Pawn->GetActorLocation();
+		ViewTestBegan = Elapsed;
+		ViewTestAt = Elapsed + 0.04;
+		break;
+	case 20:
+	{
+		const double Speed = FVector::Distance(Pawn->GetActorLocation(), ViewTestFrom) / FMath::Max(Elapsed - ViewTestBegan, 1e-3);
+		Check(Speed > 300.0 && FVector::Distance(Pawn->GetActorLocation(), Views[5].Location) < 60.0, *FString::Printf(TEXT("a view it does not rest at is flown through (%.0f cm a second there)"), Speed));
+		ViewTestAt = Elapsed + 0.1;    // the next word comes a little late: it flies on meanwhile
+		break;
+	}
+	case 21:
+		Check(bGliding && FVector::Distance(Pawn->GetActorLocation(), Views[5].Location) > 25.0, TEXT("and on, while the next view has not been told"));
+		AskView(TEXT("7:0.6"));
+		ViewTestAt = Elapsed + 0.8;
+		break;
+	case 22:
+		Check(!bGliding && Pawn->GetActorLocation().Equals(Views[6].Location, 0.5) && FMath::IsNearlyZero(Controller->GetControlRotation().GetNormalized().Roll, 0.01), TEXT("then it comes to rest at the last, level"));
 		UE_LOG(LogLvShow, Display, TEXT("LvShow: view self-test: %d passed, %d failed"), ViewTestPassed, ViewTestFailed);
 		ViewTestStage = -1;
 		FPlatformMisc::RequestExit(false);
@@ -3552,6 +3702,7 @@ bool ULvShowSubsystem::PlaceCamera(UWorld& World)
 	StartView.Location = Location;
 	StartView.Rotation = (Target - Location).Rotation();
 	LoadViews();
+	TellViews();
 	// -LvStoreView=<1..9> stores where the view begins under that number, as Shift and the number
 	// key would; -LvView=<1..9> begins at a stored view instead.
 	const int32 StoreAs = IntOption(TEXT("LvStoreView="), 0);
@@ -3559,6 +3710,7 @@ bool ULvShowSubsystem::PlaceCamera(UWorld& World)
 	{
 		Views[StoreAs - 1] = StartView;
 		SaveViews();
+		TellViews();
 		UE_LOG(LogLvShow, Display, TEXT("LvShow: view %d stored"), StoreAs);
 	}
 	const int32 BeginAt = IntOption(TEXT("LvView="), 0);
@@ -3620,6 +3772,8 @@ void ULvShowSubsystem::Tick(float DeltaTime)
 	{
 		NextPictureLook = Elapsed + 0.1;    // oftener than the rest: a fader's hand is on it, in Openviz or on the console
 		FollowPictureFile(*World);
+		FollowFilmClock();
+		FollowViewsFile();
 	}
 	if (Elapsed >= NextFilesLook)
 	{
@@ -4062,6 +4216,18 @@ void ULvShowSubsystem::StepRender()
 			return;
 		}
 		// This frame is drawn with what was given last; the next is given now, the camera too.
+		if (ULvScreenFeeds* Feeds = GetWorld()->GetSubsystem<ULvScreenFeeds>(); Feeds && Feeds->HasPlayingFilms())
+		{
+			// A film that can only be played by the clock on the wall (no LvFilmReader here): the video does not run
+			// ahead of that clock, so that the film is at least not too slow in it.
+			if (RenderFrame == 0)
+			{
+				Feeds->RewindPlayingFilms();
+				RenderBegan = FPlatformTime::Seconds();
+			}
+			const double Ahead = static_cast<double>(RenderFrame) / RenderRate - (FPlatformTime::Seconds() - RenderBegan);
+			FPlatformProcess::Sleep(static_cast<float>(FMath::Clamp(Ahead, 0.0, 0.25)));
+		}
 		++RenderFrame;
 		Reader->play_until(static_cast<double>(RenderFrame) / RenderRate, Give);
 		PlaceRenderCamera(static_cast<double>(RenderFrame) / RenderRate);
@@ -4209,51 +4375,33 @@ bool ULvShowSubsystem::ViewOf(int32 Index, FVector& OutLocation, FRotator& OutRo
 
 void ULvShowSubsystem::PlaceRenderCamera(double Seconds)
 {
+	// Films on screens go by the video's clock too.
+	if (ULvScreenFeeds* Feeds = GetWorld() ? GetWorld()->GetSubsystem<ULvScreenFeeds>() : nullptr)
+	{
+		Feeds->SetFilmTime(Seconds);
+	}
 	APlayerController* Controller = GetWorld() ? GetWorld()->GetFirstPlayerController() : nullptr;
 	APawn* Pawn = Controller ? Controller->GetPawn() : nullptr;
 	if (!Pawn)
 	{
 		return;
 	}
-	// The stored views of the path, in order; the camera is at a view at its time and eases from each to the next.
-	TArray<TPair<FTransform, double>> Keys;
+	// The stored views of the path, in order: the camera is at each at its time, rests where the path holds one
+	// and flies through the others.
+	std::vector<viz::CameraKey> Keys;
 	for (const TPair<int32, double>& Key : RenderPath)
 	{
 		FVector Location;
 		FRotator Rotation;
 		if (ViewOf(Key.Key, Location, Rotation))
 		{
-			Keys.Emplace(FTransform(Rotation, Location), Key.Value);
+			Keys.push_back(CameraKeyOf(Location, Rotation, Key.Value));
 		}
 	}
-	if (Keys.IsEmpty())
+	if (Keys.empty())
 	{
 		return;
 	}
-	int32 Next = 0;
-	while (Next < Keys.Num() && Keys[Next].Value <= Seconds)
-	{
-		++Next;
-	}
-	FTransform At;
-	if (Next == 0)
-	{
-		At = Keys[0].Key;
-	}
-	else if (Next == Keys.Num())
-	{
-		At = Keys.Last().Key;
-	}
-	else
-	{
-		const TPair<FTransform, double>& From = Keys[Next - 1];
-		const TPair<FTransform, double>& To = Keys[Next];
-		const double Along = FMath::Clamp((Seconds - From.Value) / FMath::Max(To.Value - From.Value, 1e-6), 0.0, 1.0);
-		const double Eased = Along * Along * (3.0 - 2.0 * Along);
-		At.SetLocation(FMath::Lerp(From.Key.GetLocation(), To.Key.GetLocation(), Eased));
-		At.SetRotation(FQuat::Slerp(From.Key.GetRotation(), To.Key.GetRotation(), Eased));
-	}
 	bGliding = false;
-	Pawn->SetActorLocation(At.GetLocation());
-	Controller->SetControlRotation(At.Rotator());
+	PlaceCamera(*Controller, *Pawn, viz::along_path(Keys, Seconds));
 }

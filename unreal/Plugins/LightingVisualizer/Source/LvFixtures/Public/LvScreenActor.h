@@ -42,7 +42,7 @@ public:
 	FString Class;
 
 	/**
-	 * "pattern", "picture", "film", "ndi", "citp", "pixels" or "off", and what goes with it: a file, a
+	 * "pattern", "picture", "film", "ndi", "citp", "view" (a camera on this stage), "pixels" or "off", and what goes with it: a file, a
 	 * stream's name, or for pixels where they are patched and how many there are ("20.1 40x10 GRB
 	 * snake": see vizcore/screens.h). Two more draw nothing at all and stop no beam: "fixtures",
 	 * for a screen that stands where fixtures hang and leaves the place to them, and "sections",

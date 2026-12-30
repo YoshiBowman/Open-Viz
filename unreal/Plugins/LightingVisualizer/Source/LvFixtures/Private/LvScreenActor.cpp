@@ -222,6 +222,13 @@ void ALvScreenActor::Show(const FString& Kind, const FString& Value, float InNit
 		ULvScreenFeeds* Feeds = GetWorld() ? GetWorld()->GetSubsystem<ULvScreenFeeds>() : nullptr;
 		UMediaPlayer* Playing = nullptr;
 		UMediaTexture* Shown = nullptr;
+		if (UTexture* Exact = Feeds && Kind == TEXT("film") ? Feeds->TakeFilm(Value) : nullptr)    // for a video rendered frame by frame
+		{
+			HeldKind = Kind;
+			HeldValue = Value;
+			SetPicture(Exact, Nits);
+			return;
+		}
 		if (Feeds && Feeds->Take(Kind, Value, Playing, Shown))
 		{
 			Player = Playing;
@@ -248,6 +255,19 @@ void ALvScreenActor::Show(const FString& Kind, const FString& Value, float InNit
 			return;
 		}
 		Trouble = FString::Printf(TEXT("the media server stream %s cannot be received"), *Value);
+	}
+	else if (Kind == TEXT("view"))
+	{
+		// What a camera on this stage sees, itself on its screens included, as in a real room.
+		ULvScreenFeeds* Feeds = GetWorld() ? GetWorld()->GetSubsystem<ULvScreenFeeds>() : nullptr;
+		if (UTexture* Seen = Feeds ? Feeds->TakeView(Value) : nullptr)
+		{
+			HeldKind = Kind;
+			HeldValue = Value;
+			SetPicture(Seen, Nits);
+			return;
+		}
+		Trouble = FString::Printf(TEXT("\"%s\" is no stored view"), *Value);
 	}
 	else if (Kind == TEXT("pixels"))
 	{
@@ -359,6 +379,13 @@ bool ALvScreenActor::IsSettled() const
 	{
 		return Picture != nullptr;
 	}
+	if (Source == TEXT("view") && Trouble.IsEmpty())
+	{
+		int32 View = 0;
+		float Lens = 0.0f;
+		const ULvScreenFeeds* Feeds = GetWorld() ? GetWorld()->GetSubsystem<ULvScreenFeeds>() : nullptr;
+		return Feeds && ULvScreenFeeds::ReadView(SourceValue, View, Lens) && Feeds->HasView(View);
+	}
 	if (!Trouble.IsEmpty() || !Player || (Source != TEXT("film") && Source != TEXT("ndi")))
 	{
 		return true;
@@ -407,12 +434,25 @@ FString ALvScreenActor::Describe() const
 			: Pixels->Arriving == Universes ? TEXT("DMX is arriving") : FString::Printf(TEXT("DMX is arriving on %d of them"), Pixels->Arriving);
 		return FString::Printf(TEXT("lit pixel by pixel, %d x %d, from %s: %s"), Map.across, Map.down, *Patched, *Heard);
 	}
+	if (Source == TEXT("view"))
+	{
+		int32 View = 0;
+		float Lens = 0.0f;
+		ULvScreenFeeds::ReadView(SourceValue, View, Lens);
+		const ULvScreenFeeds* Feeds = GetWorld() ? GetWorld()->GetSubsystem<ULvScreenFeeds>() : nullptr;
+		return Feeds && Feeds->HasView(View) ? FString::Printf(TEXT("showing what a camera at view %d sees, %g degrees wide"), View, Lens)
+			: FString::Printf(TEXT("waiting for view %d to be stored: a camera is to stand there"), View);
+	}
 	if (Source == TEXT("citp"))
 	{
 		return Picture ? FString::Printf(TEXT("playing the media server stream %s, %d x %d"), *SourceValue, FMath::RoundToInt32(Picture->GetSurfaceWidth()), FMath::RoundToInt32(Picture->GetSurfaceHeight()))
 			: FString::Printf(TEXT("waiting for the media server stream %s: nothing is arriving yet"), *SourceValue);
 	}
 	const FString What = Source == TEXT("ndi") ? FString::Printf(TEXT("the NDI stream %s"), *SourceValue) : FPaths::GetCleanFilename(SourceValue);
+	if (!Player && Source == TEXT("film") && Picture)
+	{
+		return FString::Printf(TEXT("playing %s by the video's clock, %.0f x %.0f"), *What, Picture->GetSurfaceWidth(), Picture->GetSurfaceHeight());
+	}
 	if (!Player)
 	{
 		return FString::Printf(TEXT("has no player for %s"), *What);

@@ -264,17 +264,17 @@ def choose_file_command(kind):
     """The command that has the user pick a picture or a film in the system's own file window and
     prints its path, or None where there is no such window to ask."""
     if MAC:
-        kinds = ('{"public.image"}' if kind == "picture" else '{"public.png", "public.jpeg"}' if kind == "logo" else '{"glb", "gltf", "fbx", "obj", "3ds", "dxf", "dwg", "skp"}' if kind == "model" else '{"public.audio"}' if kind == "sound" else
+        kinds = ('{"public.image"}' if kind in ("picture", "gobo") else '{"public.png", "public.jpeg"}' if kind == "logo" else '{"glb", "gltf", "fbx", "obj", "3ds", "dxf", "dwg", "skp"}' if kind == "model" else '{"public.audio"}' if kind == "sound" else
                  '{"mvr"}' if kind == "show" else '{"public.movie"}')
         prompt = ("Choose a model for the show" if kind == "model" else "Choose the sound for the video" if kind == "sound" else
-                  "Choose a logo for the plot and paperwork" if kind == "logo" else
+                  "Choose a logo for the plot and paperwork" if kind == "logo" else "Choose a picture for the gobo" if kind == "gobo" else
                   "Choose the newer MVR export of the show" if kind == "show" else f"Choose a {kind} for the screen")
         return ["osascript", "-e", f'POSIX path of (choose file with prompt "{prompt}" of type {kinds})']
     if WINDOWS:
-        endings = ("*.png;*.jpg;*.jpeg;*.bmp;*.tga" if kind == "picture" else "*.png;*.jpg;*.jpeg" if kind == "logo" else "*.glb;*.gltf;*.fbx;*.obj;*.3ds;*.dxf;*.dwg;*.skp" if kind == "model" else
+        endings = ("*.png;*.jpg;*.jpeg;*.bmp;*.tga" if kind == "picture" else "*.png" if kind == "gobo" else "*.png;*.jpg;*.jpeg" if kind == "logo" else "*.glb;*.gltf;*.fbx;*.obj;*.3ds;*.dxf;*.dwg;*.skp" if kind == "model" else
                    "*.wav;*.mp3;*.m4a;*.aif;*.aiff;*.flac" if kind == "sound" else "*.mvr" if kind == "show" else "*.mp4;*.mov;*.m4v;*.avi;*.wmv")
         title = ("Choose a model for the show" if kind == "model" else "Choose the sound for the video" if kind == "sound" else
-                 "Choose a logo for the plot and paperwork" if kind == "logo" else
+                 "Choose a logo for the plot and paperwork" if kind == "logo" else "Choose a picture for the gobo" if kind == "gobo" else
                  "Choose the newer MVR export of the show" if kind == "show" else f"Choose a {kind} for the screen")
         script = ("Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; "
                   f"$d.Title = '{title}'; $d.Filter = '{kind.capitalize()}s|{endings}|All files|*.*'; "
@@ -315,6 +315,13 @@ def jpeg_converter(source, target):
     PNG is kept). macOS has sips."""
     if MAC and os.path.exists("/usr/bin/sips"):
         return ["/usr/bin/sips", "-s", "format", "jpeg", "-s", "formatOptions", "92", source, "--out", target]
+    return None
+
+
+def png_converter(source, target):
+    """The command that makes a PNG of any picture, or None where the system has nothing for it."""
+    if MAC and os.path.exists("/usr/bin/sips"):
+        return ["/usr/bin/sips", "-s", "format", "png", source, "--out", target]
     return None
 
 

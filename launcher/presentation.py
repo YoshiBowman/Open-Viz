@@ -8,7 +8,8 @@ taken in the visualizer, and what is written about it. It is drawn by the code o
 are plain cones, without gobos or shadows. The video is rendered by Unreal.
 
 What was chosen for a show's presentation is kept beside it in <show>.present.json:
-  {"title", "notes", "looks": [scene ids, or "full"], "pictures": [file names], "seconds", "rate"}
+  {"title", "notes", "looks": [scene ids, or "full"], "pictures": [file names], "seconds", "rate",
+   "camera": "rest" at each view for most of a look, or "fly" through them all in one move}
 """
 
 import base64
@@ -24,7 +25,7 @@ import oslayer
 import show_control
 from problem import Problem
 
-DEFAULTS = {"title": "", "notes": "", "looks": None, "pictures": [], "seconds": 6.0, "rate": 30}    # looks None: every scene there is
+DEFAULTS = {"title": "", "notes": "", "looks": None, "pictures": [], "seconds": 6.0, "rate": 30, "camera": "rest"}    # looks None: every scene there is
 PICTURE_MOST = 1920      # pixels across, as they go into the page
 PICTURE_BYTES = 6_000_000
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -80,6 +81,10 @@ class Presentation:
                 if isinstance(value, bool) or not isinstance(value, (int, float)) or not 2 <= value <= 120:
                     raise Problem("Each look is shown for 2 to 120 seconds.")
                 out[key] = float(value)
+            elif key == "camera":
+                if value not in ("rest", "fly"):
+                    raise Problem("The camera rests at each view, or flies through them.")
+                out[key] = value
             elif key == "rate":
                 if isinstance(value, bool) or value not in (24, 25, 30, 50, 60):
                     raise Problem("The frame rate must be 24, 25, 30, 50 or 60 fps.")
@@ -212,7 +217,7 @@ class Presentation:
         shapes, fixtures, worked = self._looks(name, looks)
         return dict(worked[0], shapes=shapes, fixtures=fixtures)
 
-    WISHES = {"dimmer": (0, 1), "zoom": (0, 180), "pan": (-1000, 1000), "tilt": (-1000, 1000), "gobo": (1, 64), "frost": (0, 1), "iris": (0, 1)}
+    WISHES = {"dimmer": (0, 1), "zoom": (0, 180), "pan": (-1000, 1000), "tilt": (-1000, 1000), "gobo": (1, 64), "goboturn": (-360, 360), "prism": (0, 8), "frost": (0, 1), "iris": (0, 1)}
 
     def stage_program(self, name, levels=None, asked=None, start=None, bare=False):
         """Builds a look without a console, step by step: `levels` ({universe: hexadecimal}) is the look so
@@ -359,7 +364,8 @@ class Presentation:
 
     def present_plan(self, name):
         """A presentation's video before it is made: its looks one after another, each in over a second
-        and a half, and the camera going from stored view to stored view, holding each for most of a look."""
+        and a half, and the camera going from stored view to stored view, holding each for most of a look, or
+        flying through them all from the first moment to the last."""
         chosen = self.presentation(name)
         looks = self._present_levels(name, chosen["looks"])
         if not looks:
@@ -369,7 +375,10 @@ class Presentation:
         turns = [(looks[n % len(looks)], views[n % len(views)] if views else 0) for n in range(count)]
         keys = [f"{turns[0][1]}"]
         glide = min(3.0, seconds * 0.4)
-        for n in range(1, count):
+        stops = [view for n, (_, view) in enumerate(turns) if n == 0 or view != turns[n - 1][1]]
+        if chosen["camera"] == "fly" and len(stops) > 1:
+            keys += [f"{view}@{seconds * count * n / (len(stops) - 1):g}" for n, view in enumerate(stops) if n]
+        for n in range(1, count if chosen["camera"] != "fly" else 1):
             if turns[n][1] != turns[n - 1][1]:
                 keys += [f"{turns[n - 1][1]}@{seconds * n - glide / 2:g}", f"{turns[n][1]}@{seconds * n + glide / 2:g}"]
         return {"looks": [look for look, _ in turns], "path": " ".join(keys) if len(keys) > 1 or turns[0][1] else "", "view": turns[0][1], "seconds": seconds, "length": seconds * count, "rate": chosen["rate"]}

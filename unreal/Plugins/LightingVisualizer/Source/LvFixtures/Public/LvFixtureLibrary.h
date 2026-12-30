@@ -79,6 +79,9 @@ public:
 	 */
 	UMaterialInterface* GetShadowBeam();
 
+	/** A gobo's picture from a PNG file of its own (as GDTF means one), once for each file and the time it was written. Null if it cannot be read. */
+	UTexture2D* GetGoboFile(const FString& Path);
+
 	/** The beam material for a cone that is a beam's image in the floor (M_LvBeamFloor). Null if not in this build. */
 	UMaterialInterface* GetFloorBeam();
 
@@ -161,6 +164,8 @@ private:
 
 	UPROPERTY(Transient)
 	TObjectPtr<UMaterialInterface> ShadowBeam;
+	UPROPERTY(Transient)
+	TMap<FString, TObjectPtr<UTexture2D>> GoboFiles;
 	UPROPERTY(Transient)
 	TObjectPtr<UMaterialInterface> FloorBeam;
 

@@ -37,7 +37,7 @@ public:
 	UPROPERTY(VisibleAnywhere, Category = "Openviz")
 	FString ProjectorId;
 
-	/** "pattern", "picture", "film", "ndi", "citp" or "off", and the file or the stream's name. */
+	/** "pattern", "picture", "film", "ndi", "citp", "view" or "off", and the file or the stream's name. */
 	UPROPERTY(VisibleAnywhere, Category = "Openviz")
 	FString Source;
 

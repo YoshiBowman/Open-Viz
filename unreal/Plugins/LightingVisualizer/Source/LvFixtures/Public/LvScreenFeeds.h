@@ -6,9 +6,12 @@
 
 class FSocket;
 class UMediaPlayer;
+class ASceneCapture2D;
 class UMediaTexture;
 class UTexture2D;
+class UTextureRenderTarget2D;
 struct FLvPictureStream;
+class FLvFilmReader;
 
 USTRUCT()
 struct FLvScreenFeed
@@ -22,6 +25,33 @@ struct FLvScreenFeed
 	TObjectPtr<UMediaTexture> Texture;
 
 	int32 Users = 0;
+
+	// For a film that keeps to a timeline: which of its orders the film has had, whether it was to run, how much
+	// ahead of the place it is sent to it has to be asked for to be there in time, and when it is looked at again.
+	int32 Order = -1;
+	bool bRuns = false;
+	bool bParks = false;    // on its way to where it is to stand: it shows a new picture only while it runs
+	double Lead = 0.1;
+	double LookAt = 0.0;
+	int32 Tries = 0;
+};
+
+/** A camera on the stage itself, whose picture screens show: where it stands is one of the show's stored views. */
+USTRUCT()
+struct FLvStageCamera
+{
+	GENERATED_BODY()
+
+	UPROPERTY(Transient)
+	TObjectPtr<ASceneCapture2D> Camera;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UTextureRenderTarget2D> Picture;
+
+	int32 View = 0;        // 1 to 9
+	float Lens = 0.0f;     // how wide it sees, in degrees across the picture
+	int32 Users = 0;
+	double Taken = -1.0;   // when its last picture was taken
 };
 
 /**
@@ -59,14 +89,52 @@ public:
 	/** The stream's picture as it is now: null while nothing arrives. Another texture when its size changes. */
 	UTexture2D* StreamPicture(const FString& Name) const;
 
+	/**
+	 * A film for a video that is rendered frame by frame (-LvRender): its picture is the one that belongs to
+	 * the video's moment (SetFilmTime), however long a frame takes to draw. Null if there is no such
+	 * video, or the film cannot be read that way here: then it is Take()n, and plays by the clock on the
+	 * wall. Given back with GiveBack(TEXT("film"), Path).
+	 */
+	UTexture* TakeFilm(const FString& Path);
+
+	/** The moment of the video whose frame is drawn next, in seconds. */
+	void SetFilmTime(double Seconds);
+
+	/**
+	 * Has films keep to a timeline that Openviz plays: at the time Epoch (seconds since 1970, by this
+	 * computer's clock) it is, or was, at the place At, and runs on from there until Until, or stands. Not
+	 * bFollow: they run by themselves again, over and over.
+	 */
+	void SetFilmClock(bool bFollow, bool bPlaying, double At, double Epoch, double Until);
+
+	/** Whether a film is playing by the clock on the wall; and has such films begin again. */
+	bool HasPlayingFilms() const;
+	void RewindPlayingFilms();
+
+	/**
+	 * What a camera on the stage sees (IMAG): "5@20" is stored view 5 through a lens 20 degrees wide. The
+	 * stage is drawn once more for it, and through a long lens every beam fills the picture: so its pictures
+	 * are small, come at most 30 times a second and every other frame, one camera a frame, and are smaller
+	 * still while the show runs slowly. A video rendered frame by frame gets them full size and every frame. Null if Value
+	 * names no view. Dark until that view is stored. Given back with GiveBack(TEXT("view"), Value).
+	 */
+	UTexture* TakeView(const FString& Value);
+
+	/** Where the show's stored view stands, 1 to 9; not stored: its camera is off. */
+	void SetView(int32 Number, bool bStored, const FVector& Location, const FRotator& Rotation);
+	bool HasView(int32 Number) const { return Number >= 1 && Number <= 9 && Places[Number - 1].bStored; }
+
+	/** The view and the lens of "5@20"; false if it is neither. */
+	static bool ReadView(const FString& Value, int32& OutView, float& OutLens);
+
 	/** One datagram of a stream's pictures, as it arrived. False if it is not one, or of no stream that is taken. */
 	bool TakePacket(const uint8* Data, int32 Size);
 
 	/** How many films and streams are open. For checks. */
-	int32 Count() const { return Feeds.Num() + Streams.Num(); }
+	int32 Count() const { return Feeds.Num() + Streams.Num() + Cameras.Num() + Films.Num(); }
 
 	virtual void Tick(float DeltaTime) override;
-	virtual bool IsTickable() const override { return Streams.Num() > 0; }
+	virtual bool IsTickable() const override { return Streams.Num() > 0 || Cameras.Num() > 0 || (FilmClock.bFollow && Feeds.Num() > 0); }
 	virtual bool IsTickableInEditor() const override { return true; }
 	virtual TStatId GetStatId() const override { RETURN_QUICK_DECLARE_CYCLE_STAT(ULvScreenFeeds, STATGROUP_Tickables); }
 	virtual void Deinitialize() override;
@@ -82,6 +150,50 @@ private:
 	TMap<FString, TObjectPtr<UTexture2D>> Pictures;
 
 	void GiveStreamBack(const FString& Name);
+
+	/** Films read for a rendered video, by path, and the texture each is drawn into. */
+	struct FFilm
+	{
+		TSharedPtr<FLvFilmReader> Reader;
+		int32 Users = 0;
+	};
+	TMap<FString, FFilm> Films;
+
+	UPROPERTY(Transient)
+	TMap<FString, TObjectPtr<UTexture2D>> FilmPictures;
+	double FilmTime = 0.0;
+
+	struct FFilmClock
+	{
+		bool bFollow = false;
+		bool bPlaying = false;
+		double At = 0.0;
+		double Epoch = 0.0;
+		double Until = 0.0;
+		int32 Order = 0;
+	};
+	FFilmClock FilmClock;
+	void KeepFilmsToClock();
+	void DrawFilm(const FString& Path, FFilm& Film);
+
+	UPROPERTY(Transient)
+	TMap<FString, FLvStageCamera> Cameras;
+
+	struct FPlace
+	{
+		bool bStored = false;
+		FVector Location = FVector::ZeroVector;
+		FRotator Rotation = FRotator::ZeroRotator;
+	};
+	FPlace Places[9];
+
+	void StepCameras(float DeltaTime);
+
+	/** How long a drawn frame takes of late, and whether the cameras' pictures are small for it. */
+	double FrameTime = 1.0 / 60.0;
+	bool bSmallPictures = false;
+	double SizedAt = -100.0;
+	double LastTaken = -100.0;    // by any of them
 
 	FSocket* Socket = nullptr;
 	bool OpenSocket();

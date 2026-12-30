@@ -62,12 +62,21 @@ void set_physical(const ModeEvaluator& mode, std::vector<uint8_t>& frame, const 
     write(frame, *handle.instance, function.dmx_from + static_cast<uint32_t>(share * static_cast<double>(function.dmx_to - function.dmx_from) + 0.5));
 }
 
-// Whether a wheel's slot can be chosen by this function, and doing so: the middle of the channel set that names it.
+// The level of a channel set at which its wheel stands right on the slot. A set may hold the wheel up to half a slot
+// to one side, from one end of its range to the other (as colour scrolls do): then at the end, or the place between, where
+// that is nothing, or the next slot's edge would stand in the beam. Any level does for the others: the middle.
+uint32_t on_the_slot(const ChannelSet& set) {
+    const double from = set.physical_from.value_or(0.0), to = set.physical_to.value_or(0.0);
+    if (from != to && from * to <= 0.0) return set.dmx_from + static_cast<uint32_t>(std::lround((0.0 - from) / (to - from) * static_cast<double>(set.dmx_to - set.dmx_from)));
+    return set.dmx_from + (set.dmx_to - set.dmx_from) / 2;
+}
+
+// Whether a wheel's slot can be chosen by this function, and doing so: on_the_slot of the channel set that names it.
 bool choose_slot(const ModeEvaluator& mode, std::vector<uint8_t>& frame, const Handle& handle, int slot) {
     for (const ChannelSet& set : handle.function->channel_sets) {
         if (set.wheel_slot_index != slot || set.dmx_to < set.dmx_from) continue;
         wake(mode, frame, handle);
-        write(frame, *handle.instance, set.dmx_from + (set.dmx_to - set.dmx_from) / 2);
+        write(frame, *handle.instance, on_the_slot(set));
         return true;
     }
     return false;
@@ -105,13 +114,65 @@ bool set_color(const FixtureModel& model, std::vector<uint8_t>& frame, std::arra
             done = true;
         }
     }
-    // Colour flags take away.
+    // Colour flags take away. How much of each makes the colour asked for depends on their glass: a cyan flag all the
+    // way in is a deep blue on many heads. So beginning with what simple flags would need, they are moved for as
+    // long as what comes out gets nearer, by eye (the roots of the parts), to what was asked for.
     const std::pair<const char*, double> flags[] = {{"ColorSub_C", 1.0 - r}, {"ColorSub_M", 1.0 - g}, {"ColorSub_Y", 1.0 - b}};
-    for (const auto& [attribute, amount] : flags) {
-        for (const Handle& handle : handles_of(mode, attribute)) {
-            set_physical(mode, frame, handle, std::min(handle.function->physical_from, handle.function->physical_to) + std::fabs(handle.function->physical_to - handle.function->physical_from) * amount);
-            done = true;
+    std::array<std::vector<Handle>, 3> glasses;
+    std::array<double, 3> in = {flags[0].second, flags[1].second, flags[2].second};
+    bool flagged = false;
+    for (size_t k = 0; k < 3; ++k) {
+        glasses[k] = handles_of(mode, flags[k].first);
+        flagged = flagged || !glasses[k].empty();
+    }
+    if (flagged) {
+        std::vector<ChannelValue> values;
+        FixtureState state;
+        // Tried on a copy that is lit: a beam that is dark has no colour to look at.
+        std::vector<uint8_t> tried = frame;
+        model.set_full(tried);
+        const auto set = [&](std::vector<uint8_t>& into, const std::array<double, 3>& amounts) {
+            for (size_t k = 0; k < 3; ++k) {
+                for (const Handle& handle : glasses[k]) {
+                    const double low = std::min(handle.function->physical_from, handle.function->physical_to), high = std::max(handle.function->physical_from, handle.function->physical_to);
+                    set_physical(mode, into, handle, low + (high - low) * amounts[k]);
+                }
+            }
+        };
+        const auto off = [&](const std::array<double, 3>& amounts) {
+            set(tried, amounts);
+            mode.evaluate(tried.data(), tried.size(), values);
+            model.resolve(values, state);
+            if (state.beams.empty()) return 0.0;
+            const ColorRGB& now = state.beams[0].color;
+            const double top = std::max(1e-9, std::max(now.r, std::max(now.g, now.b)));
+            const double parts[3] = {now.r / top, now.g / top, now.b / top};
+            double away = 0.0;
+            for (size_t k = 0; k < 3; ++k) away += std::pow(std::sqrt(std::max(0.0, parts[k])) - std::sqrt(color[k]), 2.0);
+            return away + 0.002 * (amounts[0] + amounts[1] + amounts[2]);    // of two mixtures as good, the one that takes less light
+        };
+        double best = off(in);
+        for (double step = 0.4; step > 0.004;) {
+            bool better = false;
+            for (size_t k = 0; k < 3 && !better; ++k) {
+                if (glasses[k].empty()) continue;
+                for (const double way : {-step, step}) {
+                    std::array<double, 3> next = in;
+                    next[k] = std::min(1.0, std::max(0.0, in[k] + way));
+                    if (next[k] == in[k]) continue;
+                    const double now = off(next);
+                    if (now < best - 1e-6) {
+                        best = now;
+                        in = next;
+                        better = true;
+                        break;
+                    }
+                }
+            }
+            if (!better) step *= 0.5;
         }
+        set(frame, in);
+        done = true;
     }
     // A colour wheel: the nearest glass where that is all there is, out of the way where there is mixing.
     for (const Handle& handle : handles_of(mode, "Color1")) {
@@ -306,6 +367,11 @@ CannotDo grant(const FixtureModel& model, std::vector<uint8_t>& frame, const Wis
             }
             if (now.empty()) cannot.push_back("dimmer");
         }
+        // Brought up and still dark: its colours all stand at nothing, and nobody asked for one: white.
+        if (level > 0.0 && !wish.color) {
+            const std::vector<int> parts = moving_parts(model);
+            if (fixture_look(model, parts, frame.data(), frame.size(), options).lights.empty()) set_color(model, frame, {1.0, 1.0, 1.0}, 1.0);
+        }
         // Brought up and still dark: its shutter is shut at rest.
         const std::vector<int> moving = moving_parts(model);
         if (level > 0.0 && fixture_look(model, moving, frame.data(), frame.size(), options).lights.empty()) {
@@ -330,6 +396,47 @@ CannotDo grant(const FixtureModel& model, std::vector<uint8_t>& frame, const Wis
         bool done = false;
         for (const Handle& handle : handles_of(mode, "Gobo1")) done = done || choose_slot(mode, frame, handle, *wish.gobo);
         if (!done) cannot.push_back("gobo");
+    }
+    if (wish.gobo_degrees) {
+        bool done = false;
+        for (const Handle& handle : handles_of(mode, "Gobo1Pos")) {
+            // The same way up lies a turn further where the range does not hold the angle asked for.
+            const double low = std::min(handle.function->physical_from, handle.function->physical_to), high = std::max(handle.function->physical_from, handle.function->physical_to);
+            double degrees = *wish.gobo_degrees;
+            while (degrees < low - 1e-6 && degrees + 360.0 <= high + 1e-6) degrees += 360.0;
+            while (degrees > high + 1e-6 && degrees - 360.0 >= low - 1e-6) degrees -= 360.0;
+            set_physical(mode, frame, handle, degrees);
+            done = true;
+        }
+        if (!done) cannot.push_back("goboturn");
+    }
+    if (wish.prism) {
+        // Which level brings which prism in is asked of the fixture itself: files say it in more than one way.
+        bool done = false;
+        std::vector<ChannelValue> values;
+        FixtureState state;
+        std::vector<const WheelSlot*> found;
+        for (const Handle& handle : handles_of(mode, "Prism1")) {
+            std::vector<uint32_t> places;
+            for (const ChannelSet& set : handle.function->channel_sets) {
+                if (set.dmx_to >= set.dmx_from) places.push_back(set.dmx_from + (set.dmx_to - set.dmx_from) / 2);
+            }
+            if (places.empty()) places = {handle.function->dmx_from, handle.function->dmx_to};
+            for (const uint32_t place : places) {
+                if (done) break;
+                std::vector<uint8_t> tried = frame;
+                wake(mode, tried, handle);
+                write(tried, *handle.instance, place);
+                mode.evaluate(tried.data(), tried.size(), values);
+                model.resolve(values, state);
+                const WheelSlot* in = nullptr;
+                for (const BeamState& beam : state.beams) in = in ? in : beam.prisms[0].slot;
+                if (in && std::find(found.begin(), found.end(), in) == found.end()) found.push_back(in);
+                done = *wish.prism <= 0 ? in == nullptr : in && static_cast<int>(found.size()) == *wish.prism;
+                if (done) frame = tried;
+            }
+        }
+        if (!done && *wish.prism > 0) cannot.push_back("prism");
     }
     if (wish.pan && !simply("Pan", *wish.pan)) cannot.push_back("pan");
     if (wish.tilt && !simply("Tilt", *wish.tilt)) cannot.push_back("tilt");

@@ -1020,6 +1020,82 @@ void FixtureModel::set_dimmers(std::vector<uint8_t>& frame, double level) const 
     }
 }
 
+void FixtureModel::set_full(std::vector<uint8_t>& frame, double level) const {
+    if (!evaluator_.valid()) return;
+    set_dimmers(frame, 1.0);
+    std::vector<ChannelValue> values;
+    FixtureState state;
+    const auto look = [&] {
+        evaluator_.evaluate(frame.data(), frame.size(), values);
+        resolve(values, state);
+    };
+    const auto light = [&](size_t beam) {
+        const BeamState& now = state.beams[beam];
+        return now.intensity * std::max(now.color.r, std::max(now.color.g, now.color.b));
+    };
+    const DmxMode& mode = evaluator_.mode();
+    look();
+    // Colours that all rest at nothing: white is all of them.
+    for (size_t beam = 0; beam < beams_.size() && beam < state.beams.size(); ++beam) {
+        if (light(beam) >= 0.02) continue;
+        // Part by part: a lens may have colours of its own under those of the whole head.
+        struct Colour {
+            int channel, geometry;
+            const ChannelFunction* function;
+            bool up;
+        };
+        std::vector<Colour> colours;
+        for (const int channel : beams_[beam].channel_instances) {
+            const ChannelInstance& instance = evaluator_.channels()[static_cast<size_t>(channel)];
+            if (instance.offsets.empty() || instance.dmx_break != 1) continue;
+            const DmxChannel& description = mode.channels[static_cast<size_t>(instance.channel)];
+            const ChannelInfo& info = channels_[static_cast<size_t>(instance.channel)];
+            const size_t resting = info.first_function[static_cast<size_t>(description.initial_logical)] + static_cast<size_t>(description.initial_function);
+            if (resting >= info.functions.size() || (info.functions[resting].kind != Kind::Additive && info.functions[resting].kind != Kind::DirectRgb)) continue;
+            const ChannelFunction& function = description.logical_channels[static_cast<size_t>(description.initial_logical)].functions[static_cast<size_t>(description.initial_function)];
+            const double most = std::max(function.physical_from, function.physical_to);
+            colours.push_back({channel, instance.geometry_index, &function, values[static_cast<size_t>(channel)].physical > 0.02 * most});
+        }
+        for (const Colour& colour : colours) {
+            if (std::any_of(colours.begin(), colours.end(), [&](const Colour& other) { return other.geometry == colour.geometry && other.up; })) continue;    // that part has a colour
+            write_slots(frame, evaluator_.channels()[static_cast<size_t>(colour.channel)], colour.function->physical_to >= colour.function->physical_from ? colour.function->dmx_to : colour.function->dmx_from);
+        }
+    }
+    look();
+    // A shutter that rests shut: the first place of its channel that stands open without strobing.
+    for (size_t beam = 0; beam < beams_.size() && beam < state.beams.size(); ++beam) {
+        for (const int channel : beams_[beam].channel_instances) {
+            if (light(beam) >= 0.02) break;
+            const ChannelInstance& instance = evaluator_.channels()[static_cast<size_t>(channel)];
+            if (instance.offsets.empty() || instance.dmx_break != 1) continue;
+            const ChannelInfo& info = channels_[static_cast<size_t>(instance.channel)];
+            if (std::none_of(info.functions.begin(), info.functions.end(), [](const FunctionInfo& function) { return function.kind == Kind::Shutter; })) continue;
+            const std::vector<uint8_t> before = frame;
+            std::vector<uint32_t> places;
+            for (const LogicalChannel& logical : mode.channels[static_cast<size_t>(instance.channel)].logical_channels) {
+                for (const ChannelFunction& function : logical.functions) {
+                    for (const ChannelSet& set : function.channel_sets) {
+                        if (set.dmx_to >= set.dmx_from) places.push_back(set.dmx_from + (set.dmx_to - set.dmx_from) / 2);
+                    }
+                    places.push_back(function.dmx_from);
+                    places.push_back(function.dmx_to);
+                }
+            }
+            bool open = false;
+            for (size_t at = 0; at < places.size() && !open; ++at) {
+                write_slots(frame, instance, places[at]);
+                look();
+                open = state.beams[beam].intensity > 0.9 && state.beams[beam].strobe_hz == 0.0;
+            }
+            if (!open) {
+                frame = before;
+                look();
+            }
+        }
+    }
+    if (level < 1.0) set_dimmers(frame, level);
+}
+
 void FixtureModel::set_dark(std::vector<uint8_t>& frame) const {
     if (!evaluator_.valid()) return;
     set_dimmers(frame, 0.0);
@@ -1057,7 +1133,7 @@ std::vector<RestBeam> rest_beams(const FixtureType& fixture, size_t mode_index) 
     const FixtureModel model(fixture, mode_index);
     if (!model.valid()) return out;
     std::vector<uint8_t> frame = model.evaluator().default_frame();
-    model.set_dimmers(frame, 1.0);
+    model.set_full(frame);
     std::vector<ChannelValue> values;
     model.evaluator().evaluate(frame.data(), frame.size(), values);
     FixtureState state;

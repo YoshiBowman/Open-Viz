@@ -353,6 +353,11 @@ public:
     // up without a console: start from evaluator().default_frame() and call this.
     void set_dimmers(std::vector<uint8_t>& frame, double level) const;
 
+    // Has the fixture give light, `level` of it, with nobody at a console: its dimmers up, and where a beam then
+    // is still dark because its colours all rest at nothing or its shutter rests shut (as many files have it), those colours
+    // full and that shutter open. What a fixture shows at rest otherwise, its colour wheel, its zoom, stays.
+    void set_full(std::vector<uint8_t>& frame, double level = 1.0) const;
+
     // The other end: makes a break-1 frame dark. Every dimmer goes to zero, and where no dimmer
     // governs a beam (an LED wall's cells, a plain RGB par), its colours do: such a file's defaults
     // are often full, and a wall that nothing is sent to does not glow.

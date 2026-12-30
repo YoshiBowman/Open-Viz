@@ -40,7 +40,7 @@ class PackageError(Exception):
     pass
 
 
-def write(out_path, mvr_path, fixture_files, media_files, made_by="Openviz", model_files=()):
+def write(out_path, mvr_path, fixture_files, media_files, made_by="Openviz", model_files=(), gobo_files=()):
     """Packs a show. `fixture_files` are paths of library files, `media_files` paths of pictures
     and films. Returns what went in. Written beside `out_path` first, then put in its place."""
     show = os.path.basename(mvr_path)
@@ -67,12 +67,18 @@ def write(out_path, mvr_path, fixture_files, media_files, made_by="Openviz", mod
             if name not in models:
                 archive.write(path, f"models/{name}", compress_type=zipfile.ZIP_DEFLATED)
                 models.append(name)
+        gobos = []
+        for path in gobo_files:
+            name = os.path.basename(path)
+            if name not in gobos:
+                archive.write(path, f"gobos/{name}", compress_type=zipfile.ZIP_STORED)
+                gobos.append(name)
         for number, path in enumerate(dict.fromkeys(media_files), start=1):
             stored = f"{number} {os.path.basename(path)}"
             archive.write(path, f"media/{stored}", compress_type=zipfile.ZIP_STORED)
             media[stored] = path
         manifest = {"format": FORMAT, "version": VERSION, "show": show, "made": time.strftime("%Y-%m-%d %H:%M"), "made_by": made_by,
-                    "side_files": sides, "fixtures": fixtures, "media": media, "models": models}
+                    "side_files": sides, "fixtures": fixtures, "media": media, "models": models, "gobos": gobos}
         archive.writestr(MANIFEST, json.dumps(manifest, indent=1), compress_type=zipfile.ZIP_DEFLATED)
     os.replace(out_path + ".part", out_path)
     return manifest
@@ -98,7 +104,8 @@ def read(path):
     media = {stored: original for stored, original in (manifest.get("media") or {}).items()
              if plain(stored) and isinstance(original, str) and f"media/{stored}" in names}
     models = [name for name in manifest.get("models", []) if plain(name) and f"models/{name}" in names]
-    return dict(manifest, side_files=sides, fixtures=fixtures, media=media, models=models)
+    gobos = [name for name in manifest.get("gobos", []) if plain(name) and name.lower().endswith(".png") and f"gobos/{name}" in names]
+    return dict(manifest, side_files=sides, fixtures=fixtures, media=media, models=models, gobos=gobos)
 
 
 def plain(name):

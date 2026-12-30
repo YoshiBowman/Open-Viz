@@ -206,6 +206,12 @@ public:
 	 */
 	void SetPixelOrder(const viz::PixelOrder& Order, bool bOwn);
 	const viz::PixelOrder& GetPixelOrder() const { return PixelMenu; }
+
+	/**
+	 * Glasses of the show's own in its gobo wheels, by wheel name and slot from 1: each picture in
+	 * the place of the one its file has there. Returns whether that is a change.
+	 */
+	bool SetOwnGobos(const TArray<TTuple<FString, int32, UTexture2D*>>& Gobos);
 	bool HasOwnPixelOrder() const { return bOwnPixels; }
 	/**
 	 * Its barn doors (vizcore BarnDoors): four leaves set by hand on the rig, laid on every beam that
@@ -360,6 +366,11 @@ private:
 	UPROPERTY(Transient)
 	TArray<TObjectPtr<UStaticMeshComponent>> BeamCones;
 
+	/** The show's own glasses (SetOwnGobos): their pictures, and beside each its wheel and slot. */
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<UTexture2D>> OwnGobos;
+	TArray<TPair<FString, int32>> OwnGoboPlaces;
+
 	/** One per beam that has shown in the floor: its image there. */
 	UPROPERTY(Transient)
 	TArray<TObjectPtr<UStaticMeshComponent>> BeamImages;
@@ -378,6 +389,8 @@ private:
 	bool bBeamShadows = true;
 	bool bFloorImages = false;
 	void HideFloorImage(int32 Beam);
+	/** Neighbouring pixels of a bar that show the same light this frame are drawn as one beam. */
+	void JoinPixels();
 	void ShowFloorImage(int32 Beam, const FVector& Apex, const FVector& Along, double Length, double Radius, const FVector4f& Light, const FVector4f& Shape);
 	TArray<int32> Lasers;
 	float ConeHaze = 0.00036f;

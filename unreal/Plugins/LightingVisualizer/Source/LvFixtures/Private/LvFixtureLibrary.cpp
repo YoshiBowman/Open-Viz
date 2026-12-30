@@ -356,6 +356,28 @@ UMaterialInterface* ULvFixtureLibrary::GetShadowBeam()
 	return ShadowBeam;
 }
 
+UTexture2D* ULvFixtureLibrary::GetGoboFile(const FString& Path)
+{
+	const FString Key = Path + TEXT("|") + IFileManager::Get().GetTimeStamp(*Path).ToString();
+	if (const TObjectPtr<UTexture2D>* Known = GoboFiles.Find(Key))
+	{
+		return *Known;
+	}
+	TArray<uint8> Bytes;
+	UTexture2D* Texture = nullptr;
+	if (FFileHelper::LoadFileToArray(Bytes, *Path, FILEREAD_Silent))
+	{
+		const viz::ImageResult Picture = viz::parse_png(Bytes.GetData(), static_cast<size_t>(Bytes.Num()));
+		Texture = Picture.ok ? BuildGoboTexture(Picture.image) : nullptr;
+	}
+	if (!Texture)
+	{
+		UE_LOG(LogLvFixtures, Warning, TEXT("%s cannot be read: the fixture's own gobo stays"), *Path);
+	}
+	GoboFiles.Add(Key, Texture);
+	return Texture;
+}
+
 UMaterialInterface* ULvFixtureLibrary::GetFloorBeam()
 {
 	if (!bFloorBeamTried)

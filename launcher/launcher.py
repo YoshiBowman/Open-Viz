@@ -19,6 +19,7 @@ only if "Stay logged in" is ticked, and then in the macOS Keychain, never in a f
 from __future__ import annotations
 
 import argparse
+import base64
 import collections
 import contextlib
 import csv
@@ -58,6 +59,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import dmx_record  # noqa: E402
 import fixture_builder  # noqa: E402
+import manual_ranges  # noqa: E402
 import midi  # noqa: E402
 import mvr_xchange  # noqa: E402
 import osc  # noqa: E402
@@ -137,7 +139,7 @@ DEFAULTS = {
     "share_user": "",              # set when "Stay logged in" is on; the password is in the Keychain
     "plot_paper": "auto",          # the sheet a plot is drawn on (paperwork.PAPERS); auto: by this computer's region
     "plot_units": "auto",          # metric, imperial, or auto likewise
-    "stage_units": "metric",       # what the Stage editor shows lengths in: metric (metres) or imperial (feet and inches)
+    "units": "auto",               # what the window shows lengths in: metric, imperial (feet and inches), or as this computer's region has it
     "xchange": False,              # take part in MVR-xchange: rigs to and from the console over the network
     "xchange_group": "",           # the group to be in; stations of one group see each other's files
     "xchange_name": "",            # what other stations call this one; empty: "Openviz on <this computer>"
@@ -348,6 +350,7 @@ class Launcher(stage.Stage, presentation.Presentation):
         self.pictures_dir = os.path.join(self.library, "pictures")
         self.recordings_dir = os.path.join(self.library, "recordings")
         self.videos_dir = os.path.join(self.library, "videos")
+        self.gobos_dir = os.path.join(self.library, "gobos")      # glasses of shows' own for gobo wheels: PNG as GDTF's gobos are
         self.models_dir = os.path.join(self.library, "models")    # model files for set pieces: GLB, 3DS, OBJ
         self.removed_dir = os.path.join(self.library, "removed")  # shows taken off the list, until restored or deleted
         self._videos = {}    # a movie the visualizer saved -> {"state", "file", "error"}: made into H.264 here
@@ -357,6 +360,7 @@ class Launcher(stage.Stage, presentation.Presentation):
         self._picture_path = os.path.join(self.logs_dir, "picture.json")        # the picture settings, read by a visualizer that is open
         self._commands_path = os.path.join(self.logs_dir, "visualizer-commands.json")    # a view or a picture asked of a visualizer that is open
         self._command_serial = int(time.time() * 1000) % 1_000_000_000
+        self._film_clock_path = os.path.join(self.logs_dir, "films.json")       # how a timeline that plays runs: films on screens keep to it
         self._selection_path = os.path.join(self.logs_dir, "selection.json")    # the fixtures a visualizer that is open marks: selected in the patch or on the console
         self._selection_lock = threading.Lock()
         self._marked = {}              # show name -> the uuids selected in the page's Patch tab
@@ -584,9 +588,9 @@ class Launcher(stage.Stage, presentation.Presentation):
             elif key == "plot_paper":
                 if value != "auto" and value not in paperwork.PAPERS:
                     raise Problem("That is not a supported paper size.")
-            elif key == "stage_units":
-                if value not in ("metric", "imperial"):
-                    raise Problem("The Stage editor measures in metres or in feet and inches.")
+            elif key == "units":
+                if value not in ("auto", "metric", "imperial"):
+                    raise Problem("Lengths are in metres, in feet and inches, or as this computer's region has it.")
             elif key == "plot_units":
                 if value != "auto" and value not in paperwork.UNITS:
                     raise Problem("Units must be metric or imperial.")
@@ -658,6 +662,7 @@ class Launcher(stage.Stage, presentation.Presentation):
             "share": self.share_state(),
             "run": self.run_state(),
             "relay": self.relay_state(),
+            "units": self.window_units(),
             "plot": dict(zip(("paper", "units"), self.plot_choices()),
                          papers=[{"key": key, "label": entry[0]} for key, entry in paperwork.PAPERS.items()]),
             "library": self.library,
@@ -714,6 +719,9 @@ class Launcher(stage.Stage, presentation.Presentation):
                     elif parts[0] == "bare" and len(parts) == 5:
                         # A type the file says next to nothing about: a console's placeholder.
                         summary["bare"].append({"spec": parts[4], "name": bare_type(parts[4]), "count": int(parts[1]), "silent": int(parts[2]), "channels": int(parts[3])})
+                    elif parts[0] == "rig" and len(parts) == 4:
+                        # The show as it was edited, with what was added and without what was taken out.
+                        summary["rig"] = {"fixtures": int(parts[1]), "types": int(parts[2]), "universes": int(parts[3])}
                     elif parts[0] == "standin" and len(parts) == 3:
                         summary["standins"][parts[1]] = parts[2]
                     elif parts[0] in ("fixtures", "universes", "warnings", "unpatched", "unplaced", "without_type", "objects", "objects_with_shape",
@@ -1528,6 +1536,12 @@ class Launcher(stage.Stage, presentation.Presentation):
                     # Which way the type's pan and tilt are read in this show, and whether it has such channels at all.
                     types[parts[1]].update(invert_pan=parts[2] == "1", invert_tilt=parts[3] == "1", pan_offset=float(parts[4]), tilt_offset=float(parts[5]),
                                            has_pan=parts[6] == "1", has_tilt=parts[7] == "1")
+                elif parts[0] == "library" and len(parts) == 2 and parts[1] in types:
+                    types[parts[1]]["added_only"] = True    # only fixtures added in Openviz have it: its file is the library's own
+                elif parts[0] == "glasses" and len(parts) == 3 and parts[1] in types:
+                    types[parts[1]]["glasses"] = int(parts[2])    # pictures in its gobo wheels
+                elif parts[0] == "gobo" and len(parts) == 5 and parts[1] in types:
+                    types[parts[1]].setdefault("gobos", []).append({"wheel": parts[2], "slot": int(parts[3]), "file": parts[4]})    # glasses of the show's own
                 elif parts[0] == "curve" and len(parts) == 3 and parts[1] in types:
                     types[parts[1]]["dimmer_curve"] = parts[2]    # how its dimmer level becomes light in this show
                 elif parts[0] == "pixels" and len(parts) == 4 and parts[1] in types:
@@ -1541,7 +1555,7 @@ class Launcher(stage.Stage, presentation.Presentation):
             except ValueError:
                 continue
         for entry in types.values():
-            for key, empty in (("invert_pan", False), ("invert_tilt", False), ("pan_offset", 0.0), ("tilt_offset", 0.0), ("has_pan", False), ("has_tilt", False), ("removed", 0)):
+            for key, empty in (("invert_pan", False), ("invert_tilt", False), ("pan_offset", 0.0), ("tilt_offset", 0.0), ("has_pan", False), ("has_tilt", False), ("removed", 0), ("glasses", 0), ("gobos", []), ("added_only", False)):
                 entry.setdefault(key, empty)
             for key in ("pixel_rows", "pixel_swaps", "pixel_invert", "pixel_swap"):
                 entry.setdefault(key, [])
@@ -1664,6 +1678,92 @@ class Launcher(stage.Stage, presentation.Presentation):
             self._inspector_writes(["--pixel-order", path, spec, ",".join(invert), ",".join(swap)], "The pixel order could not be saved")
         return self.show_types(name)
 
+    # A show's own glasses in a type's gobo wheels: a client's logo where the maker has a pattern.
+
+    def type_gobos(self, name, spec):
+        """A type's gobo wheels as its fixtures have them in a show: [{"name", "slots": [{"slot", "name", "picture" (a PNG
+        in base64), "own"}]}], the slots that hold a picture. And the glasses there are to choose from."""
+        path = self._show_path(name)
+        entry = self._type_of(path, spec)
+        own = {(gobo["wheel"], gobo["slot"]): gobo["file"] for gobo in entry.get("gobos", [])}
+        wheels = []
+        for kind in self._wheel_data(name, spec):
+            for wheel in kind["wheels"]:
+                slots = [{"slot": slot["number"], "name": slot["name"], "own": own.get((wheel["name"], slot["number"]), ""), "picture": self._png_text(*slot["picture"])}
+                         for slot in wheel["slots"] if slot["picture"]]
+                if wheel["kind"] == "gobo" and slots:
+                    wheels.append({"name": wheel["name"], "slots": slots})
+        return {"type": spec, "name": entry["name"], "wheels": wheels, "gobos": self.gobos()}
+
+    @staticmethod
+    def _png_text(width, height, rgb):
+        rgba = bytearray(b"\xff" * (width * height * 4))
+        rgba[0::4], rgba[1::4], rgba[2::4] = rgb[0::3], rgb[1::3], rgb[2::3]
+        return base64.b64encode(ndi_find.png_rgba(width, height, bytes(rgba))).decode("ascii")
+
+    def gobos(self):
+        """The glasses made so far, newest first."""
+        try:
+            names = [entry for entry in os.listdir(self.gobos_dir) if entry.lower().endswith(".png") and not entry.startswith(".")]
+        except OSError:
+            return []
+        return sorted(names, key=lambda entry: -os.path.getmtime(os.path.join(self.gobos_dir, entry)))
+
+    GOBO_ENDINGS = (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff", ".heic", ".webp")
+
+    def make_gobo(self, source, dark_passes=False):
+        """Makes a picture somebody has into a glass (core: gobo_from_picture) and keeps it. Its file name."""
+        if not isinstance(source, str) or not os.path.isabs(source) or not source.lower().endswith(self.GOBO_ENDINGS) or not os.path.isfile(source):
+            raise Problem("Choose a picture (PNG, JPEG, TIFF, GIF, BMP, HEIC or WebP).")
+        if not isinstance(dark_passes, bool):
+            raise Problem("Either the picture's bright or its dark parts let the light through.")
+        if not os.path.exists(self.inspector):
+            raise Problem("The core library is not built. See System.", code="no_core")
+        os.makedirs(self.gobos_dir, exist_ok=True)
+        with tempfile.TemporaryDirectory() as folder:
+            png, made = source, os.path.join(folder, "gobo.png")
+            if not source.lower().endswith(".png"):
+                png = os.path.join(folder, "picture.png")
+                command = oslayer.png_converter(source, png)
+                if command is None:
+                    raise Problem("On this computer, save the picture as PNG first.")
+                try:
+                    subprocess.run(command, capture_output=True, timeout=60)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+                if not os.path.isfile(png):
+                    raise Problem(f"{os.path.basename(source)} could not be read as a picture.")
+            self._inspector_writes(["--make-gobo", png, made, "1" if dark_passes else "0"], f"{os.path.basename(source)} could not be made into a gobo")
+            with open(made, "rb") as handle:
+                data = handle.read()
+        stem = safe_name(os.path.splitext(os.path.basename(source))[0] + (" (dark parts)" if dark_passes else ""), ".png")[:-4]
+        number, file = 1, f"{stem}.png"
+        while os.path.exists(os.path.join(self.gobos_dir, file)):
+            with open(os.path.join(self.gobos_dir, file), "rb") as handle:
+                if handle.read() == data:
+                    return file    # made before
+            number += 1
+            file = f"{stem} ({number}).png"
+        with open(os.path.join(self.gobos_dir, file + ".part"), "wb") as handle:
+            handle.write(data)
+        os.replace(os.path.join(self.gobos_dir, file + ".part"), os.path.join(self.gobos_dir, file))
+        return file
+
+    def set_type_gobo(self, name, spec, wheel, slot, file="", source="", dark_passes=False):
+        """Puts a glass of the show's own in a slot of a type's gobo wheel: one made before (`file`), one made now of a
+        picture (`source`), or neither: the fixture's own gobo again. A show that is open shows it at once."""
+        path = self._show_path(name)
+        entry = self.type_gobos(name, spec)
+        if not any(row["name"] == wheel and any(place["slot"] == slot for place in row["slots"]) for row in entry["wheels"]):
+            raise Problem("This fixture type has no such gobo.")
+        if source:
+            file = self.make_gobo(source, dark_passes)
+        elif file and file not in entry["gobos"]:
+            raise Problem("That gobo is no longer in the library.")
+        with self._lock:
+            self._inspector_writes(["--gobo", path, spec, wheel, str(slot), *([file] if file else [])], "The gobo could not be saved")
+        return dict(self.type_gobos(name, spec), file=file)
+
     def clear_stand_in(self, name, spec):
         """Takes a type's stand-in away again: its fixtures are read from the rig file's own type once more."""
         path = self._show_path(name)
@@ -1711,6 +1811,25 @@ class Launcher(stage.Stage, presentation.Presentation):
             return {"spec": fixture_builder.from_template(key, spec, keep_modes is True)}
         except fixture_builder.BuildError as error:
             raise Problem(str(error)) from None
+
+    @staticmethod
+    def builder_ranges(key, text="", colors=None, gobos=0):
+        """The ranges of values of one kind of channel, for the Fixture Builder: read out of a table copied
+        from a manual (`text`), or, without one, as such channels usually are. With the wheel's colours and
+        number of gobos, as the table has them where it names any."""
+        if key not in fixture_builder.RANGED:
+            raise Problem("That kind of channel has no ranges to set.")
+        if not isinstance(text, str) or len(text) > 20000:
+            raise Problem("Paste the lines of one channel of the manual's DMX table.")
+        colors = [{"name": str(entry.get("name", ""))[:40], "hex": str(entry.get("hex", "#ffffff"))} for entry in (colors if isinstance(colors, list) else [])[:30] if isinstance(entry, dict)]
+        most = len(fixture_builder.GOBO_PATTERNS)
+        gobos = min(gobos, most) if isinstance(gobos, int) and not isinstance(gobos, bool) and gobos > 0 else 0
+        if not text.strip():
+            return {"ranges": manual_ranges.usual(key, len(colors), gobos), "colors": colors, "gobos": gobos, "unread": []}
+        ranges, colors, gobos, unread = manual_ranges.read(key, text, colors, gobos, most)
+        if not ranges:
+            raise Problem("No ranges of values were found in that text. Each line needs its values and what they do, such as \"10-19 Red\".")
+        return {"ranges": ranges, "colors": colors[:30], "gobos": gobos, "unread": unread}
 
     def _library_file(self, file):
         if not isinstance(file, str) or os.path.basename(file) != file or not file.lower().endswith(".gdtf"):
@@ -1970,7 +2089,9 @@ class Launcher(stage.Stage, presentation.Presentation):
                 raise Problem(f"File not found: {value}")
         if out["source"] == "pixels":
             value = pixel_map(value)["text"]
-        out["value"] = value if out["source"] in ("picture", "film", "ndi", "citp", "pixels") else ""
+        if out["source"] == "view":
+            value = camera_view(value)
+        out["value"] = value if out["source"] in ("picture", "film", "ndi", "citp", "view", "pixels") else ""
         out["nits"] = number("nits", 0, 10000, "Brightness is between 0 and 10,000 nits.")
         if added:
             name = row["name"]
@@ -2033,6 +2154,10 @@ class Launcher(stage.Stage, presentation.Presentation):
             content["trouble"] = "the file is not there" if content["source"] in ("picture", "film") and content["value"] and not os.path.isfile(content["value"]) else \
                 "nothing chosen yet" if content["source"] in ("picture", "film", "ndi", "citp") and not content["value"] else ""
 
+            if content["source"] == "view" and int(content["value"].split("@")[0]) not in views:
+                content["trouble"] = f"view {content['value'].split('@')[0]} is not stored yet"
+
+        views = self.stored_views(name)
         walls = self._rig_walls(path) if any(row.get("replaces") for row in rows) or want_walls else []
         taken = set()
         for row in rows:
@@ -2053,7 +2178,7 @@ class Launcher(stage.Stage, presentation.Presentation):
         free = [dict({key: wall[key] for key in ("type", "count", "width", "height", "first", "last")}, uuids=wall["uuids"])
                 for wall in walls if not any(uuid.casefold() in taken for uuid in wall["uuids"])]
         return {"name": name, "screens": rows, "pictures": [e[1:] for e in PICTURE_ENDINGS], "films": [e[1:] for e in FILM_ENDINGS], "walls": free,
-                "max_split": MAX_SPLIT}
+                "max_split": MAX_SPLIT, "views": views}
 
     @staticmethod
     def _own_part(row, index):
@@ -2392,7 +2517,7 @@ class Launcher(stage.Stage, presentation.Presentation):
         out["lumens"] = number("lumens", 0, 100000, "A projector gives between 0 and 100,000 lumens.")
         source, value = row.get("source"), row.get("value", "")
         if source not in PROJECTOR_SOURCES:
-            raise Problem("A projector's source must be a test pattern, picture, video file, NDI stream, media server stream or off.")
+            raise Problem("A projector's source must be a test pattern, picture, video file, NDI stream, media server stream, camera view or off.")
         if not isinstance(value, str) or len(value) > 1000 or any(ord(ch) < 32 for ch in value):
             raise Problem("That is not a valid file path or stream name.")
         value = value.strip()
@@ -2406,7 +2531,9 @@ class Launcher(stage.Stage, presentation.Presentation):
             if files_must_exist and not os.path.isfile(value):
                 raise Problem(f"File not found: {value}")
         out["source"] = source
-        out["value"] = value if source in ("picture", "film", "ndi", "citp") else ""
+        if source == "view":
+            value = camera_view(value)
+        out["value"] = value if source in ("picture", "film", "ndi", "citp", "view") else ""
         out["part"] = cls._checked_part(row.get("part", [0, 0, 1, 1]))
         out["map"] = cls._checked_map(row.get("map"))
         blend = row.get("blend", [0, 0, 0, 0])
@@ -2455,7 +2582,11 @@ class Launcher(stage.Stage, presentation.Presentation):
         screens = [{"id": screen["id"], "name": screen["name"], "width": screen["width"], "height": screen["height"],
                     "middle": [screen["x"], screen["y"], screen["z"] + screen["height"] / 2.0]}
                    for screen in self.screens(name, want_walls=False)["screens"]]
-        return {"name": name, "projectors": rows, "screens": screens, "sources": list(PROJECTOR_SOURCES), "colour": self._projectors_in_colour(path)}
+        views = self.stored_views(name)
+        for row in rows:
+            if row["source"] == "view" and int(row["value"].split("@")[0]) not in views:
+                row["trouble"] = f"view {row['value'].split('@')[0]} is not stored yet"
+        return {"name": name, "projectors": rows, "screens": screens, "views": views, "sources": list(PROJECTOR_SOURCES), "colour": self._projectors_in_colour(path)}
 
     def _projectors_in_colour(self, mvr_path):
         """Whether a show's projectors throw in colour: the visualizer is started with the engine's
@@ -2555,7 +2686,7 @@ class Launcher(stage.Stage, presentation.Presentation):
 
     def choose_file(self, kind):
         """Has the user pick a picture or a film in the system's own file window. Returns its path, or none if they thought better of it."""
-        if kind not in ("picture", "film", "sound", "show", "logo"):
+        if kind not in ("picture", "film", "sound", "show", "logo", "gobo"):
             raise Problem("Choose a picture, a video file or a sound file.")
         command = oslayer.choose_file_command(kind)
         if command is None:
@@ -2651,10 +2782,11 @@ class Launcher(stage.Stage, presentation.Presentation):
             model = os.path.join(self.models_dir, row.get("file", "")) if row["kind"] == "model" else ""
             if model and os.path.isfile(model):
                 models += [model, *model_companions(model)]
+        glasses = [os.path.join(self.gobos_dir, gobo["file"]) for entry in self._types(path) for gobo in entry.get("gobos", [])]
         os.makedirs(self.exports_dir, exist_ok=True)
         out = os.path.join(self.exports_dir, f"{name[:-4]} {time.strftime('%Y-%m-%d %H%M%S')}{package.EXTENSION}")
         try:
-            made = package.write(out, path, present, media, model_files=models)
+            made = package.write(out, path, present, media, model_files=models, gobo_files=[glass for glass in glasses if os.path.isfile(glass)])
         except OSError as error:
             if os.path.exists(out + ".part"):
                 os.remove(out + ".part")
@@ -2701,6 +2833,15 @@ class Launcher(stage.Stage, presentation.Presentation):
                             warnings.append(f"Your models have a different {file}: yours was kept, and the show uses it.")
                     continue
                 package.extract(source_path, f"models/{file}", there)
+            for file in manifest.get("gobos", []):
+                there = os.path.join(self.gobos_dir, file)
+                os.makedirs(self.gobos_dir, exist_ok=True)
+                if os.path.exists(there):
+                    with open(there, "rb") as handle:
+                        if handle.read() != package.entry_bytes(source_path, f"gobos/{file}"):
+                            warnings.append(f"Your custom gobos have a different {file[:-4]}: yours was kept, and the show uses it.")
+                    continue
+                package.extract(source_path, f"gobos/{file}", there)
             moved = {}
             if manifest["media"]:
                 folder = os.path.join(self.library, "media", os.path.basename(target)[:-4])
@@ -3032,6 +3173,11 @@ class Launcher(stage.Stage, presentation.Presentation):
             units = ("imperial" if inches else "metric") if units == "auto" else units
         return paper, units
 
+    def window_units(self):
+        """What the window shows lengths in: "metric" or "imperial", as set or as the region has it."""
+        units = self.settings()["units"]
+        return units if units != "auto" else "imperial" if self._region_measures()[0] else "metric"
+
     def _region_measures(self):
         """(whether this computer's region measures in feet and inches, whether its paper is Letter and not A4). Asked once."""
         if self._region is None:
@@ -3053,13 +3199,13 @@ class Launcher(stage.Stage, presentation.Presentation):
             raise Problem(f"{name} cannot be read: {failed or 'the core gave no reason'}")
         return paperwork.read_plot(done.stdout)
 
-    def _wheel_data(self, name):
-        """The wheels of a show's fixture types, with their gobos' pictures, for the colours and gobos list.
+    def _wheel_data(self, name, spec=None):
+        """The wheels of a show's fixture types (or of one alone), with their gobos' pictures, for the colours and gobos list.
         A core that cannot say leaves the list out rather than the paperwork."""
         path = self._show_path(name)
         with tempfile.TemporaryDirectory() as folder:
             try:
-                done = subprocess.run([self.inspector, "--wheel-list", path, self.fixtures_dir, folder], capture_output=True, text=True,
+                done = subprocess.run([self.inspector, "--wheel-list", path, self.fixtures_dir, folder, *([spec] if spec else [])], capture_output=True, text=True,
                                       errors="replace", timeout=300)
             except (OSError, subprocess.TimeoutExpired):
                 return []
@@ -3487,6 +3633,24 @@ class Launcher(stage.Stage, presentation.Presentation):
                 os.replace(self._history_path(name), self._history_path(target_name))
         return {"name": target_name}
 
+    def new_show(self, name=""):
+        """An empty show: a rig file of its own with nothing in it, to be built on the Stage tab from the
+        fixture library and handed to a console as an MVR export."""
+        called = name.strip() if isinstance(name, str) else ""
+        if len(called) > 100 or any(ord(ch) < 32 or ch in '/\\:*?"<>|' for ch in called) or called.startswith("."):
+            raise Problem('A show\'s name can be up to 100 characters, without / \\ : * ? " < > |.')
+        scene = ('<?xml version="1.0" encoding="UTF-8" standalone="no" ?>\n'
+                 f'<GeneralSceneDescription verMajor="1" verMinor="6" provider="Openviz" providerVersion="{openviz_version()}">\n  <Scene>\n    <Layers>\n'
+                 f'      <Layer name="Rig" uuid="{str(uuid.uuid4()).upper()}">\n        <ChildList/>\n      </Layer>\n    </Layers>\n  </Scene>\n</GeneralSceneDescription>\n')
+        with self._lock:
+            stem = self._free_stem(self.shows_dir, called or "New Show")
+            target = os.path.join(self.shows_dir, stem + ".mvr")
+            os.makedirs(self.shows_dir, exist_ok=True)
+            with zipfile.ZipFile(target + ".part", "w", zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("GeneralSceneDescription.xml", scene)
+            os.replace(target + ".part", target)
+        return {"name": stem + ".mvr"}
+
     def duplicate_show(self, name):
         """A copy of a show under a name of its own ("<show> copy"), with what was done to it: edits,
         fixture types, set pieces, screens, views and paperwork. Undo starts afresh for the copy."""
@@ -3801,6 +3965,8 @@ class Launcher(stage.Stage, presentation.Presentation):
         if not os.path.isfile(path):
             raise Problem(f"{name} is no longer in the library.")
 
+        if not (self._cue_run and self._cue_run["timeline"] and self._cue_run["player"].is_alive()):
+            self._films_keep_to(None)    # nothing left over from another time
         log = os.path.join(self.logs_dir, "visualizer.log")
         command = [binary, self.project]
         if not editor:
@@ -3834,7 +4000,7 @@ class Launcher(stage.Stage, presentation.Presentation):
                     f"-LvShadows={int(settings['shadows'])}", f"-LvMegaLights={int(settings['megalights'])}",
                     f"-LvIdleLook={0 if render else int(settings['idle_look'])}", f"-LvPictures={self.pictures_dir}", f"-LvVideos={self.videos_dir}",
                     f"-LvFixtureLibrary={self.fixtures_dir}", f"-LvPicture={self._picture_path}", f"-LvCommands={self._commands_path}",
-                    f"-LvSelection={self._selection_path}"]
+                    f"-LvSelection={self._selection_path}", f"-LvFilmClock={self._film_clock_path}"]
         if render:
             # What the recording does not drive is dark, as on the night: no fixture shows its idle look.
             command += [f"-LvRender={render['recording']}", f"-LvRenderOut={render['out']}", f"-LvRenderRate={render['rate']}", f"-LvRenderView={render['view']}"]
@@ -4689,7 +4855,7 @@ class Launcher(stage.Stage, presentation.Presentation):
         """Asks the visualizer that is open for a view or a picture (LvShow's -LvCommands file)."""
         value = "" if value is None else value
         if command == "view":
-            ok = value in ("top", "front", "side") or (isinstance(value, str) and len(value) == 1 and value.isdigit())
+            ok = value in ("top", "front", "side") or (isinstance(value, str) and bool(re.fullmatch(r"\d(:\d{1,3}(\.\d{1,4})?(>\d:\d{1,3}(\.\d{1,4})?)?)?", value)))    # "3:12": over twelve seconds; "3:12>5:8": and on to 5
         elif command == "store":
             ok = isinstance(value, str) and len(value) == 1 and value in "123456789"
         elif command == "picture":
@@ -6053,7 +6219,7 @@ class Launcher(stage.Stage, presentation.Presentation):
     def _scene_levels(self, mvr_path, kept):
         """{scene id: {universe: levels}} for the scenes the cues use."""
         store = show_control.read_store(self._levels_path(mvr_path))
-        used = {cue["scene"] for cue in kept["cues"]}
+        used = {cue["scene"] for cue in kept["cues"]} | {cue["effect"]["scene"] for cue in kept["cues"] if cue["effect"]}
         return {scene["id"]: show_control.unpack_levels(store.get(scene["levels"], {})) for scene in kept["scenes"] if scene["id"] in used}
 
     def _rig_slots(self, mvr_path):
@@ -6134,7 +6300,7 @@ class Launcher(stage.Stage, presentation.Presentation):
         for scene in kept["scenes"]:
             packed = store.get(scene["levels"], {})
             scenes.append({"id": scene["id"], "name": scene["name"], "from": scene["from"], "universes": len(packed),
-                           "trouble": "" if packed else "its levels are missing", "used": [cue["number"] for cue in kept["cues"] if cue["scene"] == scene["id"]]})
+                           "trouble": "" if packed else "its levels are missing", "used": [cue["number"] for cue in kept["cues"] if scene["id"] in (cue["scene"], (cue["effect"] or {}).get("scene"))]})
         recordings = [{"name": row["name"], "seconds": row["seconds"]} for row in self.recordings() if not row.get("error") and row.get("frames")]
         return {"name": name, "scenes": scenes, "cues": kept["cues"], "loop": kept["loop"], "schedule": kept["schedule"], "recordings": recordings,
                 "timeline": dict(kept["timeline"], **self._timeline_facts(kept)), "views": self.stored_views(name),
@@ -6220,7 +6386,7 @@ class Launcher(stage.Stage, presentation.Presentation):
     def remove_scene(self, name, ident):
         def change(path, kept):
             scene = self._entry(kept["scenes"], ident, "scene")
-            used = [f"{cue['number']:g}" for cue in kept["cues"] if cue["scene"] == ident]
+            used = [f"{cue['number']:g}" for cue in kept["cues"] if ident in (cue["scene"], (cue["effect"] or {}).get("scene"))]
             if used:
                 raise Problem(f"{scene['name']} is used by cue{'' if len(used) == 1 else 's'} {', '.join(used)}: remove {'it' if len(used) == 1 else 'them'} or choose another scene there first.")
             kept["scenes"].remove(scene)
@@ -6229,7 +6395,7 @@ class Launcher(stage.Stage, presentation.Presentation):
     def add_cue(self, name, fields):
         """Adds a cue for a scene, after the last one unless it has a number of its own."""
         def change(path, kept):
-            if not isinstance(fields, dict) or set(fields) - {"scene", "number", "name", "fade", "follow"}:
+            if not isinstance(fields, dict) or set(fields) - {"scene", "number", "name", "fade", "follow", "effect"}:
                 raise Problem("A cue has a number, a name, a scene, a fade and what it waits for.")
             if len(kept["cues"]) >= show_control.MOST_CUES:
                 raise Problem(f"A show can have up to {show_control.MOST_CUES} cues.")
@@ -6249,7 +6415,7 @@ class Launcher(stage.Stage, presentation.Presentation):
     def set_cue(self, name, ident, changes):
         def change(path, kept):
             cue = self._entry(kept["cues"], ident, "cue")
-            if not isinstance(changes, dict) or not changes or set(changes) - {"scene", "number", "name", "fade", "follow"}:
+            if not isinstance(changes, dict) or not changes or set(changes) - {"scene", "number", "name", "fade", "follow", "effect"}:
                 raise Problem("A cue has a number, a name, a scene, a fade and what it waits for.")
             now = show_control.check_cue(dict(cue, **changes), {scene["id"] for scene in kept["scenes"]})
             self._number_is_free(kept, now["number"], ident)
@@ -6365,13 +6531,30 @@ class Launcher(stage.Stage, presentation.Presentation):
                     self.visualizer("view", str(view))
                 except Problem:
                     pass    # it is closing
-        run["player"] = show_control.Player(engine, self._visualizer_address(), ended, tell)
+        run["player"] = show_control.Player(engine, self._visualizer_address(), ended, tell, self._films_keep_to if plays_timeline else None)
         self._cue_run = run
         self._settle_hold()
         run["player"].start()
         return run
 
     # --------------------------------------------------------------------------------- the timeline
+
+    def _films_keep_to(self, runs):
+        """Writes down how the timeline runs (Timeline.clock()), or None when it is over, for a visualizer that is
+        open or comes to be: the films on its screens stand where the timeline stands. By the clock of this computer,
+        which both know."""
+        if runs is None:
+            clock = {"follow": False}
+        else:
+            playing, at, since, length = runs
+            clock = {"follow": True, "playing": playing, "at": round(at, 4), "until": length,
+                     "epoch": round(time.time() + ((since - time.monotonic()) if playing else 0.0), 4)}
+        try:
+            with open(self._film_clock_path + ".part", "w", encoding="utf-8") as handle:
+                json.dump(clock, handle)
+            os.replace(self._film_clock_path + ".part", self._film_clock_path)
+        except OSError:
+            pass    # the films then run by themselves
 
     SOUNDS_KEPT = 8    # converted sounds kept in library/sounds/, the longest unused let go first
 
@@ -6455,7 +6638,7 @@ class Launcher(stage.Stage, presentation.Presentation):
     def add_mark(self, name, fields):
         """Puts a cue ({"at", "cue"}) or a stored view ({"at", "view"}) on the timeline."""
         def change(path, kept):
-            if not isinstance(fields, dict) or set(fields) - {"at", "cue", "view"}:
+            if not isinstance(fields, dict) or set(fields) - {"at", "cue", "view", "glide"}:
                 raise Problem("A mark has a time and brings in a cue or a view.")
             if len(kept["timeline"]["marks"]) >= timeline.MOST_MARKS:
                 raise Problem(f"A timeline can have up to {timeline.MOST_MARKS} marks.")
@@ -6467,7 +6650,7 @@ class Launcher(stage.Stage, presentation.Presentation):
     def set_mark(self, name, ident, changes):
         def change(path, kept):
             mark = self._entry(kept["timeline"]["marks"], ident, "mark")
-            if not isinstance(changes, dict) or not changes or set(changes) - {"at", "cue", "view"}:
+            if not isinstance(changes, dict) or not changes or set(changes) - {"at", "cue", "view", "glide"}:
                 raise Problem("A mark has a time and brings in a cue or a view.")
             now = dict({"at": mark["at"]} if {"cue", "view"} & set(changes) else mark, **changes)
             now = timeline.check_mark(now, {cue["id"] for cue in kept["cues"]})
@@ -6681,7 +6864,7 @@ class Launcher(stage.Stage, presentation.Presentation):
 
     def reveal(self, what):
         folder = {"shows": self.shows_dir, "fixtures": self.fixtures_dir, "logs": self.logs_dir, "exports": self.exports_dir,
-                  "pictures": self.pictures_dir, "recordings": self.recordings_dir, "videos": self.videos_dir, "models": self.models_dir}.get(what)
+                  "pictures": self.pictures_dir, "recordings": self.recordings_dir, "videos": self.videos_dir, "models": self.models_dir, "gobos": self.gobos_dir}.get(what)
         if folder:
             os.makedirs(folder, exist_ok=True)    # exports and pictures only exist once something was saved
         if not folder:
@@ -6769,7 +6952,22 @@ def likeness(wanted, offered):
 
 # What a screen can show, and the files the visualizer can put on one: pictures through the
 # engine's image readers, films through the system's own player (H.264, HEVC and ProRes on a Mac).
-SCREEN_SOURCES = ("pattern", "picture", "film", "ndi", "citp", "pixels", "off")
+SCREEN_SOURCES = ("pattern", "picture", "film", "ndi", "citp", "view", "pixels", "off")
+CAMERA_LENS = 30    # degrees across the picture, unless said: a long lens from the back of the house
+
+
+def camera_view(value):
+    """What a camera on the stage sees, as the visualizer reads it (ULvScreenFeeds::ReadView): the number
+    of the stored view it stands at and how wide its lens sees, "5@20". View 1 where nothing is said."""
+    number, _, lens = str(value).strip().partition("@")
+    number, lens = number.strip() or "1", lens.strip().replace(",", ".") or str(CAMERA_LENS)
+    if not re.fullmatch(r"[1-9]", number):
+        raise Problem("A camera stands at one of the show's stored views, 1 to 9.")
+    if not re.fullmatch(r"\d{1,3}(\.\d{1,3})?", lens) or not 1 <= float(lens) <= 120:
+        raise Problem("A camera's lens sees from 1° to 120° wide.")
+    return f"{number}@{float(lens):g}"
+
+
 PIXEL_WIRINGS = ("rows", "snake", "columns", "snake-columns")
 MAX_SPLIT = 16    # a screen is split into at most this many sections each way
 
@@ -6818,7 +7016,7 @@ SCREEN_DEFAULTS = {"name": "Screen", "width": 4000.0, "height": 2250.0, "x": 0.0
 # 16 by 9 upstage at 1.5 : 1 with 10,000 lumens. Its place is its lens's, in the rig file's
 # millimetres; turned anticlockwise as seen from above (as a screen is), tilted up, and rolled about
 # the lens clockwise as seen from behind it (90 for a picture standing upright).
-PROJECTOR_SOURCES = ("pattern", "picture", "film", "ndi", "citp", "off")
+PROJECTOR_SOURCES = ("pattern", "picture", "film", "ndi", "citp", "view", "off")
 PROJECTOR_DEFAULTS = {"name": "Projector", "x": 0.0, "y": -10000.0, "z": 3000.0, "turn": 0.0, "tilt": 0.0, "roll": 0.0, "throw": 1.5, "aspect": round(16 / 9, 6),
                       "shift_x": 0.0, "shift_y": 0.0, "lumens": 10000.0, "source": "pattern", "value": ""}
 
@@ -6912,7 +7110,7 @@ STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js",
 UNDOABLE = {
     "/api/edits/discard": "Discard Edits", "/api/show/add": "Add Fixtures", "/api/show/set": "Edit Fixtures",
     "/api/types/remove": "Remove Fixture Type", "/api/types/set": "Replace Fixture Type", "/api/types/clear": "Revert Fixture Type",
-    "/api/types/moves": "Fixture Type Movement", "/api/types/curve": "Dimmer Curve", "/api/types/pixels": "Pixel Order", "/api/types/share": "Replace Fixture Type", "/api/types/all": "Auto-Match Fixture Types",
+    "/api/types/moves": "Fixture Type Movement", "/api/types/curve": "Dimmer Curve", "/api/types/pixels": "Pixel Order", "/api/types/gobo": "Custom Gobo", "/api/types/share": "Replace Fixture Type", "/api/types/all": "Auto-Match Fixture Types",
     "/api/builder/build": "Build Fixture Type",
     "/api/control/add": "Add Control", "/api/control/set": "Edit Control", "/api/control/remove": "Remove Control", "/api/control/move": "Move Control",
     "/api/rule/add": "Add Rule", "/api/rule/set": "Edit Rule", "/api/rule/remove": "Remove Rule",
@@ -7006,7 +7204,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return True
 
     def _token_ok(self):
-        return hmac.compare_digest(self.headers.get("X-Launcher-Token", ""), self.server.token)
+        return hmac.compare_digest(self.headers.get("X-Launcher-Token", "").encode("utf-8", "replace"), self.server.token.encode("utf-8"))
 
     def _json_body(self):
         length = self._length()
@@ -7107,6 +7305,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return launcher.fixture_thumbnail(query.get("file", [""])[0])
             if path == "/api/builder":
                 return launcher.builder(query.get("name", [""])[0], query.get("type", [""])[0], query.get("file", [""])[0])
+            if path == "/api/types/gobos":
+                return launcher.type_gobos(query.get("name", [""])[0], query.get("type", [""])[0])
             if path == "/api/types/find":
                 return launcher.share_for_type(query.get("name", [""])[0], query.get("type", [""])[0])
             if path == "/api/show/control":
@@ -7206,6 +7406,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return launcher.update_show(body.get("name"), body.get("newer"))
         if path == "/api/shows/rename":
             return launcher.rename_show(body.get("name"), body.get("new_name"))
+        if path == "/api/shows/new":
+            return launcher.new_show(body.get("name") or "")
         if path == "/api/shows/duplicate":
             return launcher.duplicate_show(body.get("name"))
         if path == "/api/shows/remove":
@@ -7220,6 +7422,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return launcher.reveal_show(body.get("name"))
         if path == "/api/fixtures/update":
             return launcher.update_fixture(body.get("file"))
+        if path == "/api/builder/ranges":
+            return launcher.builder_ranges(body.get("key"), body.get("text", ""), body.get("colors"), body.get("gobos", 0))
         if path == "/api/builder/template":
             return launcher.builder_template(body.get("template"), body.get("spec"), body.get("keep_modes"))
         if path in ("/api/control/add", "/api/rule/add"):
@@ -7249,6 +7453,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return launcher.set_type_curve(body.get("name"), body.get("type"), body.get("curve"))
         if path == "/api/types/pixels":
             return launcher.set_type_pixels(body.get("name"), body.get("type"), body.get("invert") or [], body.get("swap") or [])
+        if path == "/api/types/gobo":
+            return launcher.set_type_gobo(body.get("name"), body.get("type"), body.get("wheel"), body.get("slot"), body.get("file") or "", body.get("source") or "", body.get("dark", False))
+        if path == "/api/gobo/choose":
+            return launcher.choose_file("gobo")
         if path == "/api/types/moves":
             return launcher.set_type_moves(body.get("name"), body.get("type"), body.get("invert_pan", False), body.get("invert_tilt", False),
                                            body.get("pan_offset", 0.0), body.get("tilt_offset", 0.0))
@@ -7298,6 +7506,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return launcher.stage_program(body.get("name"), body.get("levels"), body.get("asked"), body.get("start"), bool(body.get("bare")))
         if path == "/api/stage/shapes":
             return launcher.stage_shapes(body.get("name"), body.get("keys"))
+        if path == "/api/stage/view":
+            return launcher.stage_view(body.get("name"), body.get("number"), body.get("eye"), body.get("way"))
         if path == "/api/stage/move":
             return launcher.stage_move(body.get("name"), body.get("moves"))
         if path == "/api/stage/remove":

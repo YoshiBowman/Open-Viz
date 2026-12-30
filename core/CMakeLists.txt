@@ -33,6 +33,7 @@ set(VIZCORE_THIRD_PARTY_DEFINITIONS
 
 add_library(vizcore STATIC
     src/archive.cpp
+    src/camera_path.cpp
     src/dmx_recording.cpp
     src/evaluate.cpp
     src/fixture_state.cpp
@@ -59,19 +60,26 @@ add_library(vizcore STATIC
 target_include_directories(vizcore PUBLIC include PRIVATE src third_party/pugixml third_party/miniz)
 target_compile_definitions(vizcore PRIVATE ${VIZCORE_THIRD_PARTY_DEFINITIONS})
 
+# A warning stops the build of the development copy, which has the tests, and nobody else's: on another
+# computer, with a compiler never tried here, it is no reason to leave someone without Openviz.
+set(VIZCORE_STOP_AT_WARNINGS OFF)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/main.cpp")
+    set(VIZCORE_STOP_AT_WARNINGS ON)
+endif()
 if(MSVC)
     # Visual Studio calls the standard C file functions unsafe and, with warnings as errors, would stop there.
     add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
-    set(VIZCORE_WARNINGS /W4 /WX)
+    add_compile_options(/utf-8)
+    set(VIZCORE_WARNINGS /W4 $<$<BOOL:${VIZCORE_STOP_AT_WARNINGS}>:/WX>)
     set(VIZCORE_NO_EXCEPTIONS /EHs-c- /GR- /D_HAS_EXCEPTIONS=0)
 else()
-    set(VIZCORE_WARNINGS -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror)
+    set(VIZCORE_WARNINGS -Wall -Wextra -Wpedantic -Wshadow -Wconversion $<$<BOOL:${VIZCORE_STOP_AT_WARNINGS}>:-Werror>)
     set(VIZCORE_NO_EXCEPTIONS -fno-exceptions -fno-rtti)
 endif()
 target_compile_options(vizcore PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${VIZCORE_NO_EXCEPTIONS}>)
-# Warnings as errors for our own sources only.
+# All of this for our own sources only.
 set_source_files_properties(
-    src/archive.cpp src/dmx_recording.cpp src/evaluate.cpp src/fixture_state.cpp src/gdtf.cpp src/image.cpp src/json.cpp src/laser.cpp src/mesh.cpp src/model_formats.cpp src/movie.cpp src/mvr.cpp src/mvr_export.cpp src/pieces.cpp src/programmer.cpp src/psn.cpp src/rig.cpp src/screens.cpp src/show_edits.cpp src/stage.cpp src/text.cpp src/types.cpp
+    src/archive.cpp src/camera_path.cpp src/dmx_recording.cpp src/evaluate.cpp src/fixture_state.cpp src/gdtf.cpp src/image.cpp src/json.cpp src/laser.cpp src/mesh.cpp src/model_formats.cpp src/movie.cpp src/mvr.cpp src/mvr_export.cpp src/pieces.cpp src/programmer.cpp src/psn.cpp src/rig.cpp src/screens.cpp src/show_edits.cpp src/stage.cpp src/text.cpp src/types.cpp
     PROPERTIES COMPILE_OPTIONS "${VIZCORE_WARNINGS}")
 
 if(VIZCORE_BUILD_TOOLS)
@@ -90,6 +98,7 @@ if(VIZCORE_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/main.cpp")
     add_executable(vizcore_tests
         tests/main.cpp
         tests/test_archive.cpp
+        tests/test_camera_path.cpp
         tests/test_dmx_value.cpp
         tests/test_evaluate.cpp
         tests/test_files.cpp

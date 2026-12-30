@@ -243,6 +243,8 @@ bool ULvScreenFeeds::TakePacket(const uint8* Data, int32 Size)
 void ULvScreenFeeds::Tick(float DeltaTime)
 {
 	Super::Tick(DeltaTime);
+	StepCameras(DeltaTime);
+	KeepFilmsToClock();
 	uint8 Buffer[16384];
 	uint32 Pending = 0;
 	for (int32 Datagrams = 0; Socket && Datagrams < 4000 && Socket->HasPendingData(Pending); ++Datagrams)

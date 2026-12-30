@@ -198,6 +198,33 @@ void TypeSwaps::set_pixel_order(std::string_view gdtf_spec, PixelOrder order) {
     if (swap.corrects()) swaps.push_back(std::move(swap));
 }
 
+void TypeSwaps::set_gobo(std::string_view gdtf_spec, GoboSwap gobo) {
+    const std::string key = type_key(gdtf_spec);
+    if (key.empty() || gobo.wheel.empty() || gobo.slot < 1) return;
+    auto put = [&gobo](std::vector<GoboSwap>& gobos) {
+        gobos.erase(std::remove_if(gobos.begin(), gobos.end(), [&](const GoboSwap& have) { return have.slot == gobo.slot && have.wheel == gobo.wheel; }), gobos.end());
+        if (!gobo.file.empty()) gobos.push_back(gobo);
+    };
+    for (size_t index = 0; index < swaps.size(); ++index) {
+        TypeSwap& have = swaps[index];
+        if (type_key(have.type) != key) continue;
+        put(have.gobos);
+        if (!have.stands_in() && !have.corrects()) swaps.erase(swaps.begin() + static_cast<std::ptrdiff_t>(index));
+        return;
+    }
+    TypeSwap swap;
+    swap.type = std::string(gdtf_spec);
+    put(swap.gobos);
+    if (swap.corrects()) swaps.push_back(std::move(swap));
+}
+
+std::string gobos_folder(const std::string& fixture_library) {
+    std::string folder = fixture_library;
+    while (!folder.empty() && (folder.back() == '/' || folder.back() == '\\')) folder.pop_back();
+    const size_t cut = folder.find_last_of("/\\");
+    return (cut == std::string::npos ? std::string(".") : folder.substr(0, cut)) + "/gobos";
+}
+
 void TypeSwaps::set(TypeSwap swap) {
     const std::string key = type_key(swap.type);
     for (TypeSwap& have : swaps) {
@@ -243,6 +270,15 @@ TypeSwaps parse_type_swaps(std::string_view xml) {
         parse_dimmer_curve(text::trim(node.attribute("DimmerCurve").value()), swap.dimmer);    // one not known: as the file has it
         swap.pixels.inverted = parse_pixel_list(node.attribute("PixelInvert").value());
         swap.pixels.swapped = parse_pixel_list(node.attribute("PixelSwap").value());
+        for (pugi::xml_node node_ : node.children("Gobo")) {
+            GoboSwap gobo;
+            gobo.wheel = node_.attribute("Wheel").value();
+            gobo.slot = node_.attribute("Slot").as_int();
+            gobo.file = node_.attribute("File").value();
+            const bool plain = !gobo.file.empty() && gobo.file.find('/') == std::string::npos && gobo.file.find('\\') == std::string::npos && gobo.file[0] != '.';    // nothing outside the gobos folder is opened
+            const bool again = std::any_of(swap.gobos.begin(), swap.gobos.end(), [&](const GoboSwap& have) { return have.slot == gobo.slot && have.wheel == gobo.wheel; });
+            if (plain && !gobo.wheel.empty() && gobo.slot >= 1 && gobo.slot <= 255 && !again) swap.gobos.push_back(std::move(gobo));
+        }
         if (!swap.stands_in() && !swap.corrects()) continue;
         result.swaps.push_back(std::move(swap));
     }
@@ -270,12 +306,13 @@ std::string write_type_swaps(const TypeSwaps& swaps) {
         if (swap.dimmer != DimmerCurve::Linear) out += std::string(" DimmerCurve=\"") + dimmer_curve_name(swap.dimmer) + "\"";
         if (!swap.pixels.inverted.empty()) out += " PixelInvert=\"" + xml_escaped(pixel_list(swap.pixels.inverted)) + "\"";
         if (!swap.pixels.swapped.empty()) out += " PixelSwap=\"" + xml_escaped(pixel_list(swap.pixels.swapped)) + "\"";
-        if (swap.modes.empty() || !swap.stands_in()) {
+        if ((swap.modes.empty() || !swap.stands_in()) && swap.gobos.empty()) {
             out += "/>\n";
             continue;
         }
         out += ">\n";
-        for (const auto& pair : swap.modes) out += "    <Mode From=\"" + xml_escaped(pair.first) + "\" To=\"" + xml_escaped(pair.second) + "\"/>\n";
+        for (const GoboSwap& gobo : swap.gobos) out += "    <Gobo Wheel=\"" + xml_escaped(gobo.wheel) + "\" Slot=\"" + std::to_string(gobo.slot) + "\" File=\"" + xml_escaped(gobo.file) + "\"/>\n";
+        if (swap.stands_in()) for (const auto& pair : swap.modes) out += "    <Mode From=\"" + xml_escaped(pair.first) + "\" To=\"" + xml_escaped(pair.second) + "\"/>\n";
         out += "  </Type>\n";
     }
     return out + "</TypeSwaps>\n";
@@ -541,6 +578,7 @@ std::vector<RigFixture> merge_rig(const MvrScene& scene, const ShowEdits& edits,
             fixture.tilt_offset = entry->tilt_offset;
             fixture.dimmer = entry->dimmer;
             if (!fixture.own_pixels) fixture.pixels = entry->pixels;
+            fixture.gobos = entry->gobos;
         }
         rig.push_back(std::move(fixture));
     }
@@ -569,6 +607,7 @@ std::vector<RigFixture> merge_rig(const MvrScene& scene, const ShowEdits& edits,
             fixture.tilt_offset = correction->tilt_offset;
             fixture.dimmer = correction->dimmer;
             fixture.pixels = correction->pixels;
+            fixture.gobos = correction->gobos;
         }
         if (entry.pixels) {
             fixture.pixels = *entry.pixels;

@@ -216,8 +216,17 @@ int summarize(const std::string& path) {
             if (swap.stands_in()) std::printf("standin\t%s\t%s\n", field(swap.type).c_str(), field(swap.file).c_str());
         }
         // Fixtures the file gives no place, and that have not been given one since: they stand in one spot and are left dark.
-        size_t unplaced = 0;
-        for (const RigFixture& fixture : merge_rig(result.scene, read_edits(path), swaps)) unplaced += !fixture.removed && !fixture.placed ? 1 : 0;
+        size_t unplaced = 0, on_stage = 0;
+        std::set<std::string> kinds;
+        int highest = 0;
+        for (const RigFixture& fixture : merge_rig(result.scene, read_edits(path), swaps)) {
+            if (fixture.removed) continue;
+            unplaced += fixture.placed ? 0 : 1;
+            ++on_stage;
+            if (!fixture.gdtf.empty()) kinds.insert(fixture.gdtf);
+            highest = std::max(highest, fixture.universe);
+        }
+        std::printf("rig\t%zu\t%zu\t%d\n", on_stage, kinds.size(), highest);    // the show as edited: fixtures, their types, the last universe
         std::printf("unplaced\t%zu\n", unplaced);
         std::printf("without_type\t%zu\n", without_type);
         std::printf("unpatched\t%zu\n", unpatched);
@@ -490,7 +499,7 @@ int channels_of(const std::string& path, const std::string& library_dir) {
                     std::vector<uint8_t> frame = evaluator.default_frame(number);
                     std::vector<uint8_t> dark = frame;
                     if (number == 1) {
-                        model.set_dimmers(frame, 1.0);
+                        model.set_full(frame);
                         model.set_dark(dark);
                     }
                     one.home = hex(dark);
@@ -522,6 +531,7 @@ int channels_of(const std::string& path, const std::string& library_dir) {
             first = false;
             if (universe <= 0 || one.home.empty()) continue;
             std::printf("frame\t%s\t%d\t%d\t%s\t%s\n", field(fixture.uuid).c_str(), universe, address, one.home.c_str(), one.full.c_str());
+            if (fixture.placed) std::printf("place\t%s\t%.0f\t%.0f\n", field(fixture.uuid).c_str(), fixture.world.o[0], fixture.world.o[1]);    // for effects that run across the rig
             if (!one.fades.empty()) std::printf("fades\t%s\t%d\t%d\t%s\n", field(fixture.uuid).c_str(), universe, address, one.fades.c_str());
         }
     }
@@ -1257,6 +1267,8 @@ int program(const std::string& path, const std::string& library_dir) {
             else if (good && key == "pan") one.wish.pan = numbers[0];
             else if (good && key == "tilt") one.wish.tilt = numbers[0];
             else if (good && key == "gobo") one.wish.gobo = static_cast<int>(numbers[0]);
+            else if (good && key == "prism") one.wish.prism = static_cast<int>(numbers[0]);
+            else if (good && key == "goboturn") one.wish.gobo_degrees = numbers[0];
             else if (good && key == "frost") one.wish.frost = numbers[0];
             else if (good && key == "iris") one.wish.iris = numbers[0];
             else {
@@ -1899,7 +1911,8 @@ int wheels_of(const Archive& gdtf, const char* label) {
 // r g b are the slot's colour in sRGB, 0 to 255 (- where the slot has none); <picture> is a PPM file
 // written into out_folder for a slot with a picture (its light as the beam has it: white passes,
 // black stops), at most 96 pixels across, or "-".
-int wheel_list(const std::string& path, const std::string& library_dir, const std::string& out_dir) {
+// With a type's spec as the rig file writes it, that type's alone.
+int wheel_list(const std::string& path, const std::string& library_dir, const std::string& out_dir, const std::string& only = "") {
     Archive archive;
     std::string error;
     if (!archive.open_file(path, error)) {
@@ -1916,11 +1929,13 @@ int wheel_list(const std::string& path, const std::string& library_dir, const st
         GdtfResult type;
         std::string spec;
         size_t count = 0;
+        std::vector<GoboSwap> gobos;    // the show's own glasses
     };
     std::map<std::string, std::unique_ptr<Loaded>> types;
     std::vector<std::string> order;
     for (const RigFixture& fixture : rig_of(result.scene, path, library_dir)) {
         if (fixture.removed) continue;
+        if (!only.empty() && (fixture.retyped || !same_type(fixture.stood_in_for.empty() ? fixture.gdtf : fixture.stood_in_for, only))) continue;    // retyped: its type is its own
         const std::string entry = fixture.from_library ? fixture.gdtf : find_gdtf_entry(archive, fixture.gdtf);
         if (entry.empty()) continue;
         const std::string key = (fixture.from_library ? "library|" : "") + entry;
@@ -1936,6 +1951,7 @@ int wheel_list(const std::string& path, const std::string& library_dir, const st
             }
             if (opened) loaded->type = load_gdtf(loaded->archive);
             loaded->spec = fixture.gdtf;
+            loaded->gobos = fixture.gobos;
             found = types.emplace(key, std::move(loaded)).first;
             order.push_back(key);
         }
@@ -1967,9 +1983,18 @@ int wheel_list(const std::string& path, const std::string& library_dir, const st
                     ColorRGB rgb = to_linear_srgb(slot.color);
                     colour = std::to_string(srgb(rgb.r)) + "\t" + std::to_string(srgb(rgb.g)) + "\t" + std::to_string(srgb(rgb.b));
                 }
-                std::string written = "-";
+                std::string written = "-", called = slot.name;
                 if (!slot.media_file.empty() && !out_dir.empty()) {
-                    const ImageResult picture = load_wheel_image(loaded.archive, slot);
+                    ImageResult picture = load_wheel_image(loaded.archive, slot);
+                    for (const GoboSwap& own : loaded.gobos) {
+                        if (own.wheel != wheel.name || own.slot != static_cast<int>(s) + 1) continue;
+                        std::ifstream glass = read_stream(gobos_folder(library_dir) + "/" + own.file);
+                        const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(glass)), std::istreambuf_iterator<char>());
+                        ImageResult ours = parse_png(bytes.data(), bytes.size());
+                        if (!ours.ok) continue;
+                        picture = std::move(ours);
+                        called = own.file.substr(0, own.file.find_last_of('.'));
+                    }
                     if (picture.ok && !picture.image.empty()) {
                         // What the slot lets through, scaled down to at most 96 pixels across, as a PPM: simple for anything to read.
                         const Image light = gobo_transmission(picture.image);
@@ -1993,11 +2018,49 @@ int wheel_list(const std::string& path, const std::string& library_dir, const st
                         }
                     }
                 }
-                std::printf("wslot\t%s\t%s\t%zu\t%s\t%s\t%s\n", field(loaded.spec).c_str(), field(wheel.name).c_str(), s + 1, field(slot.name).c_str(),
+                std::printf("wslot\t%s\t%s\t%zu\t%s\t%s\t%s\n", field(loaded.spec).c_str(), field(wheel.name).c_str(), s + 1, field(called).c_str(),
                             colour.c_str(), field(written).c_str());
             }
         }
     }
+    return 0;
+}
+
+// --make-gobo in.png out.png <0|1>: a picture made into a gobo (gobo_from_picture; 1: what is dark lets the light through).
+// Answers "gobo <share of light that gets through>".
+int make_gobo(const std::string& in, const std::string& out, bool dark_passes) {
+    std::ifstream source = read_stream(in);
+    const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(source)), std::istreambuf_iterator<char>());
+    const ImageResult picture = parse_png(bytes.data(), bytes.size());
+    if (!picture.ok || picture.image.empty()) {
+        std::printf("error\tit is not a PNG picture Openviz can read\n");
+        return 1;
+    }
+    const Image gobo = gobo_from_picture(picture.image, dark_passes);
+    const std::vector<uint8_t> file = encode_png(gobo);
+    std::ofstream to = write_stream(out);
+    if (file.empty() || !to.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size())).good()) {
+        std::printf(file.empty() ? "error\tthere is nothing in that picture\n" : "error\tthe gobo cannot be written\n");
+        return 1;
+    }
+    std::printf("gobo\t%.4f\n", mean_transmission(gobo_transmission(gobo)));
+    return 0;
+}
+
+// --gobo rig.mvr <spec> <wheel> <slot> [file]: the show's own glass in a type's wheel (a file of the gobos folder), or out again without one.
+int set_gobo(const std::string& path, const std::string& spec, const std::string& wheel, const std::string& slot, const std::string& file) {
+    long long number = 0;
+    if (!whole_number(slot, number) || number < 1 || number > 255 || wheel.empty() || file.find_first_of("/\\") != std::string::npos) {
+        std::printf("error\tthat is no slot of a wheel\n");
+        return 1;
+    }
+    TypeSwaps swaps = read_swaps(path);
+    swaps.set_gobo(spec, {wheel, static_cast<int>(number), file});
+    if (!write_swaps(path, swaps)) {
+        std::printf("error\tit could not be written beside the show\n");
+        return 1;
+    }
+    std::printf("gobo\t%s\t%s\t%lld\t%s\n", field(spec).c_str(), field(wheel).c_str(), number, field(file).c_str());
     return 0;
 }
 
@@ -2196,13 +2259,26 @@ int types_of(const std::string& path, const std::string& library_dir) {
         }
         ++used[fixture.gdtf_spec][fixture.gdtf_mode];
     }
+    // And the types of fixtures added to the show, out of the fixture library: a show begun from nothing has no others.
+    std::set<std::string> from_library;
+    for (const AddedFixture& fixture : edits.added) {
+        if (fixture.gdtf.empty()) continue;
+        const auto known = std::find_if(order.begin(), order.end(), [&](const std::string& spec) { return same_type(spec, fixture.gdtf); });
+        const std::string spec = known == order.end() ? fixture.gdtf : *known;
+        if (known == order.end()) {
+            order.push_back(spec);
+            from_library.insert(spec);
+        }
+        ++used[spec][fixture.mode];
+    }
     std::sort(order.begin(), order.end());
     for (const std::string& spec : order) {
         GdtfResult type;
         std::vector<uint8_t> bytes;
         Archive inner;
         const std::string entry = find_gdtf_entry(archive, spec);
-        if (!entry.empty() && archive.read(entry, bytes) && inner.open_memory(std::move(bytes), error)) type = load_gdtf(inner);
+        if (from_library.count(spec)) type = library_type(library_dir, spec);
+        else if (!entry.empty() && archive.read(entry, bytes) && inner.open_memory(std::move(bytes), error)) type = load_gdtf(inner);
         const TypeSwap* swap = swaps.stand_in(spec);
         const TypeSwap* reading = swaps.find(spec);
         GdtfResult stand_in;
@@ -2249,10 +2325,18 @@ int types_of(const std::string& path, const std::string& library_dir) {
         }
         std::printf("type\t%s\t%zu\t%d\t%s\t%s\n", field(spec).c_str(), fixtures, little ? 1 : 0, swap ? field(swap->file).c_str() : "",
                     !swap ? "" : stand_in.ok ? "ok" : "missing");
+        if (from_library.count(spec)) std::printf("library\t%s\n", field(spec).c_str());    // no fixture of the rig file's has it: only ones added here
         std::fputs(lines.c_str(), stdout);
         if (taken_out.count(spec)) std::printf("removed\t%s\t%zu\n", field(spec).c_str(), taken_out[spec]);
         std::printf("moves\t%s\t%d\t%d\t%.6g\t%.6g\t%d\t%d\n", field(spec).c_str(), reading && reading->invert_pan ? 1 : 0, reading && reading->invert_tilt ? 1 : 0,
                     reading ? reading->pan_offset : 0.0, reading ? reading->tilt_offset : 0.0, has_pan ? 1 : 0, has_tilt ? 1 : 0);
+        for (const GoboSwap& gobo : reading ? reading->gobos : std::vector<GoboSwap>()) std::printf("gobo\t%s\t%s\t%d\t%s\n", field(spec).c_str(), field(gobo.wheel).c_str(), gobo.slot, field(gobo.file).c_str());
+        size_t glasses = 0;    // pictures in its gobo wheels: what a glass of the show's own can take the place of
+        for (const Wheel& wheel : (swap && stand_in.ok ? stand_in : type).fixture.wheels) {
+            const bool prism = std::any_of(wheel.slots.begin(), wheel.slots.end(), [](const WheelSlot& slot) { return !slot.facets.empty(); });
+            for (const WheelSlot& slot : wheel.slots) glasses += prism || slot.media_file.empty() ? 0 : 1;
+        }
+        std::printf("glasses\t%s\t%zu\n", field(spec).c_str(), glasses);
         std::printf("curve\t%s\t%s\n", field(spec).c_str(), dimmer_curve_name(reading ? reading->dimmer : DimmerCurve::Linear));
         if (!pixel_rows.empty()) std::printf("pixels\t%s\t%s\t%s\n", field(spec).c_str(), field(pixel_list(pixel_rows)).c_str(), field(pixel_list(pixel_kinds)).c_str());
         if (!pixel_rows.empty() || (reading && !reading->pixels.empty())) {
@@ -2361,6 +2445,7 @@ int correct(const std::string& path, const std::string& spec, const std::string&
     }
     bool known = false;
     for (const MvrFixture& fixture : result.scene.fixtures) known = known || same_type(fixture.gdtf_spec, spec);
+    for (const AddedFixture& fixture : read_edits(path).added) known = known || same_type(fixture.gdtf, spec);
     if (!known) {
         std::printf("error\tthe show has no fixture type %s\n", field(spec).c_str());
         return 1;
@@ -2401,6 +2486,7 @@ int set_curve(const std::string& path, const std::string& spec, const std::strin
     }
     bool known = false;
     for (const MvrFixture& fixture : result.scene.fixtures) known = known || same_type(fixture.gdtf_spec, spec);
+    for (const AddedFixture& fixture : read_edits(path).added) known = known || same_type(fixture.gdtf, spec);
     if (!known) {
         std::printf("error\tthe show has no fixture type %s\n", field(spec).c_str());
         return 1;
@@ -2431,6 +2517,7 @@ int set_pixel_order(const std::string& path, const std::string& spec, const std:
     }
     bool known = false;
     for (const MvrFixture& fixture : result.scene.fixtures) known = known || same_type(fixture.gdtf_spec, spec);
+    for (const AddedFixture& fixture : read_edits(path).added) known = known || same_type(fixture.gdtf, spec);
     if (!known) {
         std::printf("error\tthe show has no fixture type %s\n", field(spec).c_str());
         return 1;
@@ -3161,6 +3248,13 @@ int state_of(const std::string& path, const std::string& mode_name, const std::v
         // How the first gobo and the first prism stand and turn: degrees, degrees a second, and the gobo's shake.
         std::printf("gate\t%s\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\n", field(model.geometry()[static_cast<size_t>(beam.geometry)].name).c_str(), gobo.degrees,
                     gobo.degrees_per_second, gobo.shake_hz, prism.degrees, prism.degrees_per_second);
+        // The framing blades that are in, top, right, bottom, left: how far, the other end where it has one, and how turned; then all four together.
+        for (int blade = 0; blade < 4; ++blade) {
+            const BladeState& one = beam.blades[blade];
+            if (one.present && (one.a > 0.0 || (one.two_ends && one.b > 0.0))) {
+                std::printf("blade\t%s\t%d\t%.4f\t%.4f\t%.3f\t%.3f\n", field(model.geometry()[static_cast<size_t>(beam.geometry)].name).c_str(), blade + 1, one.a, one.two_ends ? one.b : one.a, one.degrees, beam.shaper_degrees);
+            }
+        }
         if (const auto& laser = model.geometry()[static_cast<size_t>(beam.geometry)].geometry->laser) {
             // laser <part> <watts> <pattern> <half across> <half up> <x> <y> <turned> <turning> <beams> <speed> <colour effect> <drawn> <strokes>
             const viz::LaserLook look = viz::laser_look(beam, *laser, 0.0, 0.0, 0.0);
@@ -3183,7 +3277,9 @@ int state_of(const std::string& path, const std::string& mode_name, const std::v
 int main(int argc, char** argv) {
     if ((argc == 4 || argc == 5) && std::string(argv[1]) == "--export") return export_show(argv[2], argv[3], argc == 5 ? argv[4] : "");
     if (argc == 3 && std::string(argv[1]) == "--uses") return uses(argv[2]);
-    if (argc == 5 && std::string(argv[1]) == "--wheel-list") return wheel_list(argv[2], argv[3], argv[4]);
+    if ((argc == 5 || argc == 6) && std::string(argv[1]) == "--wheel-list") return wheel_list(argv[2], argv[3], argv[4], argc == 6 ? argv[5] : "");
+    if (argc == 5 && std::string(argv[1]) == "--make-gobo") return make_gobo(argv[2], argv[3], std::string(argv[4]) == "1");
+    if ((argc == 6 || argc == 7) && std::string(argv[1]) == "--gobo") return set_gobo(argv[2], argv[3], argv[4], argv[5], argc == 7 ? argv[6] : "");
     if ((argc == 4 || argc == 5) && std::string(argv[1]) == "--picture") return picture_to_ppm(argv[2], argv[3], argc == 5 ? std::atoi(argv[4]) : 600);
     if (argc >= 5 && std::string(argv[1]) == "--movie") return make_movie(argv[2], argv[3], std::vector<std::string>(argv + 4, argv + argc));
     if (argc == 5 && std::string(argv[1]) == "--panorama") {

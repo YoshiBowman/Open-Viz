@@ -48,6 +48,12 @@ VIZCORE_API ImageResult load_wheel_image(const Archive& gdtf, const WheelSlot& s
 // sRGB encoding), alpha is 255 throughout. The holder around the gobo comes out black.
 VIZCORE_API Image gobo_transmission(const Image& picture);
 
+// Makes a picture somebody has (a logo, a drawing) into a gobo as GDTF means one: 512 pixels square, the glass
+// a circle that fills it, nothing let through around it. A square picture fills the glass from edge to edge, any other lies whole
+// inside it; see-through margins are cut off first. What is bright lets the light through in its colour; with
+// `dark_passes` what is dark does, in white: for a dark logo on a light or see-through ground. Empty if there is nothing in it.
+VIZCORE_API Image gobo_from_picture(const Image& picture, bool dark_passes);
+
 // The share of a gobo's light that gets through, 0 to 1, averaged over the circle the beam
 // passes through and over the three colours, in linear light.
 VIZCORE_API double mean_transmission(const Image& transmission);
