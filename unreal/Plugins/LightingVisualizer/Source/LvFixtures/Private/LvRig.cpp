@@ -7,6 +7,7 @@
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
 #include "LvFixtureLibrary.h"
+#include "LvMirrors.h"
 #include "LvSceneryActor.h"
 #include "LvScreenActor.h"
 #include "HAL/FileManager.h"
@@ -59,6 +60,23 @@ namespace
 		for (const std::string& Uuid : Plan.Edits.removed)
 		{
 			OutReport.RemovedUuids.Add(LvToFString(Uuid));
+		}
+		for (const viz::ObjectEdit& Object : Plan.Edits.objects)
+		{
+			FLvObjectEdit& Known = OutReport.Objects.AddDefaulted_GetRef();
+			Known.Uuid = LvToFString(Object.uuid);
+			Known.bRemoved = Object.removed;
+			if (Object.world)
+			{
+				Known.bPlaced = true;
+				for (int32 Axis = 0; Axis < 3; ++Axis)
+				{
+					Known.Place[Axis] = Object.world->u[Axis];
+					Known.Place[3 + Axis] = Object.world->v[Axis];
+					Known.Place[6 + Axis] = Object.world->w[Axis];
+					Known.Place[9 + Axis] = Object.world->o[Axis];
+				}
+			}
 		}
 
 		// Fixture files of the library that stand in for types the rig file only has placeholders for
@@ -205,6 +223,8 @@ namespace
 		Fixture.TypeDimmerCurve = Curve;
 		bChanged = bChanged || Fixture.GetPixelOrder() != Wanted.pixels;
 		Fixture.SetPixelOrder(Wanted.pixels, Wanted.own_pixels);
+		bChanged = bChanged || Fixture.GetBarnDoors() != Wanted.barn_doors;
+		Fixture.SetBarnDoors(Wanted.barn_doors);
 		Fixture.bInvertPan = Wanted.own_invert_pan;
 		Fixture.bInvertTilt = Wanted.own_invert_tilt;
 		Fixture.bTypeInvertPan = bTypePan;
@@ -430,6 +450,11 @@ TArray<ALvSceneryActor*> LvRig::SpawnPieces(UWorld& World, const TArray<FLvPiece
 		Piece.color[1] = Setting.Colour.G;
 		Piece.color[2] = Setting.Colour.B;
 		Piece.picture = LvToStd(Setting.Picture);
+		Piece.fullness = Setting.Fullness;
+		Piece.legs = Setting.bLegs;
+		Piece.finish = LvToStd(Setting.Finish);
+		Piece.tilt = Setting.Tilt;
+		Piece.spin = Setting.Spin;
 		// One shape for every piece of this kind, size and colour; a model's file once for each way it is read.
 		UStaticMesh* Mesh = nullptr;
 		if (Setting.Kind == TEXT("model"))
@@ -443,7 +468,8 @@ TArray<ALvSceneryActor*> LvRig::SpawnPieces(UWorld& World, const TArray<FLvPiece
 		}
 		else
 		{
-			const FString Key = FString::Printf(TEXT("piece|%s|%.0f|%.0f|%.0f|%.3f|%.3f|%.3f|%s|%s"), *LvToFString(Piece.kind), Setting.Width, Setting.Depth, Setting.Height,
+			const FString Key = FString::Printf(TEXT("piece|%s|%.0f|%.0f|%.0f|%.2f|%d|%s|%.2f|%.3f|%.3f|%.3f|%s|%s"), *LvToFString(Piece.kind), Setting.Width, Setting.Depth, Setting.Height,
+				Setting.Fullness, Setting.bLegs ? 1 : 0, *Setting.Finish, Setting.Tilt,
 				Setting.Colour.R, Setting.Colour.G, Setting.Colour.B, *Setting.Picture,
 				Setting.Picture.IsEmpty() ? TEXT("") : *IFileManager::Get().GetTimeStamp(*Setting.Picture).ToString());
 			Mesh = Library->GetSceneryMesh(Key, [&Piece]()
@@ -484,6 +510,13 @@ TArray<ALvSceneryActor*> LvRig::SpawnPieces(UWorld& World, const TArray<FLvPiece
 		Component->SetupAttachment(Actor->GetRootComponent());
 		Component->RegisterComponent();
 		Actor->AddInstanceComponent(Component);
+		if (Setting.Kind == TEXT("mirror") || Setting.Kind == TEXT("ball"))
+		{
+			if (ULvMirrorSubsystem* Mirrors = World.GetSubsystem<ULvMirrorSubsystem>())
+			{
+				Mirrors->Add(Actor, Component, Piece);
+			}
+		}
 #if WITH_EDITOR
 		Actor->SetActorLabel(Actor->SceneryName, false);
 		Actor->SetFolderPath(FName(TEXT("Scenery/Added in Openviz")));
@@ -523,43 +556,39 @@ bool LvRig::HangOnFixture(AActor& Rider, const FString& ParentUuid, const FStrin
 	return false;
 }
 
-TArray<ALvSceneryActor*> LvRig::SpawnScenery(UWorld& World, const FString& MvrPath, FLvSceneryReport& OutReport)
+namespace
 {
-	TArray<ALvSceneryActor*> Scenery;
-	ULvFixtureLibrary* Library = ULvFixtureLibrary::Get();
-	viz::Archive Archive;
-	std::string ArchiveError;
-	if (!Library || !Archive.open_file(LvToStd(MvrPath), ArchiveError))
+	/** The show's edits beside a rig file; none if there are none or they cannot be read. */
+	viz::ShowEdits EditsOf(const FString& MvrPath)
 	{
-		return Scenery;
-	}
-	const viz::MvrResult Scene = viz::load_mvr(Archive);
-	if (!Scene.ok)
-	{
-		return Scenery;
+		FString Text;
+		return FFileHelper::LoadFileToString(Text, *LvRig::EditsPath(MvrPath)) ? viz::parse_show_edits(LvToStd(Text)).edits : viz::ShowEdits();
 	}
 
-	FActorSpawnParameters Spawn;
-	Spawn.ObjectFlags |= RF_Transient;
-	for (const viz::MvrObject& Described : Scene.scene.objects)
+	/** One thing of a rig file's scenery on stage, with its models; null if nothing of it can be drawn. */
+	ALvSceneryActor* BuildObject(UWorld& World, const FString& MvrPath, const viz::Archive& Archive, const viz::MvrScene& Scene, const viz::MvrObject& Described,
+		FLvSceneryReport& OutReport)
 	{
-		if (Described.geometry.empty())
+		ULvFixtureLibrary* Library = ULvFixtureLibrary::Get();
+		if (!Library || Described.geometry.empty())
 		{
 			++OutReport.WithoutShape;
-			continue;
+			return nullptr;
 		}
+		FActorSpawnParameters Spawn;
+		Spawn.ObjectFlags |= RF_Transient;
 		FTransform Placement = LvCoordinates::FromMvr(Described.world);
 		ALvSceneryActor* Actor = World.SpawnActor<ALvSceneryActor>(ALvSceneryActor::StaticClass(), Placement, Spawn);
 		if (!Actor)
 		{
-			continue;
+			return nullptr;
 		}
 		// Unlike a fixture, a piece of scenery may be drawn larger or smaller than its model.
 		Actor->SetActorScale3D(Placement.GetScale3D());
 		Actor->SceneryName = LvToFString(Described.name);
 		Actor->Kind = LvToFString(viz::to_string(Described.kind));
 		Actor->Layer = LvToFString(Described.layer);
-		Actor->Class = LvToFString(Scene.scene.class_name(Described.classing));
+		Actor->Class = LvToFString(Scene.class_name(Described.classing));
 
 		int32 Drawn = 0;
 		for (const viz::MvrGeometry& Piece : Described.geometry)
@@ -590,7 +619,7 @@ TArray<ALvSceneryActor*> LvRig::SpawnScenery(UWorld& World, const FString& MvrPa
 		{
 			Actor->Destroy();
 			++OutReport.WithoutShape;
-			continue;
+			return nullptr;
 		}
 #if WITH_EDITOR
 		const FString Label = Actor->SceneryName.IsEmpty() || Actor->SceneryName == TEXT("Geometry")
@@ -598,12 +627,122 @@ TArray<ALvSceneryActor*> LvRig::SpawnScenery(UWorld& World, const FString& MvrPa
 		Actor->SetActorLabel(Label, false);
 		Actor->SetFolderPath(FName(*(FString(TEXT("Scenery/")) + (Actor->Layer.IsEmpty() ? TEXT("Unnamed layer") : Actor->Layer))));
 #endif
-		Scenery.Add(Actor);
+		Actor->PutAt = Actor->GetActorTransform();
 		++OutReport.Objects;
 		// What the file hangs on a fixture that travels (a winch, a hoist, a turntable) rides along.
-		OutReport.Riding += HangOnFixture(*Actor, LvToFString(Described.parent_fixture), LvToFString(Described.child_position)) ? 1 : 0;
+		OutReport.Riding += LvRig::HangOnFixture(*Actor, LvToFString(Described.parent_fixture), LvToFString(Described.child_position)) ? 1 : 0;
+		return Actor;
 	}
+}
+
+TArray<ALvSceneryActor*> LvRig::SpawnScenery(UWorld& World, const FString& MvrPath, FLvSceneryReport& OutReport)
+{
+	TArray<ALvSceneryActor*> Scenery;
+	int32 Unused = 0;
+	ReconcileScenery(World, MvrPath, Scenery, OutReport, Unused);
 	return Scenery;
+}
+
+bool LvRig::ReconcileScenery(UWorld& World, const FString& MvrPath, TArray<ALvSceneryActor*>& Scenery, FLvSceneryReport& OutReport, int32& OutChanged)
+{
+	OutChanged = 0;
+	viz::Archive Archive;
+	std::string ArchiveError;
+	if (!Archive.open_file(LvToStd(MvrPath), ArchiveError))
+	{
+		return false;
+	}
+	viz::MvrResult Scene = viz::load_mvr(Archive);
+	if (!Scene.ok)
+	{
+		return false;
+	}
+	// Where the file has each, before the show's changes are laid over it.
+	TMap<FString, FTransform> Before;
+	const std::vector<bool> Changeable = viz::changeable_objects(Scene.scene);
+	for (size_t Index = 0; Index < Scene.scene.objects.size(); ++Index)
+	{
+		if (Changeable[Index])
+		{
+			Before.Add(LvToFString(Scene.scene.objects[Index].uuid).ToUpper(), LvCoordinates::FromMvr(Scene.scene.objects[Index].world));
+		}
+	}
+	viz::apply_object_edits(Scene.scene, EditsOf(MvrPath));
+
+	const bool bFirst = Scenery.Num() == 0;
+	TMap<FString, ALvSceneryActor*> Standing;
+	for (ALvSceneryActor* Piece : Scenery)
+	{
+		if (Piece && !Piece->SourceUuid.IsEmpty())
+		{
+			Standing.Add(Piece->SourceUuid, Piece);
+		}
+	}
+	for (const viz::MvrObject& Described : Scene.scene.objects)
+	{
+		const FString Uuid = LvToFString(Described.uuid).ToUpper();
+		const FTransform* Source = Before.Find(Uuid);
+		if (!bFirst && !Source)
+		{
+			continue;    // one that cannot be told from another cannot have been changed
+		}
+		ALvSceneryActor* Actor = nullptr;
+		if (Source && Standing.RemoveAndCopyValue(Uuid, Actor))
+		{
+			const FTransform Placement = LvCoordinates::FromMvr(Described.world);
+			if (!Actor->PutAt.Equals(Placement, 1e-4) || (!Actor->GetAttachParentActor() && !Actor->GetActorTransform().Equals(Placement, 1e-4)))
+			{
+				Actor->SetActorTransform(Placement);
+				Actor->PutAt = Actor->GetActorTransform();
+				++OutChanged;
+			}
+			continue;
+		}
+		if (!bFirst && Described.geometry.empty())
+		{
+			continue;
+		}
+		Actor = BuildObject(World, MvrPath, Archive, Scene.scene, Described, OutReport);
+		if (Actor)
+		{
+			if (Source)
+			{
+				Actor->SourceUuid = Uuid;
+				Actor->SourcePlace = *Source;
+			}
+			Scenery.Add(Actor);
+			OutChanged += bFirst ? 0 : 1;
+		}
+	}
+	// Whatever is left was taken out of the show.
+	for (const TPair<FString, ALvSceneryActor*>& Left : Standing)
+	{
+		Scenery.Remove(Left.Value);
+		Left.Value->Destroy();
+		++OutChanged;
+	}
+	return true;
+}
+
+FTransform LvRig::ProjectorPlace(const FLvProjectorSetting& Setting)
+{
+	// Millimetres to centimetres, Y mirrored (LvCoordinates). Throwing upstage is Unreal's -Y, a yaw
+	// of -90; turning anticlockwise as seen from above is a smaller yaw in Unreal's mirrored frame.
+	const FVector Lens(Setting.X / 10.0, -Setting.Y / 10.0, Setting.Z / 10.0);
+	const FRotator Facing(FMath::Clamp(Setting.Tilt, -90.0, 90.0), -90.0 - Setting.Turn, Setting.Roll);
+	return FTransform(Facing, Lens);
+}
+
+void LvRig::ProjectorFromPlace(const FTransform& Place, FLvProjectorSetting& Setting)
+{
+	const FVector Lens = Place.GetLocation();
+	const FRotator Facing = Place.Rotator();
+	Setting.X = Lens.X * 10.0;
+	Setting.Y = -Lens.Y * 10.0;
+	Setting.Z = Lens.Z * 10.0;
+	Setting.Turn = FRotator::NormalizeAxis(-90.0 - Facing.Yaw);
+	Setting.Tilt = FMath::Clamp(Facing.Pitch, -90.0, 90.0);
+	Setting.Roll = FRotator::NormalizeAxis(Facing.Roll);
 }
 
 FString LvSectionId(const FString& ScreenId, int32 Index)
@@ -617,7 +756,7 @@ TArray<ALvScreenActor*> LvRig::SpawnScreens(UWorld& World, const FString& MvrPat
 	FActorSpawnParameters Spawn;
 	Spawn.ObjectFlags |= RF_Transient;
 
-	auto Put = [&](const viz::ScreenFace& Face, const FString& Id, const FString& Name, bool bStopsBeams) -> ALvScreenActor*
+	auto Put = [&](const viz::ScreenFace& Face, const FString& Id, const FString& Name, bool bStopsBeams, double Curve = 0.0) -> ALvScreenActor*
 	{
 		// Across the picture, down it, and out of it toward whoever looks; the rig file's Y is mirrored on the way in.
 		const FVector Right(Face.world.u[0], -Face.world.u[1], Face.world.u[2]);
@@ -634,7 +773,7 @@ TArray<ALvScreenActor*> LvRig::SpawnScreens(UWorld& World, const FString& MvrPat
 		Actor->ScreenName = Name;
 		Actor->Layer = LvToFString(Face.layer);
 		Actor->Class = LvToFString(Face.class_name);
-		Actor->Build(Face.width / 10.0, Face.height / 10.0, bStopsBeams);
+		Actor->Build(Face.width / 10.0, Face.height / 10.0, bStopsBeams, Curve);
 #if WITH_EDITOR
 		Actor->SetActorLabel(Name.IsEmpty() ? TEXT("Screen") : Name);
 		Actor->SetFolderPath(TEXT("Screens"));
@@ -660,17 +799,10 @@ TArray<ALvScreenActor*> LvRig::SpawnScreens(UWorld& World, const FString& MvrPat
 		{
 			const int32 Column = Index % Setting.Columns;
 			const int32 Row = Index / Setting.Columns;
-			viz::ScreenFace Piece = Face;
-			Piece.width = Face.width / Setting.Columns;
-			Piece.height = Face.height / Setting.Rows;
-			const double Right = ((Column + 0.5) / Setting.Columns - 0.5) * Face.width;
-			const double Up = (0.5 - (Row + 0.5) / Setting.Rows) * Face.height;
-			for (int32 Axis = 0; Axis < 3; ++Axis)
-			{
-				Piece.world.o[Axis] += Face.world.u[Axis] * Right + Face.world.v[Axis] * Up;
-			}
+			const viz::ScreenFace Piece = viz::face_part(Face, Setting.Curve, static_cast<double>(Column) / Setting.Columns, static_cast<double>(Row) / Setting.Rows,
+				(Column + 1.0) / Setting.Columns, (Row + 1.0) / Setting.Rows);
 			const FLvScreenSection& Section = Setting.Sections[Index];
-			if (ALvScreenActor* Actor = Put(Piece, LvSectionId(Whole.ScreenId, Index), FString::Printf(TEXT("%s, section %d"), *Whole.ScreenName, Index + 1), bStopsBeams))
+			if (ALvScreenActor* Actor = Put(Piece, LvSectionId(Whole.ScreenId, Index), FString::Printf(TEXT("%s, section %d"), *Whole.ScreenName, Index + 1), bStopsBeams, Setting.Curve / Setting.Columns))
 			{
 				Actor->Show(Section.Source, Section.Value, Section.Nits);
 				Actor->SetPart(Section.Part);
@@ -687,9 +819,10 @@ TArray<ALvScreenActor*> LvRig::SpawnScreens(UWorld& World, const FString& MvrPat
 	std::string ArchiveError;
 	if (!MvrPath.IsEmpty() && Archive.open_file(LvToStd(MvrPath), ArchiveError))
 	{
-		const viz::MvrResult Scene = viz::load_mvr(Archive);
+		viz::MvrResult Scene = viz::load_mvr(Archive);
 		if (Scene.ok)
 		{
+			viz::apply_object_edits(Scene.scene, EditsOf(MvrPath));
 			for (const viz::ScreenFace& Face : viz::screen_faces(Scene.scene, Archive))
 			{
 				const FString Id = LvToFString(Face.uuid);
@@ -750,7 +883,7 @@ TArray<ALvScreenActor*> LvRig::SpawnScreens(UWorld& World, const FString& MvrPat
 				Face.world.o[Axis] = Setting.Face[9 + Axis];
 			}
 		}
-		if (ALvScreenActor* Actor = Put(Face, Setting.Id, Setting.Name, true))
+		if (ALvScreenActor* Actor = Put(Face, Setting.Id, Setting.Name, true, Setting.Curve))
 		{
 			++OutReport.Added;
 			Dress(*Actor, Face, Setting, true);
@@ -764,9 +897,57 @@ FString LvRig::EditsPath(const FString& MvrPath)
 	return LvToFString(viz::show_edits_path(LvToStd(MvrPath)));
 }
 
-FString LvRig::DescribeEdits(const TArray<ALvFixtureActor*>& Fixtures, const TArray<FString>& RemovedUuids, int32& OutEdited)
+FString LvRig::DescribeEdits(const TArray<ALvFixtureActor*>& Fixtures, const TArray<FString>& RemovedUuids, int32& OutEdited,
+	const TArray<FLvObjectEdit>& Objects, const TArray<ALvSceneryActor*>& Scenery)
 {
 	viz::ShowEdits Edits;
+	for (const FLvObjectEdit& Known : Objects)
+	{
+		viz::ObjectEdit Edit;
+		Edit.uuid = LvToStd(Known.Uuid);
+		Edit.removed = Known.bRemoved;
+		if (Known.bPlaced)
+		{
+			viz::Transform Place;
+			for (int32 Axis = 0; Axis < 3; ++Axis)
+			{
+				Place.u[Axis] = Known.Place[Axis];
+				Place.v[Axis] = Known.Place[3 + Axis];
+				Place.w[Axis] = Known.Place[6 + Axis];
+				Place.o[Axis] = Known.Place[9 + Axis];
+			}
+			Edit.world = Place;
+		}
+		Edits.objects.push_back(MoveTemp(Edit));
+	}
+	for (const ALvSceneryActor* Piece : Scenery)
+	{
+		if (!Piece || Piece->SourceUuid.IsEmpty() || Piece->GetAttachParentActor())
+		{
+			continue;
+		}
+		const FTransform Now = Piece->GetActorTransform();
+		if (Now.GetLocation().Equals(Piece->PutAt.GetLocation(), 0.005) && Now.GetScale3D().Equals(Piece->PutAt.GetScale3D(), 1e-4) &&
+			FMath::RadiansToDegrees(Now.GetRotation().AngularDistance(Piece->PutAt.GetRotation())) <= 0.01)
+		{
+			continue;    // where it was put: what is known of it stands
+		}
+		viz::ObjectEdit& Edit = Edits.object_of(LvToStd(Piece->SourceUuid));
+		if (Now.Equals(Piece->SourcePlace, 0.005))
+		{
+			Edit.world.reset();
+			continue;
+		}
+		viz::Transform Place = LvCoordinates::ToMvr(Now);
+		const FVector Scale = Now.GetScale3D();
+		for (int32 Axis = 0; Axis < 3; ++Axis)
+		{
+			Place.u[Axis] *= Scale.X;
+			Place.v[Axis] *= Scale.Y;
+			Place.w[Axis] *= Scale.Z;
+		}
+		Edit.world = Place;
+	}
 	for (const ALvFixtureActor* Fixture : Fixtures)
 	{
 		if (!Fixture || Fixture->SourceUuid.IsEmpty())
@@ -797,6 +978,10 @@ FString LvRig::DescribeEdits(const TArray<ALvFixtureActor*>& Fixtures, const TAr
 			if (Fixture->HasOwnPixelOrder())
 			{
 				Entry.pixels = Fixture->GetPixelOrder();
+			}
+			if (!Fixture->GetBarnDoors().empty())
+			{
+				Entry.barn_doors = Fixture->GetBarnDoors();    // set in Openviz only, and kept as it stands
 			}
 			Edits.added.push_back(MoveTemp(Entry));
 			continue;
@@ -843,6 +1028,10 @@ FString LvRig::DescribeEdits(const TArray<ALvFixtureActor*>& Fixtures, const TAr
 		if (Fixture->HasOwnPixelOrder())
 		{
 			Edit.pixels = Fixture->GetPixelOrder();    // set in Openviz only, and kept as it stands
+		}
+		if (!Fixture->GetBarnDoors().empty())
+		{
+			Edit.barn_doors = Fixture->GetBarnDoors();
 		}
 		if (!Edit.empty())
 		{

@@ -19,7 +19,7 @@ namespace viz {
 
 struct SetPiece {
     // "deck"    a platform: width by depth, its top `height` above its foot
-    // "drape"   a cloth hung flat: width by height, a few centimetres thick, facing along its own Y
+    // "drape"   a cloth: width by height, in folds as `fullness` says, facing along its own Y
     // "truss"   box truss lying along its own X: `width` long, `depth` square (its side), on its bottom chords
     // "box"     anything else that is a box: a monitor wedge, a PA stack, a wall
     // "person"  a figure `height` tall, facing along its own -Y (toward the house when not turned)
@@ -30,6 +30,8 @@ struct SetPiece {
     // "boom"    an upright pipe `height` tall, `depth` its diameter, on a base plate `width` square
     // "crowd"   an audience standing in a field `width` across and `depth` deep, people about `height` tall, facing +Y
     // "stairs"  a flight of steps `width` wide climbing `height` over `depth` toward its own +Y, about 18 cm a step
+    // "mirror"  a flat mirror: a panel `width` by `height`, its glass toward its own -Y, leaning back by `tilt`
+    // "ball"    a mirror ball `width` across, turning `spin` times a minute
     // "model"   a model file of the application's models folder (GLB, 3DS or OBJ), as big as it is
     std::string kind = "box";
     double width = 1.0;     // metres, along its own X
@@ -40,7 +42,36 @@ struct SetPiece {
     std::string units;     // "model": what its numbers are ("mm", "cm", "m", "in", "ft"), empty as its format has it
     std::string up;        // "model": which of its axes is up ("y", "z"), empty as its format has it
     std::string picture;   // "drape", "box", "deck": a picture (PNG, JPEG, BMP) on the side toward the house; the whole path
+    double fullness = 0.0; // "drape": how much more cloth than width there is, 0 hung flat to 1 twice as much: how deep its folds are
+    bool legs = false;     // "deck": stands on legs, open underneath, rather than closed to the floor by a skirt
+    bool plain = false;    // "crowd": figures of few faces, for a page (never kept with a show)
+    std::string finish;    // what light does on it: "matte", "satin", "gloss", "metal", or empty as its kind usually is; not for a model
+    double tilt = 0.0;     // "mirror": degrees it leans back from upright: 90 lies on its back looking up, -90 looks down
+    double spin = 0.0;     // "ball": turns a minute about the vertical, anticlockwise seen from above
 };
+
+// A flat mirror's glass, in the piece's own coordinates (metres): its middle, the way it looks, and
+// the two directions across it with how far it reaches each way. The panel is turned about its
+// middle by its tilt and stands on its lowest edge, as every piece stands on its foot.
+struct MirrorFace {
+    double middle[3] = {0, 0, 0};
+    double normal[3] = {0, -1, 0};
+    double across[3] = {1, 0, 0};
+    double up[3] = {0, 0, 1};
+    double half_width = 0.5;
+    double half_height = 0.5;
+};
+VIZCORE_API MirrorFace mirror_face(const SetPiece& piece);
+
+// A mirror ball's glass tiles as they stand before it turns: where each looks (its middle is that
+// times the radius, from the ball's middle, which is one radius above its foot), and its size.
+struct MirrorTile {
+    double normal[3] = {0, 0, 1};
+    double width = 0.0;     // metres, along the row it is in
+    double height = 0.0;
+};
+VIZCORE_API std::vector<MirrorTile> mirror_tiles(const SetPiece& piece);
+VIZCORE_API double mirror_ball_radius(const SetPiece& piece);    // metres
 
 // Whether that is a kind there is a shape for.
 VIZCORE_API bool is_piece_kind(std::string_view kind);

@@ -13,7 +13,8 @@ class UTexture2D;
 
 /**
  * The picture on a video screen or an LED wall: a glowing rectangle that shows a test pattern, a
- * still picture, a film from a file, a live NDI stream, or what arrives pixel by pixel over DMX.
+ * still picture, a film from a file, a live stream (NDI, or a media server's over CITP), or what
+ * arrives pixel by pixel over DMX.
  *
  * The actor sits in the middle of the picture: its X runs to the picture's right, its Y down it,
  * and its Z out of it toward whoever is looking. Like everything else of a show it is rebuilt
@@ -41,7 +42,7 @@ public:
 	FString Class;
 
 	/**
-	 * "pattern", "picture", "film", "ndi", "pixels" or "off", and what goes with it: a file, a
+	 * "pattern", "picture", "film", "ndi", "citp", "pixels" or "off", and what goes with it: a file, a
 	 * stream's name, or for pixels where they are patched and how many there are ("20.1 40x10 GRB
 	 * snake": see vizcore/screens.h). Two more draw nothing at all and stop no beam: "fixtures",
 	 * for a screen that stands where fixtures hang and leaves the place to them, and "sections",
@@ -62,7 +63,7 @@ public:
 	FVector2D Size = FVector2D::ZeroVector;
 
 	/** Makes the rectangle. A screen that is not in the rig file as a model stops beams itself. */
-	void Build(double WidthCm, double HeightCm, bool bStopsBeams);
+	void Build(double WidthCm, double HeightCm, bool bStopsBeams, double Curve = 0.0);
 
 	/** Puts a picture on it. An unknown kind, or a file that cannot be shown, leaves the test pattern up. */
 	void Show(const FString& Kind, const FString& Value, float InNits);
@@ -103,6 +104,7 @@ public:
 	const TArray<uint8>& GetPixelLevels() const { return PixelLevels; }
 
 	virtual void Tick(float DeltaSeconds) override;
+	virtual bool ShouldTickIfViewportsOnly() const override { return true; }    // in the Unreal Editor too, as fixtures do
 
 	/** The texture it shows, or null while dark. */
 	UTexture* GetPicture() const { return Picture; }

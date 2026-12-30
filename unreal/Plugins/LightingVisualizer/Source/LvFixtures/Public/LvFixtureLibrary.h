@@ -79,6 +79,9 @@ public:
 	 */
 	UMaterialInterface* GetShadowBeam();
 
+	/** The beam material for a cone that is a beam's image in the floor (M_LvBeamFloor). Null if not in this build. */
+	UMaterialInterface* GetFloorBeam();
+
 	/**
 	 * A glowing surface 1 cm across facing +X, round or square, with the emissive material on it:
 	 * a lens, an LED cell. Null if the material is not in this build.
@@ -158,8 +161,11 @@ private:
 
 	UPROPERTY(Transient)
 	TObjectPtr<UMaterialInterface> ShadowBeam;
+	UPROPERTY(Transient)
+	TObjectPtr<UMaterialInterface> FloorBeam;
 
 	bool bShadowBeamTried = false;
+	bool bFloorBeamTried = false;
 
 	UPROPERTY(Transient)
 	TObjectPtr<UStaticMesh> GlowDisc;

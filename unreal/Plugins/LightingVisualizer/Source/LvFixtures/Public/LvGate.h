@@ -35,6 +35,9 @@ struct LVFIXTURES_API FLvGateLook
 	/** Rounded to 1/4096, which is finer than anything here can be seen to. */
 	void Set(int32 Row, double X, double Y, double Z, double W);
 
+	/** The look as a mirror shows it: left and right (across the light's own Y) traded. */
+	FLvGateLook Mirrored() const;
+
 	bool operator==(const FLvGateLook& Other) const { return FMemory::Memcmp(this, &Other, sizeof(FLvGateLook)) == 0; }
 	bool operator!=(const FLvGateLook& Other) const { return !(*this == Other); }
 	friend uint32 GetTypeHash(const FLvGateLook& Look) { return FCrc::MemCrc32(&Look, sizeof(FLvGateLook)); }
@@ -64,8 +67,25 @@ public:
 	 */
 	void Request(ALvFixtureActor* Fixture, int32 Beam, const FLvGateLook& Look, bool bOpen);
 
+	/**
+	 * The materials of a look at once, for something that is not a fixture (a mirror's reflections);
+	 * given back with Release. INDEX_NONE, and nothing, if the materials are not in this build.
+	 */
+	int32 Take(const FLvGateLook& Look, UMaterialInterface*& OutLight, UMaterialInterface*& OutBeam);
+
 	/** Gives a look back at once: for a fixture that is going away or being rebuilt. */
 	void Release(int32 Handle);
+
+	/**
+	 * Says that a projector throws a picture (or no longer does). The engine keeps every light's
+	 * pattern in one texture, shared out in equal squares: 256 of 256 pixels are plenty for gobos and
+	 * poor for a picture. While one is thrown the squares are as large as the number of looks lets
+	 * them be: 2048 pixels for up to 16, 1024 up to 64, else 512 (256 MB of graphics memory each way).
+	 */
+	void SetPicture(const AActor* Projector, bool bThrowing);
+
+	/** How many pixels a side a look or a projector's picture has now. */
+	int32 GetSharpness() const { return Sharpness; }
 
 	/** How many distinct looks are in use now. */
 	int32 GetLookCount() const;
@@ -117,4 +137,10 @@ private:
 	TObjectPtr<UMaterialInterface> BeamBase;
 
 	bool bBasesTried = false;
+
+	void ChooseSharpness(float DeltaTime);
+
+	TSet<TWeakObjectPtr<const AActor>> Pictures;    // the projectors throwing one
+	int32 Sharpness = 256;
+	float FinerFor = 0.0f;    // seconds for which finer squares would have done
 };

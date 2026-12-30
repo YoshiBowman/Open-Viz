@@ -98,6 +98,31 @@ def _shade(shade, stroke):
     return f"{_number(red)} {_number(green)} {_number(blue)} {'RG' if stroke else 'rg'}"
 
 
+def jpeg_size(data):
+    """(width, height, colour components) of a JPEG, from its frame header; None if it is not one of
+    grey (1) or RGB (3) that PDF draws."""
+    if data[:2] != b"\xff\xd8":
+        return None
+    at = 2
+    while at + 4 <= len(data):
+        if data[at] != 0xFF:
+            return None
+        marker = data[at + 1]
+        if marker == 0xFF:
+            at += 1
+            continue
+        length = data[at + 2] << 8 | data[at + 3]
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            if at + 9 >= len(data):
+                return None
+            height = data[at + 5] << 8 | data[at + 6]
+            width = data[at + 7] << 8 | data[at + 8]
+            components = data[at + 9]
+            return (width, height, components) if width and height and components in (1, 3) else None
+        at += 2 + length
+    return None
+
+
 class Page:
     """One sheet. Every drawing call adds to it at once; nothing can be taken back."""
 
@@ -166,6 +191,12 @@ class Page:
             f"{_number(cos)} {_number(sin)} {_number(-sin)} {_number(cos)} {_number(x)} {_number(y)} Tm"
         self._out.append(f"BT {_shade(shade, False)} /{FONTS[font][0]} {_number(size)} Tf {placed} ({escaped}) Tj ET")
 
+    # ---- pictures ----
+
+    def image(self, x, y, width, height, picture):
+        """Draws a picture the document holds (Document.image) into the rectangle from x, y."""
+        self._out.append(f"q {_number(width)} 0 0 {_number(height)} {_number(x)} {_number(y)} cm /{picture} Do Q")
+
     # ---- clipping ----
 
     def clip(self, x, y, width, height):
@@ -188,6 +219,30 @@ class Document:
         self.author = author
         self.created = time.localtime() if created is None else created
         self.pages = []
+        self.images = []    # (width, height, RGB bytes, or a JPEG's bytes and its colours): pictures pages draw by name ("Im1", "Im2" ...)
+
+    def image(self, width, height, rgb):
+        """Takes a picture of `width` by `height` pixels, three bytes a pixel (red, green, blue), rows
+        from the top; returns the name a page draws it by. The same picture twice is held once."""
+        if width <= 0 or height <= 0 or len(rgb) != width * height * 3:
+            raise ValueError("a picture's pixels do not match its size")
+        for number, held in enumerate(self.images, 1):
+            if held == (width, height, bytes(rgb)):
+                return f"Im{number}"
+        self.images.append((width, height, bytes(rgb)))
+        return f"Im{len(self.images)}"
+
+    def jpeg(self, data):
+        """Takes a JPEG as it is (PDF draws JPEGs itself); returns (the name a page draws it by, width,
+        height), or None if it is not a JPEG of grey or RGB."""
+        size = jpeg_size(data)
+        if not size:
+            return None
+        held = (size[0], size[1], ("jpeg", bytes(data), size[2]))
+        if held in self.images:
+            return f"Im{self.images.index(held) + 1}", size[0], size[1]
+        self.images.append(held)
+        return f"Im{len(self.images)}", size[0], size[1]
 
     def page(self, width, height):
         page = Page(width, height)
@@ -210,7 +265,21 @@ class Document:
         fonts = {}
         for name, base, _, _ in FONTS.values():
             fonts[name] = add(f"<< /Type /Font /Subtype /Type1 /BaseFont /{base} /Encoding /WinAnsiEncoding >>")
-        resources = "<< /Font << " + " ".join(f"/{name} {number} 0 R" for name, number in fonts.items()) + " >> >>"
+        pictures = {}
+        for number, (width, height, rgb) in enumerate(self.images, 1):
+            if isinstance(rgb, tuple):    # a JPEG, as it came
+                _, data, components = rgb
+                space = "/DeviceGray" if components == 1 else "/DeviceRGB"
+                pictures[f"Im{number}"] = add(f"<< /Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace {space} "
+                                              f"/BitsPerComponent 8 /Length {len(data)} /Filter /DCTDecode >>\nstream\n".encode("latin-1") + data + b"\nendstream")
+                continue
+            packed = zlib.compress(rgb, 9)
+            pictures[f"Im{number}"] = add(f"<< /Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /DeviceRGB "
+                                          f"/BitsPerComponent 8 /Length {len(packed)} /Filter /FlateDecode >>\nstream\n".encode("latin-1") + packed + b"\nendstream")
+        resources = "<< /Font << " + " ".join(f"/{name} {number} 0 R" for name, number in fonts.items()) + " >>"
+        if pictures:
+            resources += " /XObject << " + " ".join(f"/{name} {number} 0 R" for name, number in pictures.items()) + " >>"
+        resources += " >>"
         kids = []
         for page in self.pages:
             packed = zlib.compress(page.content(), 9)

@@ -13,6 +13,8 @@
 #include "GameFramework/PlayerController.h"
 #include "HAL/IConsoleManager.h"
 #include "Materials/MaterialInstanceDynamic.h"
+#include "Materials/MaterialParameterCollection.h"
+#include "Materials/MaterialParameterCollectionInstance.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
 
@@ -30,10 +32,10 @@ ACameraActor* LvStage::Build(UWorld& World, float ExposureCompensation)
 		Floor->GetStaticMeshComponent()->SetStaticMesh(Plane);
 		Floor->SetActorScale3D(FVector(400.0, 400.0, 1.0));
 		Floor->Tags.Add(TEXT("LvFloor"));
-		// A plain dark floor, of the surface material models are drawn with (its colour and its
-		// roughness can be set: SetFloor). Left without a material the engine draws its grey test
+		// A plain dark floor (its colour and its roughness can be set: SetFloor; and water can stand on
+		// it: SetWeather). Left without a material the engine draws its grey test
 		// pattern on it, which at this size shows as blotches in every pool of light.
-		UMaterialInterface* Base = LoadObject<UMaterialInterface>(nullptr, TEXT("/LightingVisualizer/Materials/M_LvSurface.M_LvSurface"));
+		UMaterialInterface* Base = LoadObject<UMaterialInterface>(nullptr, TEXT("/LightingVisualizer/Materials/M_LvFloor.M_LvFloor"));
 		if (!Base)
 		{
 			Base = LoadObject<UMaterialInterface>(nullptr, TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial"));
@@ -109,6 +111,18 @@ void LvStage::SetExposure(UWorld& World, float ExposureCompensation)
 	}
 }
 
+namespace
+{
+	void SetWeatherNumber(UWorld& World, const TCHAR* Name, float Value)
+	{
+		UMaterialParameterCollection* Weather = LoadObject<UMaterialParameterCollection>(nullptr, TEXT("/LightingVisualizer/Materials/MPC_LvWeather.MPC_LvWeather"));
+		if (UMaterialParameterCollectionInstance* Now = Weather ? World.GetParameterCollectionInstance(Weather) : nullptr)
+		{
+			Now->SetScalarParameterValue(Name, Value);
+		}
+	}
+}
+
 void LvStage::SetFloor(UWorld& World, float Shade, float Roughness)
 {
 	for (TActorIterator<AStaticMeshActor> Floor(&World); Floor; ++Floor)
@@ -124,6 +138,18 @@ void LvStage::SetFloor(UWorld& World, float Shade, float Roughness)
 			Surface->SetScalarParameterValue(TEXT("Roughness"), FMath::Clamp(Roughness, 0.02f, 1.0f));
 		}
 	}
+	SetWeatherNumber(World, TEXT("FloorRough"), FMath::Clamp(Roughness, 0.02f, 1.0f));    // for the beams it mirrors
+}
+
+bool LvStage::MirrorsBeams(float Roughness, float Wet)
+{
+	return Roughness < 0.36f || Wet > 0.36f;    // smoother than M_LvBeamFloor shows anything in, or with puddles
+}
+
+void LvStage::SetWeather(UWorld& World, float Wet, bool bRain)
+{
+	SetWeatherNumber(World, TEXT("Wet"), FMath::Clamp(Wet, 0.0f, 1.0f));
+	SetWeatherNumber(World, TEXT("Rain"), bRain ? 1.0f : 0.0f);
 }
 
 void LvStage::SetLook(UWorld& World, float Bloom, bool bMotionBlur, bool bLens)

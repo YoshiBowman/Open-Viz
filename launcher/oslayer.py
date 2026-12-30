@@ -264,15 +264,17 @@ def choose_file_command(kind):
     """The command that has the user pick a picture or a film in the system's own file window and
     prints its path, or None where there is no such window to ask."""
     if MAC:
-        kinds = ('{"public.image"}' if kind == "picture" else '{"glb", "obj", "3ds"}' if kind == "model" else '{"public.audio"}' if kind == "sound" else
+        kinds = ('{"public.image"}' if kind == "picture" else '{"public.png", "public.jpeg"}' if kind == "logo" else '{"glb", "gltf", "fbx", "obj", "3ds", "dxf", "dwg", "skp"}' if kind == "model" else '{"public.audio"}' if kind == "sound" else
                  '{"mvr"}' if kind == "show" else '{"public.movie"}')
         prompt = ("Choose a model for the show" if kind == "model" else "Choose the sound for the video" if kind == "sound" else
+                  "Choose a logo for the plot and paperwork" if kind == "logo" else
                   "Choose the newer MVR export of the show" if kind == "show" else f"Choose a {kind} for the screen")
         return ["osascript", "-e", f'POSIX path of (choose file with prompt "{prompt}" of type {kinds})']
     if WINDOWS:
-        endings = ("*.png;*.jpg;*.jpeg;*.bmp;*.tga" if kind == "picture" else "*.glb;*.obj;*.3ds" if kind == "model" else
+        endings = ("*.png;*.jpg;*.jpeg;*.bmp;*.tga" if kind == "picture" else "*.png;*.jpg;*.jpeg" if kind == "logo" else "*.glb;*.gltf;*.fbx;*.obj;*.3ds;*.dxf;*.dwg;*.skp" if kind == "model" else
                    "*.wav;*.mp3;*.m4a;*.aif;*.aiff;*.flac" if kind == "sound" else "*.mvr" if kind == "show" else "*.mp4;*.mov;*.m4v;*.avi;*.wmv")
         title = ("Choose a model for the show" if kind == "model" else "Choose the sound for the video" if kind == "sound" else
+                 "Choose a logo for the plot and paperwork" if kind == "logo" else
                  "Choose the newer MVR export of the show" if kind == "show" else f"Choose a {kind} for the screen")
         script = ("Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; "
                   f"$d.Title = '{title}'; $d.Filter = '{kind.capitalize()}s|{endings}|All files|*.*'; "
@@ -293,11 +295,33 @@ def sound_converter(source, target, ffmpeg=None):
     return None
 
 
+# Seconds from starting the command below until the sound is heard. On this Mac the sound device comes
+# on 0.13 s after afplay is started (measured 2026-12-28); for Windows it is a guess [unverified].
+SOUND_LEAD = 0.13 if MAC else 0.25
+
+
+def play_sound_command(path):
+    """The command that plays a WAV from its start to its end, or None where the system has nothing
+    for it. macOS has afplay; Windows plays WAVs through Python's own winsound."""
+    if MAC and os.path.exists("/usr/bin/afplay"):
+        return ["/usr/bin/afplay", path]
+    if WINDOWS:
+        return [sys.executable, "-c", "import sys, winsound; winsound.PlaySound(sys.argv[1], winsound.SND_FILENAME)", path]
+    return None
+
+
 def jpeg_converter(source, target):
     """The command that makes a JPEG of a PNG, or None where the system has nothing for it (then the
     PNG is kept). macOS has sips."""
     if MAC and os.path.exists("/usr/bin/sips"):
         return ["/usr/bin/sips", "-s", "format", "jpeg", "-s", "formatOptions", "92", source, "--out", target]
+    return None
+
+
+def picture_converter(source, target, most):
+    """The command that makes a JPEG of any picture, no more than `most` pixels either way, or None as above."""
+    if MAC and os.path.exists("/usr/bin/sips"):
+        return ["/usr/bin/sips", "-s", "format", "jpeg", "-s", "formatOptions", "85", "--resampleHeightWidthMax", str(most), source, "--out", target]
     return None
 
 

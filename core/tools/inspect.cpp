@@ -12,6 +12,7 @@
 //   vizcore_inspect --models fixture.gdtf the 3D model of every part: its size as stated and as the file has it, and its materials
 //   vizcore_inspect --wheels fixture.gdtf every wheel slot: its picture, and how much light that passes
 //   vizcore_inspect --clusters fixture.gdtf   which of its beams are drawn as one, mode by mode
+//   vizcore_inspect --model file [units] [up]   a model file (GLB, glTF, FBX, OBJ, 3DS, DXF) as a set piece would have it
 //   vizcore_inspect --pixels fixture.gdtf     its rows of pixels, mode by mode, and the channel sets that invert or swap them
 //   vizcore_inspect --export rig.mvr out.mvr [library]   the rig with the edits kept beside it (rig.edits.xml) written in
 //   vizcore_inspect --add rig.mvr library type.gdtf mode count universe address first-id   add fixtures of a library type to the rig's edits
@@ -31,10 +32,13 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <iterator>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -44,15 +48,18 @@
 #include "vizcore/fixture_state.h"
 #include "vizcore/gdtf.h"
 #include "vizcore/image.h"
+#include "vizcore/laser.h"
 #include "vizcore/mesh.h"
 #include "vizcore/mvr.h"
 #include "vizcore/movie.h"
 #include "vizcore/mvr_export.h"
 #include "vizcore/pieces.h"
+#include "vizcore/programmer.h"
 #include "vizcore/psn.h"
 #include "vizcore/rig.h"
 #include "vizcore/screens.h"
 #include "vizcore/show_edits.h"
+#include "vizcore/stage.h"
 
 using namespace viz;
 
@@ -97,6 +104,14 @@ size_t print_fixture(const FixtureType& fixture, const Diagnostics& diagnostics)
     std::printf("  %zu attributes, %zu wheels, %zu emitters, %zu models\n", fixture.attributes.size(),
                 fixture.wheels.size(), fixture.emitters.size(), fixture.models.size());
     for (const Wheel& wheel : fixture.wheels) std::printf("  wheel '%s': %zu slots\n", wheel.name.c_str(), wheel.slots.size());
+    // What its indirect colour channels are in, and the curves its channel functions follow: said only where the file says them.
+    if (fixture.color_space.mode != "sRGB" || !fixture.additional_color_spaces.empty() || !fixture.gamuts.empty()) {
+        std::printf("  colour space '%s' (%s), %zu more, %zu gamuts\n", fixture.color_space.name.c_str(), fixture.color_space.mode.c_str(),
+                    fixture.additional_color_spaces.size(), fixture.gamuts.size());
+    }
+    for (const DmxProfile& profile : fixture.dmx_profiles) {
+        std::printf("  DMX profile '%s': %zu points, DMX to %g, output to %g\n", profile.name.c_str(), profile.points.size(), profile.x_scale, profile.y_scale);
+    }
     std::printf("geometry:\n");
     for (const Geometry& geometry : fixture.geometries) print_geometry(geometry, 0);
 
@@ -406,6 +421,113 @@ void add_pixel_rows(const FixtureType& type, size_t mode_index, std::vector<std:
 
 // --patch also gives the rig file's focus points, "focuspoint <uuid> <name> <x> <y> <z>" (millimetres),
 // first; and after a fixture's own lines, "focus <uuid> <focus point uuid>" where the file aims it at one.
+
+
+// For cues (launcher/show_control.py): what each patched fixture's slots hold when nothing is
+// programmed, and which of them run from one level to the next as a cue fades in. For every
+// DMX break of every fixture on stage:
+//   frame <uuid> <universe> <address> <levels at rest: its defaults, dark> <its defaults with its dimmers full>   (hexadecimal, a byte a slot)
+//   fades <uuid> <universe> <address> <slots>    e.g. "1+2,3+4,6": from 1, the bytes of one channel joined, most significant first
+// Whatever `fades` does not list jumps (channel_fades in evaluate.h).
+int channels_of(const std::string& path, const std::string& library_dir) {
+    Archive archive;
+    std::string error;
+    if (!archive.open_file(path, error)) {
+        std::printf("error\t%s\n", field(error).c_str());
+        return 1;
+    }
+    const MvrResult result = load_mvr(archive);
+    if (!result.ok) {
+        std::printf("error\tits scene description cannot be read\n");
+        return 1;
+    }
+    std::map<std::string, GdtfResult> types;    // as patch() keeps them
+    struct Break {
+        int number = 1;
+        std::string home, full, fades;
+    };
+    std::map<std::pair<std::string, size_t>, std::vector<Break>> laid_out;    // by type and mode: a rig has few of them
+    for (const RigFixture& fixture : rig_of(result.scene, path, library_dir)) {
+        const std::string entry = fixture.from_library ? fixture.gdtf : find_gdtf_entry(archive, fixture.gdtf);
+        if (fixture.removed || entry.empty()) continue;
+        const std::string key = (fixture.from_library ? "library|" : "") + entry;
+        auto found = types.find(key);
+        if (found == types.end()) {
+            GdtfResult loaded;
+            std::vector<uint8_t> bytes;
+            Archive inner;
+            if (fixture.from_library) {
+                loaded = library_type(library_dir, entry);
+            } else if (archive.read(entry, bytes) && inner.open_memory(std::move(bytes), error)) {
+                loaded = load_gdtf(inner);
+            }
+            found = types.emplace(key, std::move(loaded)).first;
+        }
+        const GdtfResult& type = found->second;
+        if (!type.ok || type.fixture.modes.empty()) continue;
+        int index = fixture.mode.empty() && (fixture.added || fixture.retyped) ? 0 : type.fixture.find_mode(fixture.mode);
+        if (index < 0 && fixture.mode_changed) index = type.fixture.find_mode(fixture.file_mode);
+        if (index < 0) index = 0;
+        const size_t mode = static_cast<size_t>(index);
+        auto made = laid_out.find({key, mode});
+        if (made == laid_out.end()) {
+            std::vector<Break> breaks;
+            const FixtureModel model(type.fixture, mode);
+            if (model.valid()) {
+                const ModeEvaluator& evaluator = model.evaluator();
+                const auto hex = [](const std::vector<uint8_t>& levels) {
+                    static const char* kDigits = "0123456789abcdef";
+                    std::string text;
+                    for (const uint8_t level : levels) {
+                        text += kDigits[level >> 4];
+                        text += kDigits[level & 15];
+                    }
+                    return text;
+                };
+                for (const int number : evaluator.breaks()) {
+                    Break one;
+                    one.number = number;
+                    std::vector<uint8_t> frame = evaluator.default_frame(number);
+                    std::vector<uint8_t> dark = frame;
+                    if (number == 1) {
+                        model.set_dimmers(frame, 1.0);
+                        model.set_dark(dark);
+                    }
+                    one.home = hex(dark);
+                    one.full = hex(frame);
+                    for (const ChannelInstance& channel : evaluator.channels()) {
+                        if (channel.dmx_break != number || channel.offsets.empty() || !channel_fades(type.fixture.modes[mode].channels[static_cast<size_t>(channel.channel)])) continue;
+                        if (!one.fades.empty()) one.fades += ',';
+                        for (size_t i = 0; i < channel.offsets.size(); ++i) one.fades += (i ? "+" : "") + std::to_string(channel.offsets[i]);
+                    }
+                    breaks.push_back(one);
+                }
+            }
+            made = laid_out.emplace(std::make_pair(key, mode), std::move(breaks)).first;
+        }
+        bool first = true;
+        for (const Break& one : made->second) {
+            int universe = fixture.universe, address = fixture.address;
+            if (!first) {    // the others are where the rig file patches them
+                universe = 0;
+                if (fixture.source) {
+                    for (const MvrAddress& patched : fixture.source->addresses) {
+                        if (patched.break_id == one.number - 1) {
+                            universe = patched.universe();
+                            address = patched.address();
+                        }
+                    }
+                }
+            }
+            first = false;
+            if (universe <= 0 || one.home.empty()) continue;
+            std::printf("frame\t%s\t%d\t%d\t%s\t%s\n", field(fixture.uuid).c_str(), universe, address, one.home.c_str(), one.full.c_str());
+            if (!one.fades.empty()) std::printf("fades\t%s\t%d\t%d\t%s\n", field(fixture.uuid).c_str(), universe, address, one.fades.c_str());
+        }
+    }
+    return 0;
+}
+
 int patch(const std::string& path, const std::string& library_dir) {
     Archive archive;
     std::string error;
@@ -543,6 +665,8 @@ int patch(const std::string& path, const std::string& library_dir) {
             std::printf("pixels\t%s\t%s\t%s\t%s\t%s\t%d\n", field(fixture.uuid).c_str(), field(pixel_rows).c_str(), field(pixel_kinds).c_str(),
                         field(pixel_list(fixture.pixels.inverted)).c_str(), field(pixel_list(fixture.pixels.swapped)).c_str(), fixture.own_pixels ? 1 : 0);
         }
+        // Its barn doors, where it has any: the four leaves, top first, and the turn.
+        if (!fixture.barn_doors.empty()) std::printf("barndoors\t%s\t%s\n", field(fixture.uuid).c_str(), barn_doors_text(fixture.barn_doors).c_str());
     }
     return 0;
 }
@@ -589,6 +713,7 @@ int plot(const std::string& path, const std::string& library_dir) {
         std::printf("error\tits scene description cannot be read\n");
         return 1;
     }
+    apply_object_edits(result.scene, read_edits(path));
     auto print_placing = [](const Transform& at) {
         std::printf("\t%.5f\t%.5f\t%.5f\t%.5f\t%.5f\t%.5f\t%.5f\t%.5f\t%.5f\t%.1f\t%.1f\t%.1f", at.u[0], at.u[1], at.u[2], at.v[0], at.v[1], at.v[2],
                     at.w[0], at.w[1], at.w[2], at.o[0], at.o[1], at.o[2]);
@@ -710,6 +835,787 @@ int plot(const std::string& path, const std::string& library_dir) {
     return 0;
 }
 
+// ------------------------------------------------------------------------------- the stage editor
+
+// Everything on a show's stage as an editor needs it: where it is, and the shape it is drawn with.
+struct StageShapes {
+    std::string path, library_dir;
+    Archive archive;
+    MvrScene scene;                       // with the scenery's changes laid over it
+    std::vector<MvrObject> out;           // what was taken out of the show
+    std::vector<bool> changeable;
+    ShowEdits edits;
+    std::vector<RigFixture> rig;
+    std::vector<PlacedPiece> pieces;
+    struct Loaded {
+        Archive archive;
+        GdtfResult type;
+    };
+    std::map<std::string, std::unique_ptr<Loaded>> types;    // by "library|<file>" or "rig|<entry>"
+
+    bool open(const std::string& mvr_path, const std::string& library) {
+        path = mvr_path;
+        library_dir = library;
+        std::string error;
+        if (!archive.open_file(path, error)) {
+            std::printf("error\t%s\n", field(error).c_str());
+            return false;
+        }
+        MvrResult result = load_mvr(archive);
+        if (!result.ok) {
+            std::printf("error\tits scene description cannot be read\n");
+            return false;
+        }
+        edits = read_edits(path);
+        rig = rig_of(result.scene, path, library_dir);
+        apply_object_edits(result.scene, edits, &out);
+        scene = std::move(result.scene);
+        changeable = changeable_objects(scene);
+        pieces = read_pieces(path, library_dir);
+        // The rig's fixtures point into the scene as it was read, which is the scene still.
+        return true;
+    }
+
+    const Loaded* type_of(const RigFixture& fixture, std::string& key) {
+        const std::string entry = fixture.from_library ? fixture.gdtf : find_gdtf_entry(archive, fixture.gdtf);
+        if (entry.empty()) return nullptr;
+        key = (fixture.from_library ? "library|" : "rig|") + entry;
+        auto found = types.find(key);
+        if (found == types.end()) {
+            auto loaded = std::make_unique<Loaded>();
+            std::string error;
+            bool opened = false;
+            if (fixture.from_library) {
+                opened = !library_dir.empty() && loaded->archive.open_file(library_dir + "/" + entry, error);
+            } else {
+                std::vector<uint8_t> bytes;
+                opened = archive.read(entry, bytes) && loaded->archive.open_memory(std::move(bytes), error);
+            }
+            if (opened) loaded->type = load_gdtf(loaded->archive);
+            found = types.emplace(key, std::move(loaded)).first;
+        }
+        if (fixture.from_library) {
+            // A file of the library may be made again under its name: another shape, then.
+            std::error_code failed;
+            const auto written = std::filesystem::last_write_time(utf8_path(library_dir + "/" + entry), failed);
+            if (!failed) key += "|" + std::to_string(static_cast<long long>(written.time_since_epoch().count()));
+        }
+        return found->second->type.ok && !found->second->type.fixture.modes.empty() ? found->second.get() : nullptr;
+    }
+
+    // The mode a fixture is in, found as the patch list finds it.
+    static size_t mode_of(const RigFixture& fixture, const FixtureType& type) {
+        int index = fixture.mode.empty() && fixture.added ? 0 : type.find_mode(fixture.mode);
+        if (index < 0 && fixture.mode_changed && fixture.source) index = type.find_mode(fixture.file_mode);
+        return static_cast<size_t>(std::max(index, 0));
+    }
+
+    static std::string piece_key(const PlacedPiece& placed) {
+        const SetPiece& piece = placed.piece;
+        char numbers[200];
+        std::snprintf(numbers, sizeof numbers, "|%.4f|%.4f|%.4f|%.2f|%.2f|%.2f|%.2f|%.2f|%d", piece.width, piece.depth, piece.height, piece.tilt, piece.color[0], piece.color[1], piece.color[2],
+                      piece.picture.empty() ? piece.fullness : 0.0, piece.legs ? 1 : 0);
+        for (char* c = numbers; *c; ++c) *c = *c == ',' ? '.' : *c;
+        return "piece|" + piece.kind + numbers + (piece.kind == "model" ? "|" + piece.file + "|" + piece.units + "|" + piece.up : "");
+    }
+};
+
+void print_place(const Transform& at) {
+    std::printf("\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.2f\t%.2f\t%.2f", at.u[0], at.u[1], at.u[2], at.v[0], at.v[1], at.v[2], at.w[0], at.w[1],
+                at.w[2], at.o[0], at.o[1], at.o[2]);
+}
+
+// type     <number> <shape> <where its light leaves: x y z> <which way at rest: x y z> <beam angle> <weight, kg> <power, W>   (metres, the fixture's own coordinates; 0 0 0 without a beam)
+// fixture  <uuid> <name> <id> <type> <mode> <layer> <class> <added> <placed> <moved> <universe> <address> <type number, or -1> <placing>
+// object   <kind> <uuid> <name> <layer> <class> <can be changed> <moved> <placing>
+// part     <shape> <placing in the object>          of the object before it
+// piece    <id> <shape> <placing>
+// gone     <kind> <uuid> <name>                     scenery taken out of the show
+// Placings are MVR's: millimetres, the three axes and the origin.
+int stage(const std::string& path, const std::string& library_dir) {
+    StageShapes shapes;
+    if (!shapes.open(path, library_dir)) return 1;
+    std::map<std::string, int> numbers;
+    for (const RigFixture& fixture : shapes.rig) {
+        if (fixture.removed) continue;
+        std::string key;
+        int number = -1;
+        if (const StageShapes::Loaded* loaded = shapes.type_of(fixture, key)) {
+            const size_t index = StageShapes::mode_of(fixture, loaded->type.fixture);
+            const DmxMode& mode = loaded->type.fixture.modes[index];
+            auto found = numbers.find(key + "|" + mode.name);
+            if (found == numbers.end()) {
+                found = numbers.emplace(key + "|" + mode.name, static_cast<int>(numbers.size())).first;
+                double from[3] = {0, 0, 0}, way[3] = {0, 0, 0}, angle = 0.0;
+                const std::vector<RestBeam> beams = rest_beams(loaded->type.fixture, index);
+                for (const RestBeam& beam : beams) {
+                    for (int k = 0; k < 3; ++k) {
+                        from[k] += beam.world.m[k][3] / static_cast<double>(beams.size());
+                        way[k] -= beam.world.m[k][2];
+                    }
+                    angle = std::max(angle, beam.field_angle);
+                }
+                const double length = std::sqrt(way[0] * way[0] + way[1] * way[1] + way[2] * way[2]);
+                for (double& part : way) part = length > 1e-6 && std::isfinite(length) ? part / length : 0.0;
+                bool rated = false;
+                const double watts = mode_power_watts(ModeEvaluator(loaded->type.fixture, index), &rated);
+                std::printf("type\t%d\t%s\t%.4f\t%.4f\t%.4f\t%.5f\t%.5f\t%.5f\t%.2f\t%.3f\t%.1f\n", found->second, field(key + "|" + mode.geometry).c_str(), from[0], from[1], from[2],
+                            way[0], way[1], way[2], angle, loaded->type.fixture.weight, watts);
+            }
+            number = found->second;
+        }
+        bool moved = fixture.added;
+        if (fixture.source) {
+            const Transform& was = fixture.source->world;
+            for (int k = 0; k < 3; ++k) {
+                moved = moved || std::fabs(was.o[k] - fixture.world.o[k]) > 1e-3 || std::fabs(was.u[k] - fixture.world.u[k]) > 1e-6 || std::fabs(was.v[k] - fixture.world.v[k]) > 1e-6;
+            }
+        }
+        std::printf("fixture\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d", field(fixture.uuid).c_str(), field(fixture.name).c_str(), field(fixture.fixture_id).c_str(),
+                    field(fixture.gdtf).c_str(), field(fixture.mode).c_str(), field(fixture.layer).c_str(), field(fixture.class_name).c_str(), fixture.added ? 1 : 0,
+                    fixture.placed ? 1 : 0, moved ? 1 : 0, fixture.universe, fixture.address, number);
+        print_place(fixture.world);
+        std::printf("\n");
+    }
+    for (size_t i = 0; i < shapes.scene.objects.size(); ++i) {
+        const MvrObject& object = shapes.scene.objects[i];
+        const ObjectEdit* edit = shapes.changeable[i] ? shapes.edits.find_object(object.uuid) : nullptr;
+        std::printf("object\t%s\t%s\t%s\t%s\t%s\t%d\t%d", viz::to_string(object.kind), field(object.uuid).c_str(), field(object.name).c_str(), field(object.layer).c_str(),
+                    field(shapes.scene.class_name(object.classing)).c_str(), shapes.changeable[i] ? 1 : 0, edit && edit->world ? 1 : 0);
+        print_place(object.world);
+        std::printf("\n");
+        for (const MvrGeometry& geometry : object.geometry) {
+            std::printf("part\t%s", field("scene|" + geometry.file).c_str());
+            print_place(geometry.local);
+            std::printf("\n");
+        }
+    }
+    for (const PlacedPiece& placed : shapes.pieces) {
+        std::printf("piece\t%s\t%s", field(placed.id).c_str(), field(StageShapes::piece_key(placed)).c_str());
+        print_place(placed.world);
+        std::printf("\n");
+    }
+    for (const MvrObject& object : shapes.out) {
+        std::printf("gone\t%s\t%s\t%s\n", viz::to_string(object.kind), field(object.uuid).c_str(), field(object.name).c_str());
+    }
+    return 0;
+}
+
+void print_shape(const std::string& key, const Mesh& mesh) {
+    const PackedMesh packed = pack_mesh(mesh);
+    std::printf("shape\t%s", field(key).c_str());
+    for (float value : packed.low) std::printf("\t%.5f", static_cast<double>(value));
+    for (float value : packed.size) std::printf("\t%.5f", static_cast<double>(value));
+    // Numbers low byte first, as every machine this runs on has them, and a page's typed arrays too.
+    const bool narrow = packed.positions.size() / 3 <= 65536;
+    std::vector<uint16_t> small;
+    if (narrow) {
+        for (uint32_t index : packed.triangles) small.push_back(static_cast<uint16_t>(index));
+    }
+    std::printf("\t%d\t%s\t%s\t", narrow ? 16 : 32, base64(reinterpret_cast<const uint8_t*>(packed.positions.data()), packed.positions.size() * 2).c_str(),
+                base64(packed.colours.data(), packed.colours.size()).c_str());
+    std::printf("%s\n", (narrow ? base64(reinterpret_cast<const uint8_t*>(small.data()), small.size() * 2)
+                                : base64(reinterpret_cast<const uint8_t*>(packed.triangles.data()), packed.triangles.size() * 4)).c_str());
+}
+
+// The shapes --stage names that are asked for on the standard input, one a line:
+//   shape <key> <lowest corner x y z> <size x y z> <16 or 32> <points> <colours> <triangles>
+// in base64: points as 16-bit shares of the box, three each; colours as four bytes a point (red,
+// green, blue, and 255 for a lens, 128 for an LED face); triangles as three point numbers of 16 or 32 bits. A shape that
+// cannot be read is given empty.
+int stage_shapes(const std::string& path, const std::string& library_dir) {
+    std::set<std::string> wanted;
+    for (std::string line; std::getline(std::cin, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!line.empty()) wanted.insert(line);
+    }
+    StageShapes shapes;
+    if (!shapes.open(path, library_dir)) return 1;
+    auto due = [&wanted](const std::string& key) { return wanted.erase(field(key)) > 0; };
+    for (const RigFixture& fixture : shapes.rig) {
+        if (fixture.removed || wanted.empty()) continue;
+        std::string key;
+        const StageShapes::Loaded* loaded = shapes.type_of(fixture, key);
+        if (!loaded) continue;
+        const std::string& geometry = loaded->type.fixture.modes[StageShapes::mode_of(fixture, loaded->type.fixture)].geometry;
+        if (due(key + "|" + geometry)) print_shape(key + "|" + geometry, fixture_mesh(loaded->type.fixture, geometry, &loaded->archive));
+    }
+    for (const MvrObject& object : shapes.scene.objects) {
+        for (const MvrGeometry& geometry : object.geometry) {
+            if (!due("scene|" + geometry.file)) continue;
+            const MeshResult read = load_scene_mesh(shapes.archive, geometry.file);
+            print_shape("scene|" + geometry.file, read.ok ? simplified(read.mesh, 6000) : Mesh());
+        }
+    }
+    for (const PlacedPiece& placed : shapes.pieces) {
+        const std::string key = StageShapes::piece_key(placed);
+        if (!due(key)) continue;
+        PlacedPiece light = placed;
+        light.piece.plain = true;    // a crowd of light figures, rather than one of fine ones squashed
+        print_shape(key, simplified(placed_piece_mesh(light), placed.piece.kind == "crowd" ? 60000 : 6000));
+    }
+    return 0;
+}
+
+// The rig in looks, for a presentation: on the standard input, for each look, "look" and then a line
+// "<universe> <its levels in hexadecimal>" for each universe. First each fixture type cut where it moves:
+//   moving  <type number> <shape of what stands still> <shape of each part that moves> ...
+// with those shapes as --stage-shapes gives them; then
+//   fixture <uuid> <type number>
+//   look    <number, from 0>
+//   pose    <uuid> <part, from 1> <its placing in the fixture, metres: three axes and the origin>
+//   glow    <uuid> <red> <green> <blue>                 what its lenses show (linear, 0 to 1)
+//   light   <uuid> <from: x y z> <way: x y z> <radius> <beam angle> <field angle> <candela> <red> <green> <blue> <how far> <the side it meets: x y z>
+// lights in metres on the stage, how far until it meets the floor or something that stands (100 at most, then without a side).
+int looks(const std::string& path, const std::string& library_dir) {
+    std::vector<std::map<int, std::vector<uint8_t>>> wanted;
+    for (std::string line; std::getline(std::cin, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line == "look") {
+            wanted.emplace_back();
+            continue;
+        }
+        const size_t space = line.find(' ');
+        long long universe = 0;
+        if (wanted.empty() || space == std::string::npos || !whole_number(line.substr(0, space), universe)) continue;
+        std::vector<uint8_t>& levels = wanted.back()[static_cast<int>(universe)];
+        auto digit = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : 0; };
+        for (size_t i = space + 1; i + 1 < line.size() && levels.size() < 512; i += 2) levels.push_back(static_cast<uint8_t>(digit(line[i]) * 16 + digit(line[i + 1])));
+    }
+    StageShapes shapes;
+    if (!shapes.open(path, library_dir)) return 1;
+    auto metres = [](const Transform& at) {
+        Matrix4 out;
+        const double* axes[3] = {at.u, at.v, at.w};
+        for (size_t row = 0; row < 3; ++row) {
+            for (size_t c = 0; c < 3; ++c) out.m[row][c] = axes[c][row];
+            out.m[row][3] = at.o[row] / 1000.0;
+        }
+        return out;
+    };
+    struct Kind {
+        std::unique_ptr<FixtureModel> model;
+        std::vector<int> moving;
+        int number = 0;
+    };
+    std::map<std::string, Kind> kinds;
+    struct Standing {
+        const RigFixture* fixture;
+        const Kind* kind;
+    };
+    std::vector<Standing> standing;
+    for (const RigFixture& fixture : shapes.rig) {
+        if (fixture.removed || !fixture.placed) continue;
+        std::string key;
+        const StageShapes::Loaded* loaded = shapes.type_of(fixture, key);
+        if (!loaded) continue;
+        const size_t index = StageShapes::mode_of(fixture, loaded->type.fixture);
+        auto found = kinds.find(key + "|" + std::to_string(index));
+        if (found == kinds.end()) {
+            Kind kind;
+            kind.model = std::make_unique<FixtureModel>(loaded->type.fixture, index);
+            kind.moving = moving_parts(*kind.model);
+            kind.number = static_cast<int>(kinds.size());
+            const std::vector<Mesh> parts = fixture_part_meshes(loaded->type.fixture, loaded->type.fixture.modes[index].geometry, &loaded->archive, kind.moving, 700);
+            std::printf("moving\t%d", kind.number);
+            for (size_t p = 0; p < parts.size(); ++p) std::printf("\tm%d.%zu", kind.number, p);
+            std::printf("\n");
+            for (size_t p = 0; p < parts.size(); ++p) print_shape("m" + std::to_string(kind.number) + "." + std::to_string(p), parts[p]);
+            found = kinds.emplace(key + "|" + std::to_string(index), std::move(kind)).first;
+        }
+        standing.push_back({&fixture, &found->second});
+        std::printf("fixture\t%s\t%d\n", field(fixture.uuid).c_str(), found->second.number);
+    }
+    // What light can land on: the scenery and the set pieces, in few triangles.
+    std::vector<Surface> surfaces;
+    std::map<std::string, Mesh> models;
+    for (const MvrObject& object : shapes.scene.objects) {
+        for (const MvrGeometry& geometry : object.geometry) {
+            auto found = models.find(geometry.file);
+            if (found == models.end()) {
+                const MeshResult read = load_scene_mesh(shapes.archive, geometry.file);
+                found = models.emplace(geometry.file, read.ok ? simplified(read.mesh, 3000) : Mesh()).first;
+            }
+            surfaces.push_back(surface_of(found->second, metres(compose(object.world, geometry.local))));
+        }
+    }
+    for (const PlacedPiece& placed : shapes.pieces) surfaces.push_back(surface_of(simplified(placed_piece_mesh(placed), 4000), metres(placed.world)));
+
+    for (size_t number = 0; number < wanted.size(); ++number) {
+        std::printf("look\t%zu\n", number);
+        for (const Standing& one : standing) {
+            const RigFixture& fixture = *one.fixture;
+            const std::string uuid = field(fixture.uuid);
+            const auto universe = wanted[number].find(fixture.universe);
+            const uint8_t* dmx = nullptr;
+            size_t size = 0;
+            if (fixture.universe > 0 && universe != wanted[number].end() && static_cast<size_t>(fixture.address) <= universe->second.size()) {
+                dmx = universe->second.data() + fixture.address - 1;
+                size = universe->second.size() - static_cast<size_t>(fixture.address - 1);
+            }
+            LookOptions options;
+            options.invert_pan = fixture.invert_pan;
+            options.invert_tilt = fixture.invert_tilt;
+            options.pan_offset = fixture.pan_offset;
+            options.tilt_offset = fixture.tilt_offset;
+            options.curve = fixture.dimmer;
+            const FixtureLook look = fixture_look(*one.kind->model, one.kind->moving, dmx, size, options);
+            for (size_t p = 0; p < look.parts.size(); ++p) {
+                const Matrix4& at = look.parts[p];
+                std::printf("pose\t%s\t%zu", uuid.c_str(), p + 1);
+                for (size_t c = 0; c < 4; ++c) std::printf("\t%.5f\t%.5f\t%.5f", at.m[0][c], at.m[1][c], at.m[2][c]);
+                std::printf("\n");
+            }
+            if (look.glow[0] + look.glow[1] + look.glow[2] > 0.003) std::printf("glow\t%s\t%.3f\t%.3f\t%.3f\n", uuid.c_str(), look.glow[0], look.glow[1], look.glow[2]);
+            const Matrix4 at = metres(fixture.world);
+            for (const LookLight& light : look.lights) {
+                double from[3], way[3];
+                for (size_t k = 0; k < 3; ++k) {
+                    from[k] = at.m[k][0] * light.at[0] + at.m[k][1] * light.at[1] + at.m[k][2] * light.at[2] + at.m[k][3];
+                    way[k] = at.m[k][0] * light.way[0] + at.m[k][1] * light.way[1] + at.m[k][2] * light.way[2];
+                }
+                const double length = std::sqrt(way[0] * way[0] + way[1] * way[1] + way[2] * way[2]);
+                if (!(length > 0.0) || !std::isfinite(length)) continue;
+                for (double& part : way) part /= length;
+                Landing landing = land(surfaces, from, way, 100.0);
+                if (way[2] < -1e-4 && from[2] > 0.0 && from[2] / -way[2] < landing.distance) {    // the floor
+                    landing.distance = from[2] / -way[2];
+                    landing.side[0] = landing.side[1] = 0.0;
+                    landing.side[2] = 1.0;
+                }
+                std::printf("light\t%s\t%.3f\t%.3f\t%.3f\t%.5f\t%.5f\t%.5f\t%.3f\t%.2f\t%.2f\t%.1f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\n", uuid.c_str(), from[0], from[1], from[2], way[0],
+                            way[1], way[2], light.radius, light.beam_angle, light.field_angle, light.candela, light.color[0], light.color[1], light.color[2], landing.distance,
+                            landing.side[0], landing.side[1], landing.side[2]);
+            }
+        }
+    }
+    return 0;
+}
+
+// Builds a look without a console: what is asked of fixtures written into the levels of their universes.
+// On the standard input the levels as they are, a line "<universe> <hexadecimal>" each, and then
+//   set   <uuid> <key=value> ...     dimmer 0-1, color r,g,b (linear), zoom (degrees), aim x,y,z (millimetres on
+//                                    the stage), pan, tilt (degrees), gobo (slot, from 1), frost, iris (0-1)
+//   clear <uuid>                     back to how it rests, dark
+// separated by tabs. A fixture whose universe is not among the levels starts from how it rests, dark. Prints
+//   levels <universe> <hexadecimal>  every universe, changed or not
+//   cannot <uuid> <key,key...>       what a fixture has nothing for ("patch": it has no address)
+int program(const std::string& path, const std::string& library_dir) {
+    std::map<int, std::vector<uint8_t>> levels;
+    struct Asked {
+        std::string uuid;
+        Wish wish;
+        bool clear = false;
+    };
+    std::vector<Asked> asked;
+    for (std::string line; std::getline(std::cin, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        if (line[0] >= '0' && line[0] <= '9') {
+            const size_t space = line.find(' ');
+            long long universe = 0;
+            if (space == std::string::npos || !whole_number(line.substr(0, space), universe) || universe < 1 || universe > 32767) continue;
+            std::vector<uint8_t>& data = levels[static_cast<int>(universe)];
+            auto digit = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : 0; };
+            for (size_t i = space + 1; i + 1 < line.size() && data.size() < 512; i += 2) data.push_back(static_cast<uint8_t>(digit(line[i]) * 16 + digit(line[i + 1])));
+            continue;
+        }
+        std::vector<std::string> parts;
+        for (size_t start = 0; start <= line.size();) {
+            size_t end = line.find('\t', start);
+            if (end == std::string::npos) end = line.size();
+            parts.push_back(line.substr(start, end - start));
+            start = end + 1;
+        }
+        Asked one;
+        one.clear = parts[0] == "clear";
+        if (parts.size() < 2 || (parts[0] != "set" && !one.clear)) {
+            std::printf("error\ta line that asks for nothing\n");
+            return 1;
+        }
+        one.uuid = parts[1];
+        for (size_t k = 2; k < parts.size(); ++k) {
+            const size_t equals = parts[k].find('=');
+            const std::string key = parts[k].substr(0, equals);
+            std::vector<double> numbers;
+            bool good = equals != std::string::npos;
+            for (size_t start = equals + 1; good && start <= parts[k].size();) {
+                size_t end = parts[k].find(',', start);
+                if (end == std::string::npos) end = parts[k].size();
+                const std::string written = parts[k].substr(start, end - start);
+                char* stop = nullptr;
+                const double value = std::strtod(written.c_str(), &stop);
+                good = !written.empty() && *stop == '\0' && std::isfinite(value) && std::fabs(value) <= 5e6;
+                numbers.push_back(value);
+                start = end + 1;
+            }
+            good = good && numbers.size() == (key == "color" || key == "aim" ? 3u : 1u);
+            if (good && key == "dimmer") one.wish.dimmer = numbers[0];
+            else if (good && key == "color") one.wish.color = {numbers[0], numbers[1], numbers[2]};
+            else if (good && key == "zoom") one.wish.zoom = numbers[0];
+            else if (good && key == "aim") one.wish.aim = {numbers[0], numbers[1], numbers[2]};
+            else if (good && key == "pan") one.wish.pan = numbers[0];
+            else if (good && key == "tilt") one.wish.tilt = numbers[0];
+            else if (good && key == "gobo") one.wish.gobo = static_cast<int>(numbers[0]);
+            else if (good && key == "frost") one.wish.frost = numbers[0];
+            else if (good && key == "iris") one.wish.iris = numbers[0];
+            else {
+                std::printf("error\t%s cannot be asked for\n", field(parts[k]).c_str());
+                return 1;
+            }
+        }
+        asked.push_back(std::move(one));
+    }
+    StageShapes shapes;
+    if (!shapes.open(path, library_dir)) return 1;
+    std::map<std::string, std::unique_ptr<FixtureModel>> models;
+    for (const Asked& one : asked) {
+        const RigFixture* found = nullptr;
+        for (const RigFixture& fixture : shapes.rig) {
+            if (same_id(fixture.uuid, one.uuid) && !fixture.removed) found = &fixture;
+        }
+        if (!found) {
+            std::printf("error\tthe show has no such fixture\n");
+            return 1;
+        }
+        std::string key;
+        const StageShapes::Loaded* loaded = shapes.type_of(*found, key);
+        if (found->universe <= 0 || !loaded) {
+            std::printf("cannot\t%s\t%s\n", field(found->uuid).c_str(), loaded ? "patch" : "type");
+            continue;
+        }
+        const size_t index = StageShapes::mode_of(*found, loaded->type.fixture);
+        std::unique_ptr<FixtureModel>& model = models[key + "|" + std::to_string(index)];
+        if (!model) model = std::make_unique<FixtureModel>(loaded->type.fixture, index);
+        // Its own slots out of its universe; one that nothing was said of yet rests, dark.
+        std::vector<uint8_t> frame = model->evaluator().default_frame();
+        const size_t length = frame.size(), first = static_cast<size_t>(found->address - 1);
+        std::vector<uint8_t>& universe = levels[found->universe];
+        if (one.clear || universe.size() < std::min<size_t>(512, first + length)) model->set_dark(frame);
+        else std::copy(universe.begin() + static_cast<std::ptrdiff_t>(first), universe.begin() + static_cast<std::ptrdiff_t>(std::min<size_t>(universe.size(), first + length)), frame.begin());
+        Wish wish = one.wish;
+        if (wish.aim) {    // from the stage's millimetres to the fixture's own metres
+            const Transform& at = found->world;
+            const double away[3] = {(*wish.aim)[0] - at.o[0], (*wish.aim)[1] - at.o[1], (*wish.aim)[2] - at.o[2]};
+            const double* axes[3] = {at.u, at.v, at.w};
+            for (size_t k = 0; k < 3; ++k) (*wish.aim)[k] = (away[0] * axes[k][0] + away[1] * axes[k][1] + away[2] * axes[k][2]) / 1000.0;
+        }
+        LookOptions options;
+        options.invert_pan = found->invert_pan;
+        options.invert_tilt = found->invert_tilt;
+        options.pan_offset = found->pan_offset;
+        options.tilt_offset = found->tilt_offset;
+        options.curve = found->dimmer;
+        const CannotDo cannot = grant(*model, frame, wish, options);
+        if (!cannot.empty()) {
+            std::string list;
+            for (const std::string& what : cannot) list += (list.empty() ? "" : ",") + what;
+            std::printf("cannot\t%s\t%s\n", field(found->uuid).c_str(), list.c_str());
+        }
+        if (universe.size() < std::min<size_t>(512, first + length)) universe.resize(std::min<size_t>(512, first + length), 0);
+        for (size_t k = 0; k < length && first + k < universe.size(); ++k) universe[first + k] = frame[k];
+    }
+    for (const auto& [universe, data] : levels) {
+        std::string hex;
+        static const char digits[] = "0123456789abcdef";
+        for (uint8_t value : data) {
+            hex += digits[value >> 4];
+            hex += digits[value & 15];
+        }
+        std::printf("levels\t%d\t%s\n", universe, hex.c_str());
+    }
+    return 0;
+}
+
+bool same_place(const Transform& a, const Transform& b) {
+    for (int k = 0; k < 3; ++k) {
+        if (std::fabs(a.u[k] - b.u[k]) > 1e-9 || std::fabs(a.v[k] - b.v[k]) > 1e-9 || std::fabs(a.w[k] - b.w[k]) > 1e-9 || std::fabs(a.o[k] - b.o[k]) > 1e-6) return false;
+    }
+    return true;
+}
+
+// Moves things of a show together or each its own way, in one go. A line each on the standard input:
+//   fixture | object <uuid> <dx> <dy> <dz> <degrees> <x> <y>
+// moved by so many millimetres after being turned by so many degrees about the vertical through
+// x, y (anticlockwise from above). Prints "moved <count>".
+int shift(const std::string& path, const std::string& library_dir) {
+    Archive archive;
+    std::string error;
+    if (!archive.open_file(path, error)) {
+        std::printf("error\t%s\n", field(error).c_str());
+        return 1;
+    }
+    const MvrResult result = load_mvr(archive);
+    if (!result.ok) {
+        std::printf("error\tits scene description cannot be read\n");
+        return 1;
+    }
+    ShowEdits edits = read_edits(path);
+    const std::vector<RigFixture> rig = rig_of(result.scene, path, library_dir);
+    const std::vector<bool> changeable = changeable_objects(result.scene);
+    size_t moved = 0;
+    for (std::string line; std::getline(std::cin, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        std::vector<std::string> parts;
+        for (size_t start = 0; start <= line.size();) {
+            size_t end = line.find('\t', start);
+            if (end == std::string::npos) end = line.size();
+            parts.push_back(line.substr(start, end - start));
+            start = end + 1;
+        }
+        double numbers[6] = {0, 0, 0, 0, 0, 0};
+        bool good = parts.size() == 8 && (parts[0] == "fixture" || parts[0] == "object");
+        for (size_t k = 0; good && k < 6; ++k) {
+            char* end = nullptr;
+            numbers[k] = std::strtod(parts[k + 2].c_str(), &end);
+            good = !parts[k + 2].empty() && *end == '\0' && std::isfinite(numbers[k]) && std::fabs(numbers[k]) <= 5e6;
+        }
+        if (!good) {
+            std::printf("error\ta line that is not a move\n");
+            return 1;
+        }
+        const double c = std::cos(numbers[3] * 3.14159265358979323846 / 180.0), sine = std::sin(numbers[3] * 3.14159265358979323846 / 180.0);
+        auto move = [&](Transform& at) {
+            if (numbers[3] != 0.0) {
+                for (double* axis : {at.u, at.v, at.w}) {
+                    const double x = axis[0], y = axis[1];
+                    axis[0] = c * x - sine * y;
+                    axis[1] = sine * x + c * y;
+                }
+                const double x = at.o[0] - numbers[4], y = at.o[1] - numbers[5];
+                at.o[0] = numbers[4] + c * x - sine * y;
+                at.o[1] = numbers[5] + sine * x + c * y;
+            }
+            for (int k = 0; k < 3; ++k) at.o[k] += numbers[k];
+        };
+        if (parts[0] == "fixture") {
+            const RigFixture* found = nullptr;
+            for (const RigFixture& fixture : rig) {
+                if (same_id(fixture.uuid, parts[1])) found = &fixture;
+            }
+            if (!found || found->removed || !found->placed) {
+                std::printf("error\t%s\n", found && !found->removed ? "a fixture without a position cannot be moved" : "the show has no such fixture");
+                return 1;
+            }
+            if (AddedFixture* added = edits.added_of(parts[1])) {
+                move(added->world);
+            } else if (found->source) {
+                Transform world = found->world;
+                move(world);
+                FixtureEdit& edit = edits.edit_of(found->uuid);
+                if (found->source->placed && same_place(world, found->source->world)) edit.world.reset();
+                else edit.world = world;
+            }
+        } else {
+            const MvrObject* found = nullptr;
+            for (size_t i = 0; i < result.scene.objects.size(); ++i) {
+                if (changeable[i] && same_id(result.scene.objects[i].uuid, parts[1])) found = &result.scene.objects[i];
+            }
+            if (!found) {
+                std::printf("error\tthe show has no such object\n");
+                return 1;
+            }
+            ObjectEdit& edit = edits.object_of(found->uuid);
+            Transform world = edit.world ? *edit.world : found->world;
+            move(world);
+            if (same_place(world, found->world)) edit.world.reset();
+            else edit.world = world;
+        }
+        ++moved;
+    }
+    if (moved > 0 && !write_edits(path, edits)) {
+        std::printf("error\tthe show's changes could not be saved\n");
+        return 1;
+    }
+    std::printf("moved\t%zu\n", moved);
+    return 0;
+}
+
+// Fixtures like others of the show, as added fixtures. A line each on the standard input:
+//   <uuid> <its type's file in the fixture library> <dx> <dy> <dz> [mirror]
+// each that many millimetres from the one it is like, or from where that one would be on the other
+// side of the stage's centre line (x = 0), looking the mirrored way; in its mode, unpatched, called
+// by the next number of its name. Prints "added <uuid>" for each, in order.
+int copy_fixtures(const std::string& path, const std::string& library_dir) {
+    const MvrResult result = load_mvr_file(path);
+    if (!result.ok) {
+        std::printf("error\tits scene description cannot be read\n");
+        return 1;
+    }
+    ShowEdits edits = read_edits(path);
+    const std::vector<RigFixture> rig = rig_of(result.scene, path, library_dir);
+    // "MH 12" is number 12 of the "MH "s.
+    auto split = [](const std::string& name, std::string& stem) {
+        size_t digits = name.size();
+        while (digits > 0 && name[digits - 1] >= '0' && name[digits - 1] <= '9' && name.size() - digits < 9) --digits;
+        stem = name.substr(0, digits);
+        long long number = 0;
+        return whole_number(name.substr(digits), number) ? number : 0;
+    };
+    std::map<std::string, long long> highest;
+    for (const RigFixture& fixture : rig) {
+        std::string stem;
+        const long long number = split(fixture.name, stem);
+        highest[stem] = std::max(highest[stem], number);
+    }
+    std::vector<std::string> made;
+    for (std::string line; std::getline(std::cin, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        std::vector<std::string> parts;
+        for (size_t start = 0; start <= line.size();) {
+            size_t end = line.find('\t', start);
+            if (end == std::string::npos) end = line.size();
+            parts.push_back(line.substr(start, end - start));
+            start = end + 1;
+        }
+        const RigFixture* found = nullptr;
+        for (const RigFixture& fixture : rig) {
+            if (!parts.empty() && same_id(fixture.uuid, parts[0]) && !fixture.removed) found = &fixture;
+        }
+        double by[3] = {0, 0, 0};
+        const bool mirror = parts.size() == 6 && parts[5] == "mirror";
+        bool good = (parts.size() == 5 || mirror) && found && !parts[1].empty() && parts[1].find_first_of("/\\:") == std::string::npos;
+        for (size_t k = 0; good && k < 3; ++k) {
+            char* end = nullptr;
+            by[k] = std::strtod(parts[k + 2].c_str(), &end);
+            good = !parts[k + 2].empty() && *end == '\0' && std::isfinite(by[k]) && std::fabs(by[k]) <= 5e6;
+        }
+        if (!good) {
+            std::printf("error\t%s\n", found ? "a line that is not a copy" : "the show has no such fixture");
+            return 1;
+        }
+        AddedFixture twin;
+        twin.uuid = new_uuid();
+        std::string stem;
+        split(found->name, stem);
+        if (stem.empty()) stem = "Fixture ";
+        else if (stem == found->name && stem.back() != ' ') stem += ' ', highest[stem] = std::max(highest[stem], 1LL);
+        twin.name = stem + std::to_string(++highest[stem]);
+        twin.gdtf = parts[1];
+        twin.mode = found->mode;
+        twin.world = found->world;
+        if (mirror) {
+            // The reflection of a thing that is alike on both sides is that thing turned: its own X the other way round.
+            twin.world.u[1] = -twin.world.u[1];
+            twin.world.u[2] = -twin.world.u[2];
+            twin.world.v[0] = -twin.world.v[0];
+            twin.world.w[0] = -twin.world.w[0];
+            twin.world.o[0] = -twin.world.o[0];
+        }
+        for (int k = 0; k < 3; ++k) twin.world.o[k] += by[k];
+        twin.invert_pan = found->invert_pan;    // its own and its type's, together: a type's corrections are for the type's own fixtures
+        twin.invert_tilt = found->invert_tilt;
+        if (found->own_pixels) twin.pixels = found->pixels;
+        if (!found->barn_doors.empty()) twin.barn_doors = found->barn_doors;
+        made.push_back(twin.uuid);
+        edits.added.push_back(std::move(twin));
+    }
+    if (!made.empty() && !write_edits(path, edits)) {
+        std::printf("error\tthe show's changes could not be saved\n");
+        return 1;
+    }
+    for (const std::string& uuid : made) std::printf("added\t%s\n", uuid.c_str());
+    return 0;
+}
+
+// Changes the MVR's own scenery: x y z (millimetres), rx ry rz (degrees, as for fixtures), scalex
+// scaley scalez (how many times its models' own size it is, along its own axes), removed=0|1,
+// reset=place. Several uuids separated by commas get the same.
+int set_objects(const std::string& path, const std::string& uuids, const std::vector<std::string>& settings) {
+    const MvrResult result = load_mvr_file(path);
+    if (!result.ok) {
+        std::printf("error\tits scene description cannot be read\n");
+        return 1;
+    }
+    std::map<std::string, double> numbers;
+    bool reset = false;
+    for (const std::string& setting : settings) {
+        const size_t equals = setting.find('=');
+        const std::string key = setting.substr(0, equals), value = equals == std::string::npos ? "" : setting.substr(equals + 1);
+        if (setting == "reset=place") {
+            reset = true;
+            continue;
+        }
+        bool known = false;
+        for (const char* name : {"x", "y", "z", "rx", "ry", "rz", "scalex", "scaley", "scalez", "removed"}) known = known || key == name;
+        char* end = nullptr;
+        const double number = std::strtod(value.c_str(), &end);
+        const bool scale = key.compare(0, 5, "scale") == 0;
+        if (!known || value.empty() || *end != '\0' || !std::isfinite(number) || std::fabs(number) > 5e6 || (scale && !(number >= 1e-6 && number <= 1e6))) {
+            std::printf("error\t%s cannot be set\n", field(setting).c_str());
+            return 1;
+        }
+        numbers[key] = number;
+    }
+    const std::vector<bool> changeable = changeable_objects(result.scene);
+    ShowEdits edits = read_edits(path);
+    size_t changed = 0;
+    for (size_t start = 0; start <= uuids.size();) {
+        size_t end = uuids.find(',', start);
+        if (end == std::string::npos) end = uuids.size();
+        const std::string uuid = uuids.substr(start, end - start);
+        start = end + 1;
+        if (uuid.empty()) continue;
+        const MvrObject* found = nullptr;
+        for (size_t i = 0; i < result.scene.objects.size(); ++i) {
+            if (changeable[i] && same_id(result.scene.objects[i].uuid, uuid)) found = &result.scene.objects[i];
+        }
+        if (!found) {
+            std::printf("error\tthe show has no such object\n");
+            return 1;
+        }
+        ObjectEdit& edit = edits.object_of(found->uuid);
+        if (reset) edit.world.reset();
+        if (numbers.count("removed")) edit.removed = numbers["removed"] != 0.0;
+        Transform world = edit.world ? *edit.world : found->world;
+        double* axes[3] = {world.u, world.v, world.w};
+        double sizes[3];
+        for (int k = 0; k < 3; ++k) sizes[k] = std::sqrt(axes[k][0] * axes[k][0] + axes[k][1] * axes[k][1] + axes[k][2] * axes[k][2]);
+        const char* places[3] = {"x", "y", "z"};
+        const char* turns[3] = {"rx", "ry", "rz"};
+        const char* scales[3] = {"scalex", "scaley", "scalez"};
+        for (int k = 0; k < 3; ++k) {
+            if (numbers.count(places[k])) world.o[k] = numbers[places[k]];
+        }
+        if (numbers.count("rx") || numbers.count("ry") || numbers.count("rz")) {
+            // A mirrored placing stays mirrored: the third axis keeps to its side of the first two.
+            const double side = (axes[0][1] * axes[1][2] - axes[0][2] * axes[1][1]) * axes[2][0] + (axes[0][2] * axes[1][0] - axes[0][0] * axes[1][2]) * axes[2][1] +
+                                (axes[0][0] * axes[1][1] - axes[0][1] * axes[1][0]) * axes[2][2];
+            for (int k = 0; k < 3; ++k) {
+                for (int a = 0; a < 3; ++a) axes[k][a] /= sizes[k] > 0.0 ? sizes[k] : 1.0;
+            }
+            double angles[3];
+            turn_angles(world, angles);
+            for (int k = 0; k < 3; ++k) {
+                if (numbers.count(turns[k])) angles[k] = numbers[turns[k]];
+            }
+            set_turn_angles(world, angles);
+            for (int k = 0; k < 3; ++k) {
+                for (int a = 0; a < 3; ++a) axes[k][a] *= sizes[k] * (k == 2 && side < 0.0 ? -1.0 : 1.0);
+            }
+        }
+        for (int k = 0; k < 3; ++k) {
+            if (!numbers.count(scales[k]) || !(sizes[k] > 0.0)) continue;
+            for (int a = 0; a < 3; ++a) axes[k][a] *= numbers[scales[k]] / sizes[k];
+        }
+        if (same_place(world, found->world)) edit.world.reset();
+        else edit.world = world;
+        ++changed;
+    }
+    if (changed == 0) {
+        std::printf("error\tsay which objects\n");
+        return 1;
+    }
+    if (!write_edits(path, edits)) {
+        std::printf("error\tthe show's changes could not be saved\n");
+        return 1;
+    }
+    std::printf("set\t%zu\n", changed);
+    return 0;
+}
+
 // The video screens of a rig, one line each:
 //   screen <uuid> <name> <layer> <class> <width> <height> <placing> <source type> <source>
 // Millimetres. The placing is that of the picture's middle: its first axis runs to the picture's
@@ -820,11 +1726,12 @@ int screens(const std::string& path) {
         std::printf("error\t%s\n", field(error).c_str());
         return 1;
     }
-    const MvrResult result = load_mvr(archive);
+    MvrResult result = load_mvr(archive);
     if (!result.ok) {
         std::printf("error\tits scene description cannot be read\n");
         return 1;
     }
+    apply_object_edits(result.scene, read_edits(path));
     for (const ScreenFace& face : screen_faces(result.scene, archive)) {
         const Transform& at = face.world;
         std::printf("screen\t%s\t%s\t%s\t%s\t%.1f\t%.1f\t%.5f\t%.5f\t%.5f\t%.5f\t%.5f\t%.5f\t%.5f\t%.5f\t%.5f\t%.1f\t%.1f\t%.1f\t%s\t%s\n",
@@ -985,6 +1892,151 @@ int wheels_of(const Archive& gdtf, const char* label) {
     return 0;
 }
 
+// --wheel-list rig.mvr library out_folder: the wheels of every fixture type on stage, for the paperwork.
+//   wtype <type> <fixtures on stage>
+//   wheel <type> <wheel> <kind: colour, gobo, prism or other>
+//   wslot <type> <wheel> <number from 1> <name> <r> <g> <b> <picture>
+// r g b are the slot's colour in sRGB, 0 to 255 (- where the slot has none); <picture> is a PPM file
+// written into out_folder for a slot with a picture (its light as the beam has it: white passes,
+// black stops), at most 96 pixels across, or "-".
+int wheel_list(const std::string& path, const std::string& library_dir, const std::string& out_dir) {
+    Archive archive;
+    std::string error;
+    if (!archive.open_file(path, error)) {
+        std::printf("error\t%s\n", field(error).c_str());
+        return 1;
+    }
+    MvrResult result = load_mvr(archive);
+    if (!result.ok) {
+        std::printf("error\tits scene description cannot be read\n");
+        return 1;
+    }
+    struct Loaded {
+        Archive archive;
+        GdtfResult type;
+        std::string spec;
+        size_t count = 0;
+    };
+    std::map<std::string, std::unique_ptr<Loaded>> types;
+    std::vector<std::string> order;
+    for (const RigFixture& fixture : rig_of(result.scene, path, library_dir)) {
+        if (fixture.removed) continue;
+        const std::string entry = fixture.from_library ? fixture.gdtf : find_gdtf_entry(archive, fixture.gdtf);
+        if (entry.empty()) continue;
+        const std::string key = (fixture.from_library ? "library|" : "") + entry;
+        auto found = types.find(key);
+        if (found == types.end()) {
+            auto loaded = std::make_unique<Loaded>();
+            bool opened = false;
+            if (fixture.from_library) {
+                opened = !library_dir.empty() && loaded->archive.open_file(library_dir + "/" + entry, error);
+            } else {
+                std::vector<uint8_t> bytes;
+                opened = archive.read(entry, bytes) && loaded->archive.open_memory(std::move(bytes), error);
+            }
+            if (opened) loaded->type = load_gdtf(loaded->archive);
+            loaded->spec = fixture.gdtf;
+            found = types.emplace(key, std::move(loaded)).first;
+            order.push_back(key);
+        }
+        ++found->second->count;
+    }
+    auto srgb = [](double linear) {
+        linear = std::clamp(linear, 0.0, 1.0);
+        const double encoded = linear <= 0.0031308 ? 12.92 * linear : 1.055 * std::pow(linear, 1.0 / 2.4) - 0.055;
+        return static_cast<int>(std::lround(encoded * 255.0));
+    };
+    size_t pictures = 0;
+    for (const std::string& key : order) {
+        const Loaded& loaded = *types[key];
+        if (!loaded.type.ok) continue;
+        std::printf("wtype\t%s\t%zu\n", field(loaded.spec).c_str(), loaded.count);
+        for (const Wheel& wheel : loaded.type.fixture.wheels) {
+            bool pictured = false, faceted = false, coloured = false;
+            for (const WheelSlot& slot : wheel.slots) {
+                pictured = pictured || !slot.media_file.empty();
+                faceted = faceted || !slot.facets.empty();
+                coloured = coloured || slot.color.Y < 99.0 || std::fabs(slot.color.x - 0.3127) > 0.01 || std::fabs(slot.color.y - 0.3290) > 0.01;
+            }
+            const char* kind = faceted ? "prism" : pictured ? "gobo" : coloured ? "colour" : "other";
+            std::printf("wheel\t%s\t%s\t%s\n", field(loaded.spec).c_str(), field(wheel.name).c_str(), kind);
+            for (size_t s = 0; s < wheel.slots.size(); ++s) {
+                const WheelSlot& slot = wheel.slots[s];
+                std::string colour = "-\t-\t-";
+                if (!pictured && !faceted) {
+                    ColorRGB rgb = to_linear_srgb(slot.color);
+                    colour = std::to_string(srgb(rgb.r)) + "\t" + std::to_string(srgb(rgb.g)) + "\t" + std::to_string(srgb(rgb.b));
+                }
+                std::string written = "-";
+                if (!slot.media_file.empty() && !out_dir.empty()) {
+                    const ImageResult picture = load_wheel_image(loaded.archive, slot);
+                    if (picture.ok && !picture.image.empty()) {
+                        // What the slot lets through, scaled down to at most 96 pixels across, as a PPM: simple for anything to read.
+                        const Image light = gobo_transmission(picture.image);
+                        const int side = std::max(light.width, light.height);
+                        const int step = std::max(1, (side + 95) / 96);
+                        const int w = light.width / step, h = light.height / step;
+                        if (w > 0 && h > 0) {
+                            std::string data = "P6\n" + std::to_string(w) + " " + std::to_string(h) + "\n255\n";
+                            for (int y = 0; y < h; ++y) {
+                                for (int x = 0; x < w; ++x) {
+                                    const size_t at = (static_cast<size_t>(y * step) * static_cast<size_t>(light.width) + static_cast<size_t>(x * step)) * 4;
+                                    data += static_cast<char>(light.rgba[at]);
+                                    data += static_cast<char>(light.rgba[at + 1]);
+                                    data += static_cast<char>(light.rgba[at + 2]);
+                                }
+                            }
+                            const std::string file = out_dir + "/slot-" + std::to_string(++pictures) + ".ppm";
+                            std::ofstream out = write_stream(file);
+                            out.write(data.data(), static_cast<std::streamsize>(data.size()));
+                            if (out.good()) written = file;
+                        }
+                    }
+                }
+                std::printf("wslot\t%s\t%s\t%zu\t%s\t%s\t%s\n", field(loaded.spec).c_str(), field(wheel.name).c_str(), s + 1, field(slot.name).c_str(),
+                            colour.c_str(), field(written).c_str());
+            }
+        }
+    }
+    return 0;
+}
+
+// --picture in.png out.ppm [largest side]: a PNG as a PPM (its colours over white where it is see-through),
+// no more than the largest side across (default 600), for the paperwork's logo. Answers "picture <w> <h>".
+int picture_to_ppm(const std::string& in, const std::string& out, int largest) {
+    std::ifstream source = read_stream(in);
+    const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(source)), std::istreambuf_iterator<char>());
+    if (!source.good() && !source.eof()) {
+        std::printf("error\tthe picture cannot be read\n");
+        return 1;
+    }
+    const ImageResult picture = parse_png(bytes.data(), bytes.size());
+    if (!picture.ok || picture.image.empty()) {
+        std::printf("error\tit is not a PNG picture Openviz can read\n");
+        return 1;
+    }
+    const Image& image = picture.image;
+    const int side = std::max(image.width, image.height);
+    const int step = std::max(1, (side + largest - 1) / std::max(largest, 1));
+    const int w = image.width / step, h = image.height / step;
+    std::string data = "P6\n" + std::to_string(w) + " " + std::to_string(h) + "\n255\n";
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const size_t at = (static_cast<size_t>(y * step) * static_cast<size_t>(image.width) + static_cast<size_t>(x * step)) * 4;
+            const int alpha = image.rgba[at + 3];
+            for (int c = 0; c < 3; ++c) data += static_cast<char>((image.rgba[at + static_cast<size_t>(c)] * alpha + 255 * (255 - alpha)) / 255);
+        }
+    }
+    std::ofstream file = write_stream(out);
+    file.write(data.data(), static_cast<std::streamsize>(data.size()));
+    if (!file.good()) {
+        std::printf("error\tthe picture cannot be written\n");
+        return 1;
+    }
+    std::printf("picture\t%d\t%d\n", w, h);
+    return 0;
+}
+
 // clusters <mode> <beams> <drawn as> then "cluster <members> <radius in metres> <leader's part>" for each
 // set of beams that is drawn as one (see BeamCluster).
 int clusters_of(const Archive& gdtf, const char* label) {
@@ -1062,6 +2114,29 @@ int pixels_of(const Archive& gdtf, const char* label) {
                 }
             }
         }
+    }
+    return 0;
+}
+
+// A model file as a set piece would have it: --model <file> [units] [up].
+//   model <vertices> <triangles> <width> <depth> <height>     metres, Z up
+//   material <name> <r> <g> <b> <roughness> <metallic> <picture bytes> <two-sided 0|1>
+//   warning <what>        what its reader left out or could not read
+int model_of(const std::string& path, const std::string& units, const std::string& up) {
+    const MeshResult result = load_model_file(path, units, up);
+    for (const Diagnostic& item : result.diagnostics.items) {
+        std::printf("%s\t%s\n", item.severity == Severity::Error ? "error" : "warning", field(item.message).c_str());
+    }
+    if (!result.ok) {
+        if (result.diagnostics.count(Severity::Error) == 0) std::printf("error\tit cannot be read as a model\n");
+        return 1;
+    }
+    std::printf("model\t%zu\t%zu\t%.4f\t%.4f\t%.4f\n", result.mesh.positions.size() / 3, result.mesh.triangles.size() / 3, result.native_size[0],
+                result.native_size[1], result.native_size[2]);
+    for (const MeshMaterial& material : result.mesh.materials) {
+        std::printf("material\t%s\t%.4f\t%.4f\t%.4f\t%.3f\t%.3f\t%zu\t%d\n", field(material.name).c_str(), static_cast<double>(material.color[0]),
+                    static_cast<double>(material.color[1]), static_cast<double>(material.color[2]), static_cast<double>(material.roughness),
+                    static_cast<double>(material.metallic), material.image.size(), material.double_sided ? 1 : 0);
     }
     return 0;
 }
@@ -1396,8 +2471,11 @@ int set_pixel_order(const std::string& path, const std::string& spec, const std:
 //   pixelinvert= pixelnormal=   rows of pixels (comma-separated) to run end to end the other way, or the right way
 //   pixelswap= pixelunswap=     kinds of row whose rows trade places, or not: each on top of the order the fixture
 //                       has, and kept as its own (see PixelOrder); an order that comes to its type's is not kept
-//   reset=              place, patch, mode, name, invert, type, pixels or all: back to what the rig file says
-//                       (pixels: back to its type's pixel order)
+//   barntop= barnright= barnbottom= barnleft=   0 to 1: how far each leaf of its barn doors comes in (0 at
+//                       the beam's rim, 0.5 at its centre); barnturn= degrees the set is turned about the beam.
+//                       What is not named stays as it is; all leaves open is no barn doors
+//   reset=              place, patch, mode, name, invert, type, pixels, barndoors or all: back to what the rig
+//                       file says (pixels: back to its type's pixel order; barndoors: none)
 //
 // Answers "set <uuid>" for every fixture, or one "error" line and nothing changed. Aiming adds
 // "aimed <uuid>" for each fixture turned, and "notaimed <uuid> <why>" for each that was not: it
@@ -1425,7 +2503,8 @@ int set_fixtures(const std::string& path, const std::string& library_dir, const 
     }
     static const char* const known[] = {"x", "y", "z", "dx", "dy", "dz", "stepx", "stepy", "stepz", "rx", "ry", "rz", "spin", "aimx", "aimy", "aimz", "universe",
                                         "address", "mode", "name", "number", "id", "invertpan", "inverttilt", "type", "reset",
-                                        "pixelinvert", "pixelnormal", "pixelswap", "pixelunswap"};
+                                        "pixelinvert", "pixelnormal", "pixelswap", "pixelunswap", "barntop", "barnright", "barnbottom", "barnleft",
+                                        "barnturn"};
     for (const auto& [key, value] : wanted) {
         bool found = false;
         for (const char* name : known) found = found || key == name;
@@ -1484,8 +2563,8 @@ int set_fixtures(const std::string& path, const std::string& library_dir, const 
     // Numbers first, so that nothing is half done when one of them is wrong.
     const std::string reset = has("reset") ? wanted["reset"] : "";
     if (!reset.empty() && reset != "place" && reset != "patch" && reset != "mode" && reset != "name" && reset != "invert" && reset != "type" && reset != "pixels" &&
-        reset != "all") {
-        std::printf("error\treset takes place, patch, mode, name, invert, type, pixels or all\n");
+        reset != "barndoors" && reset != "all") {
+        std::printf("error\treset takes place, patch, mode, name, invert, type, pixels, barndoors or all\n");
         return 1;
     }
     const bool retyping = has("type") || reset == "type" || reset == "all";
@@ -1520,6 +2599,18 @@ int set_fixtures(const std::string& path, const std::string& library_dir, const 
     }
     std::vector<std::string> aimed, not_aimed;
     const bool pixel_change = has("pixelinvert") || has("pixelnormal") || has("pixelswap") || has("pixelunswap");
+    // Barn doors: each leaf named, and the turn, on top of what the fixture has.
+    const char* leaf_keys[4] = {"barntop", "barnright", "barnbottom", "barnleft"};
+    double leaves[4] = {0, 0, 0, 0};
+    bool leaf_named[4] = {false, false, false, false};
+    for (int k = 0; k < 4; ++k) {
+        if (has(leaf_keys[k])) {
+            leaves[k] = real(leaf_keys[k], 0.0, 1.0);
+            leaf_named[k] = true;
+        }
+    }
+    const double barn_turn = has("barnturn") ? real("barnturn", -360.0, 360.0) : 0.0;
+    const bool barn_change = has("barntop") || has("barnright") || has("barnbottom") || has("barnleft") || has("barnturn");
     std::vector<std::string> pixel_names_used;
     if (has("universe") != has("address") && !(has("universe") && wanted["universe"] == "0")) {
         std::printf("error\ta patch is a universe and an address; universe=0 unpatches\n");
@@ -1854,6 +2945,21 @@ int set_fixtures(const std::string& path, const std::string& library_dir, const 
                 own = order;
             }
         }
+
+        // --- its barn doors
+        if (reset == "barndoors" || reset == "all" || barn_change) {
+            BarnDoors doors = reset == "barndoors" || reset == "all" ? BarnDoors() : now.barn_doors;
+            for (int k = 0; k < 4; ++k) {
+                if (leaf_named[k]) doors.cut[k] = leaves[k];
+            }
+            if (has("barnturn")) doors.degrees = barn_turn;
+            std::optional<BarnDoors>& own = added ? added->barn_doors : edit.barn_doors;
+            if (doors.empty()) {
+                own.reset();
+            } else {
+                own = doors;
+            }
+        }
     }
     for (const char* key : {"pixelinvert", "pixelnormal", "pixelswap", "pixelunswap"}) {
         for (const std::string& name : parse_pixel_list(has(key) ? wanted[key] : std::string())) {
@@ -2055,6 +3161,19 @@ int state_of(const std::string& path, const std::string& mode_name, const std::v
         // How the first gobo and the first prism stand and turn: degrees, degrees a second, and the gobo's shake.
         std::printf("gate\t%s\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\n", field(model.geometry()[static_cast<size_t>(beam.geometry)].name).c_str(), gobo.degrees,
                     gobo.degrees_per_second, gobo.shake_hz, prism.degrees, prism.degrees_per_second);
+        if (const auto& laser = model.geometry()[static_cast<size_t>(beam.geometry)].geometry->laser) {
+            // laser <part> <watts> <pattern> <half across> <half up> <x> <y> <turned> <turning> <beams> <speed> <colour effect> <drawn> <strokes>
+            const viz::LaserLook look = viz::laser_look(beam, *laser, 0.0, 0.0, 0.0);
+            std::printf("laser\t%s\t%.3f\t%s\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%d\t%.3f\t%.3f\t%.3f\t%zu\n", field(model.geometry()[static_cast<size_t>(beam.geometry)].name).c_str(),
+                        laser->watts, viz::to_string(look.pattern), look.half_x, look.half_y, look.x, look.y, look.degrees, beam.layers[0].degrees_per_second, look.beams, beam.laser.speed,
+                        beam.laser.color_effect, look.draw, viz::laser_strokes(look).size());
+        }
+        // What comes and goes by itself, in Hz: the iris pulsing, the frost pulsing, the colour wheel and gobo wheels 1 and 2
+        // jumping at random (or to sound).
+        if (beam.iris_hz > 0.0 || beam.frost_hz > 0.0 || beam.wheel_random_hz > 0.0 || beam.layers[0].random_hz > 0.0 || beam.layers[1].random_hz > 0.0) {
+            std::printf("pulses\t%s\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\n", field(model.geometry()[static_cast<size_t>(beam.geometry)].name).c_str(), beam.iris_hz,
+                        beam.frost_hz, beam.wheel_random_hz, beam.layers[0].random_hz, beam.layers[1].random_hz);
+        }
     }
     return 0;
 }
@@ -2064,6 +3183,8 @@ int state_of(const std::string& path, const std::string& mode_name, const std::v
 int main(int argc, char** argv) {
     if ((argc == 4 || argc == 5) && std::string(argv[1]) == "--export") return export_show(argv[2], argv[3], argc == 5 ? argv[4] : "");
     if (argc == 3 && std::string(argv[1]) == "--uses") return uses(argv[2]);
+    if (argc == 5 && std::string(argv[1]) == "--wheel-list") return wheel_list(argv[2], argv[3], argv[4]);
+    if ((argc == 4 || argc == 5) && std::string(argv[1]) == "--picture") return picture_to_ppm(argv[2], argv[3], argc == 5 ? std::atoi(argv[4]) : 600);
     if (argc >= 5 && std::string(argv[1]) == "--movie") return make_movie(argv[2], argv[3], std::vector<std::string>(argv + 4, argv + argc));
     if (argc == 5 && std::string(argv[1]) == "--panorama") {
         // prefix out.png width: the six views "<prefix>0.png" to "<prefix>5.png" (ahead, right, behind,
@@ -2142,11 +3263,20 @@ int main(int argc, char** argv) {
     if (argc == 4 && std::string(argv[1]) == "--remove-type") return remove_or_restore_type(argv[2], argv[3], false);
     if (argc == 4 && std::string(argv[1]) == "--restore-type") return remove_or_restore_type(argv[2], argv[3], true);
     if (argc == 4 && std::string(argv[1]) == "--patch") return patch(argv[2], argv[3]);
+    if ((argc == 3 || argc == 4) && std::string(argv[1]) == "--channels") return channels_of(argv[2], argc == 4 ? argv[3] : "");
     if ((argc == 3 || argc == 4) && std::string(argv[1]) == "--plot") return plot(argv[2], argc == 4 ? argv[3] : "");
+    if ((argc == 3 || argc == 4) && std::string(argv[1]) == "--stage") return stage(argv[2], argc == 4 ? argv[3] : "");
+    if ((argc == 3 || argc == 4) && std::string(argv[1]) == "--stage-shapes") return stage_shapes(argv[2], argc == 4 ? argv[3] : "");
+    if ((argc == 3 || argc == 4) && std::string(argv[1]) == "--looks") return looks(argv[2], argc == 4 ? argv[3] : "");
+    if ((argc == 3 || argc == 4) && std::string(argv[1]) == "--program") return program(argv[2], argc == 4 ? argv[3] : "");
+    if ((argc == 3 || argc == 4) && std::string(argv[1]) == "--shift") return shift(argv[2], argc == 4 ? argv[3] : "");
+    if (argc == 4 && std::string(argv[1]) == "--copy") return copy_fixtures(argv[2], argv[3]);
+    if (argc >= 5 && std::string(argv[1]) == "--set-object") return set_objects(argv[2], argv[3], std::vector<std::string>(argv + 4, argv + argc));
     if (argc == 3 && std::string(argv[1]) == "--models") return each_fixture_type(argv[2], models_of);
     if (argc == 3 && std::string(argv[1]) == "--wheels") return each_fixture_type(argv[2], wheels_of);
     if (argc == 3 && std::string(argv[1]) == "--clusters") return each_fixture_type(argv[2], clusters_of);
     if (argc == 3 && std::string(argv[1]) == "--pixels") return each_fixture_type(argv[2], pixels_of);
+    if (argc >= 3 && argc <= 5 && std::string(argv[1]) == "--model") return model_of(argv[2], argc > 3 ? argv[3] : "", argc > 4 ? argv[4] : "");
     if (argc == 3 && std::string(argv[1]) == "--summary") return summarize(argv[2]);
     if (argc == 3 && std::string(argv[1]) == "--screens") return screens(argv[2]);
     if ((argc == 3 || argc == 4) && std::string(argv[1]) == "--walls") return walls(argv[2], argc == 4 ? argv[3] : "");

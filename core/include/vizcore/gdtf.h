@@ -83,6 +83,54 @@ struct Emitter {
     std::vector<Measurement> measurements;
 };
 
+// The colour space a fixture's indirect colour channels (ColorRGB_Red and the like) are in: three
+// primaries and a white point. GDTF names three ready-made ones (sRGB, ProPhoto, ANSI E1.54) and
+// lets a file give its own ("Custom").
+struct ColorSpace {
+    std::string name = "Default";
+    std::string mode = "sRGB";
+    ColorCIE red{0.6400, 0.3300, 21.26};
+    ColorCIE green{0.3000, 0.6000, 71.52};
+    ColorCIE blue{0.1500, 0.0600, 7.22};
+    ColorCIE white{0.3127, 0.3290, 100.0};
+
+    // A colour given as amounts of the three primaries (each 0 to 1, linear), as linear sRGB.
+    // Not clamped: a colour outside sRGB has a negative component.
+    VIZCORE_API void to_linear_srgb(const double rgb[3], double out[3]) const;
+};
+
+// The colours a fixture can make, as the corners of a polygon in the CIE xy plane.
+struct Gamut {
+    std::string name;
+    std::vector<ColorCIE> points;
+};
+
+// How a channel function's DMX value becomes its physical value where that is not a straight
+// line: pieces of cubic curves, each starting at a point along the function's DMX range.
+//
+// The spec gives the formula (the piece starting at the last point at or below x gives
+// CFC3 d^3 + CFC2 d^2 + CFC1 d + CFC0 with d = x - the point's DMXPercentage; before the first
+// point, 0) but neither whether x runs to 1 or to 100 nor what the result is a share of, and no
+// file at hand has one to settle it. Read here: x runs to 100 if a point lies beyond 1 or if only
+// that reading brings the curve near full at the top of the range; the result is a share of the
+// way from the function's Min to its Max, as a percentage where it reaches beyond 1.5.
+struct DmxProfilePoint {
+    double dmx_percentage = 0;
+    double coefficient[4] = {0, 0, 0, 0};    // CFC0 to CFC3
+};
+
+struct VIZCORE_API DmxProfile {
+    std::string name;
+    std::vector<DmxProfilePoint> points;    // by rising dmx_percentage
+    double x_scale = 1.0;                   // what the top of the DMX range is: 1 or 100
+    double y_scale = 1.0;                   // what full output is: 1 or 100
+
+    // Sorts the points and works out the two scales. To be called once the points are in.
+    void prepare();
+    // The share of the way from Min to Max, 0 to 1, for a `position` along the DMX range, 0 to 1.
+    double at(double position) const;
+};
+
 struct Model {
     std::string name;
     double length = 0, width = 0, height = 0;    // metres
@@ -117,6 +165,22 @@ struct BeamProperties {
     std::string emitter_spectrum;
 };
 
+// A Laser geometry: what a laser projector sends out and how far it can throw it about. GDTF
+// describes the machine, not what it draws (see vizcore/laser.h for that).
+struct LaserProperties {
+    bool rgb = true;                // ColorType RGB; false: one colour, of `wavelength`
+    double wavelength = 0.0;        // nanometres, for a laser of one colour
+    double watts = 1.0;             // OutputStrength: optical power with everything on
+    double beam_diameter = 0.005;   // metres, where it leaves the projector
+    double divergence = 1.0;        // milliradians, the whole angle the beam opens by (the smallest the file gives)
+    double scan_pan = 60.0;         // degrees across and up that the scanners reach, from edge to edge
+    double scan_tilt = 60.0;
+    double scan_speed = 30.0;       // thousand points a second; not used
+};
+// The luminous flux of a laser at full, in lumens: a watt of green is worth twenty of blue to the eye.
+// White from red, green and blue in the usual shares gives about 230 lumens a watt.
+VIZCORE_API double laser_lumens(const LaserProperties& laser);
+
 // One DMX offset a GeometryReference applies to the channels of the geometry it instances.
 struct GeometryBreak {
     int dmx_break = 1;
@@ -128,7 +192,8 @@ struct Geometry {
     std::string name;
     std::string model;
     Matrix4 position;                      // relative to the parent geometry
-    std::optional<BeamProperties> beam;    // Beam geometries only
+    std::optional<BeamProperties> beam;    // Beam geometries, and Laser ones: there it has the laser's flux, aperture and scan angle, and type None (it throws no cone)
+    std::optional<LaserProperties> laser;  // Laser geometries only
     double electrical_payload = 0;         // WiringObject only: what it is rated to carry or draw, in watts
     std::string reference;                 // GeometryReference only: name of the top-level geometry it instances
     std::vector<GeometryBreak> breaks;     // GeometryReference only
@@ -160,7 +225,11 @@ struct ChannelFunction {
     std::string wheel;
     std::string emitter;
     std::string filter;
-    std::string dmx_profile;           // recorded, not applied yet
+    std::string dmx_profile;           // the DMX profile's name; applied by the evaluator where the file has it
+    std::optional<double> profile_min; // the physical values the profile's output runs between,
+    std::optional<double> profile_max; // where they are not PhysicalFrom and PhysicalTo
+    std::string color_space;           // a colour space of the file other than its default one
+    std::string gamut;
 
     // Mode master: this function is only active while the master channel's value is inside
     // [mode_from, mode_to]. Indices are -1 when the function has no master.
@@ -236,6 +305,10 @@ struct VIZCORE_API FixtureType {
     std::vector<Wheel> wheels;
     std::vector<Emitter> emitters;
     std::vector<Filter> filters;
+    ColorSpace color_space;                          // the default one
+    std::vector<ColorSpace> additional_color_spaces;
+    std::vector<Gamut> gamuts;
+    std::vector<DmxProfile> dmx_profiles;
     std::vector<Model> models;
     std::vector<Geometry> geometries;    // top-level geometries
     std::vector<DmxMode> modes;
@@ -244,6 +317,9 @@ struct VIZCORE_API FixtureType {
     const Wheel* find_wheel(std::string_view wheel_name) const;
     const Emitter* find_emitter(std::string_view emitter_name) const;
     const Filter* find_filter(std::string_view filter_name) const;
+    const DmxProfile* find_dmx_profile(std::string_view profile_name) const;
+    // The colour space of that name, or the default one where there is none of it (or no name).
+    const ColorSpace& color_space_named(std::string_view space_name) const;
     const GdtfAttribute* find_attribute(std::string_view attribute_name) const;
     int find_mode(std::string_view mode_name) const;
 };

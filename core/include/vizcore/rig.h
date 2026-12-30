@@ -142,6 +142,7 @@ struct RigFixture {
     DimmerCurve dimmer = DimmerCurve::Linear;    // its type's dimmer curve in this show
     PixelOrder pixels;            // how it orders its pixels: its own setting, else its type's in this show
     bool own_pixels = false;      // the setting is its own (an edit), not its type's
+    BarnDoors barn_doors;         // its barn doors as set in the show (none: all leaves open)
     bool own_invert_pan = false;  // the fixture's own inversion alone, as the file or an edit has it
     bool own_invert_tilt = false;
 
@@ -162,6 +163,13 @@ struct RigFixture {
 // With `swaps`, a fixture whose type has a stand-in is given the stand-in's file and the mode that
 // stands for its own; a mode an edit chose is taken to name a mode of the stand-in.
 VIZCORE_API std::vector<RigFixture> merge_rig(const MvrScene& scene, const ShowEdits& edits, const TypeSwaps& swaps = TypeSwaps());
+
+// The same for what is not a fixture: the edits' objects put where they say, and those taken out
+// of the show dropped from the scene (into `removed`, where that is given, as they would stand).
+// Only an object whose UUID is its own can be changed: see changeable_objects.
+VIZCORE_API void apply_object_edits(MvrScene& scene, const ShowEdits& edits, std::vector<MvrObject>* removed = nullptr);
+// Whether each of the scene's objects can be told apart from the others by its UUID.
+VIZCORE_API std::vector<bool> changeable_objects(const MvrScene& scene);
 
 // Where a stand-in's file, or a retyped fixture's, is not in `library_dir` (it was deleted, or the
 // show came from another computer), the fixtures go back to the type their rig file gives them.

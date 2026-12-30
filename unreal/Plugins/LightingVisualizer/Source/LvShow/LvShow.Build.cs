@@ -8,8 +8,8 @@ public class LvShow : ModuleRules
 	{
 		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
 
-		PublicDependencyModuleNames.AddRange(new string[] { "Core", "CoreUObject", "Engine" });
-		PrivateDependencyModuleNames.AddRange(new string[] { "LvFixtures", "VizCore", "InputCore", "Json", "Slate", "SlateCore",
+		PublicDependencyModuleNames.AddRange(new string[] { "Core", "CoreUObject", "Engine", "LvFixtures" });
+		PrivateDependencyModuleNames.AddRange(new string[] { "VizCore", "InputCore", "Json", "Slate", "SlateCore",
 			"MovieSceneCapture", "ImageWrapper", "RenderCore", "RHI",    // video: the engine's frame grabber, and JPEG
 			"Sockets" });    // PosiStageNet, as Openviz passes it on
 	}

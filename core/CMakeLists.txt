@@ -39,15 +39,19 @@ add_library(vizcore STATIC
     src/gdtf.cpp
     src/image.cpp
     src/json.cpp
+    src/laser.cpp
     src/mesh.cpp
+    src/model_formats.cpp
     src/movie.cpp
     src/mvr.cpp
     src/mvr_export.cpp
     src/pieces.cpp
+    src/programmer.cpp
     src/psn.cpp
     src/rig.cpp
     src/screens.cpp
     src/show_edits.cpp
+    src/stage.cpp
     src/text.cpp
     src/types.cpp
     third_party/pugixml/pugixml.cpp
@@ -67,7 +71,7 @@ endif()
 target_compile_options(vizcore PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${VIZCORE_NO_EXCEPTIONS}>)
 # Warnings as errors for our own sources only.
 set_source_files_properties(
-    src/archive.cpp src/dmx_recording.cpp src/evaluate.cpp src/fixture_state.cpp src/gdtf.cpp src/image.cpp src/json.cpp src/mesh.cpp src/movie.cpp src/mvr.cpp src/mvr_export.cpp src/pieces.cpp src/psn.cpp src/rig.cpp src/screens.cpp src/show_edits.cpp src/text.cpp src/types.cpp
+    src/archive.cpp src/dmx_recording.cpp src/evaluate.cpp src/fixture_state.cpp src/gdtf.cpp src/image.cpp src/json.cpp src/laser.cpp src/mesh.cpp src/model_formats.cpp src/movie.cpp src/mvr.cpp src/mvr_export.cpp src/pieces.cpp src/programmer.cpp src/psn.cpp src/rig.cpp src/screens.cpp src/show_edits.cpp src/stage.cpp src/text.cpp src/types.cpp
     PROPERTIES COMPILE_OPTIONS "${VIZCORE_WARNINGS}")
 
 if(VIZCORE_BUILD_TOOLS)
@@ -92,16 +96,19 @@ if(VIZCORE_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/main.cpp")
         tests/test_fixture_state.cpp
         tests/test_gdtf.cpp
         tests/test_image.cpp
+        tests/test_laser.cpp
         tests/test_mesh.cpp
         tests/test_movie.cpp
         tests/test_mvr.cpp
         tests/test_mvr_export.cpp
         tests/test_pieces.cpp
+        tests/test_programmer.cpp
         tests/test_psn.cpp
         tests/test_reference.cpp
         tests/test_rig.cpp
         tests/test_screens.cpp
-        tests/test_show_edits.cpp)
+        tests/test_show_edits.cpp
+        tests/test_stage.cpp)
     target_link_libraries(vizcore_tests PRIVATE vizcore)
     # The tests build .gdtf and .mvr archives in memory with miniz's writer.
     target_include_directories(vizcore_tests PRIVATE src third_party/miniz)

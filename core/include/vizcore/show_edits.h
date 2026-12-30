@@ -9,6 +9,8 @@
 //     <Added UUID="..." Name="Spot 12" FixtureID="212" GDTF="Acme@Spot.gdtf" Mode="Basic"
 //            Matrix="{u}{v}{w}{o}" Universe="3" Address="149"/>
 //     <Removed UUID="..."/>
+//     <Object UUID="..." Matrix="{u}{v}{w}{o}"/>
+//     <Object UUID="..." Removed="true"/>
 //   </ShowEdits>
 //
 // A fixture is found by its MVR UUID. Only what was changed is written: an attribute that is
@@ -24,6 +26,10 @@
 // Added is a fixture the MVR does not have. Its GDTF is a file name in the fixture library the
 // application keeps (no folders in it), and everything about it is in the entry itself. Removed
 // takes a fixture of the MVR out of the show.
+//
+// Object is something of the MVR that is not a fixture (a truss, a deck, a video screen): put
+// somewhere else, turned or drawn at another size by its Matrix, or left out of the show. What the
+// file hangs on it stays where it is, as with fixtures.
 #pragma once
 
 #include <optional>
@@ -47,8 +53,9 @@ struct FixtureEdit {
     std::optional<bool> invert_tilt;
     std::optional<std::string> gdtf;          // a file in the fixture library, in place of the rig file's type, for this fixture alone
     std::optional<PixelOrder> pixels;         // its own pixel order, in place of its type's
+    std::optional<BarnDoors> barn_doors;      // its barn doors, set by hand on the rig (none in the rig file)
 
-    bool empty() const { return !world && !universe && !address && !mode && !name && !fixture_id && !invert_pan && !invert_tilt && !gdtf && !pixels; }
+    bool empty() const { return !world && !universe && !address && !mode && !name && !fixture_id && !invert_pan && !invert_tilt && !gdtf && !pixels && !barn_doors; }
 };
 
 struct AddedFixture {
@@ -63,12 +70,22 @@ struct AddedFixture {
     bool invert_pan = false;
     bool invert_tilt = false;
     std::optional<PixelOrder> pixels;    // its own pixel order, in place of its type's
+    std::optional<BarnDoors> barn_doors;
+};
+
+struct ObjectEdit {
+    std::string uuid;
+    std::optional<Transform> world;    // its place in the world, with its scale
+    bool removed = false;              // out of the show; its place is kept for when it is put back
+
+    bool empty() const { return !world && !removed; }
 };
 
 struct ShowEdits {
     std::vector<FixtureEdit> fixtures;
     std::vector<AddedFixture> added;
     std::vector<std::string> removed;    // UUIDs of fixtures of the MVR that are taken out
+    std::vector<ObjectEdit> objects;     // what was changed about the MVR's scenery
 
     VIZCORE_API const FixtureEdit* find(std::string_view uuid) const;
     VIZCORE_API const AddedFixture* find_added(std::string_view uuid) const;
@@ -76,7 +93,9 @@ struct ShowEdits {
     VIZCORE_API FixtureEdit& edit_of(std::string_view uuid);
     VIZCORE_API AddedFixture* added_of(std::string_view uuid);
     VIZCORE_API bool is_removed(std::string_view uuid) const;
-    bool empty() const { return fixtures.empty() && added.empty() && removed.empty(); }
+    VIZCORE_API const ObjectEdit* find_object(std::string_view uuid) const;
+    VIZCORE_API ObjectEdit& object_of(std::string_view uuid);    // the entry it has, or a new one
+    bool empty() const { return fixtures.empty() && added.empty() && removed.empty() && objects.empty(); }
 };
 
 // What is wanted when fixtures are added: `count` of one type, patched one after another from

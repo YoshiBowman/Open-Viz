@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="theme-color" content="#0f1012">
+<title>Openviz Panel</title>
+<link rel="icon" href="/icon.png">
+<link rel="apple-touch-icon" href="/icon.png">
+<link rel="stylesheet" href="/remote.css">
+</head>
+<body>
+<header><img src="/icon.png" alt=""><h1 id="show">Openviz</h1><span id="link" role="status"></span></header>
+<p id="said" role="alert" hidden></p>
+<main id="panel" hidden></main>
+<form id="enter" hidden>
+  <h2>Enter the Passcode</h2>
+  <p>It is shown in Openviz under Connections, Remote Panel.</p>
+  <input id="code" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="off" aria-label="Passcode">
+  <button type="submit">Open Panel</button>
+</form>
+<script src="/remote.js"></script>
+</body>
+</html>

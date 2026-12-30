@@ -8,6 +8,8 @@
 //  3. The physical value is a linear map from the function's DMX range onto PhysicalFrom-PhysicalTo.
 //     If the raw value falls in a channel set that states PhysicalFrom and/or PhysicalTo, the map
 //     runs over the set's own DMX range instead, with the missing end taken from the function.
+//     A function that names a DMX profile follows the profile's curve over its DMX range instead,
+//     between its Min and Max (PhysicalFrom and PhysicalTo unless given): see DmxProfile in gdtf.h.
 //
 // Two points the spec leaves open and this file decides; both should be checked against
 // libMVRgdtf on real files:
@@ -17,7 +19,7 @@
 //    higher and could be active at the same time. Functions on the same master whose
 //    ModeFrom-ModeTo ranges do not overlap never limit each other.
 //
-// Not applied yet: DMX profiles, relations (multiply/override) and sub channel sets.
+// Not applied yet: relations (multiply/override) and sub channel sets.
 #pragma once
 
 #include <cstddef>
@@ -81,6 +83,7 @@ public:
 
     bool valid() const { return mode_ != nullptr; }
     const DmxMode& mode() const { return *mode_; }
+    const FixtureType& fixture() const { return *fixture_; }    // only for a valid evaluator
     const Diagnostics& diagnostics() const { return diagnostics_; }
 
     // The mode's geometry tree with references expanded.
@@ -110,6 +113,7 @@ private:
                       std::vector<ChannelValue>& out, std::vector<uint8_t>& state) const;
 
     const DmxMode* mode_ = nullptr;
+    const FixtureType* fixture_ = nullptr;    // for the DMX profiles its channel functions name
     std::vector<GeometryInstance> geometry_;
     std::vector<ChannelInstance> instances_;
     // Per instance, one entry per channel function in file order: the instance its mode master
@@ -117,6 +121,15 @@ private:
     std::vector<std::vector<int>> master_instance_;
     Diagnostics diagnostics_;
 };
+
+// Whether a console lets a channel of this attribute run from one level to the next as a cue fades
+// in (intensity, position, colour mixing, zoom, focus...), rather than jump: a wheel, a shutter, a
+// macro or a control channel passes through everything between two levels, and a cue would show
+// it. GDTF has a Snap of its own for this, but most files say "No" of every channel, gobo wheels
+// and shutters among them, so an attribute that is not known to fade is taken to jump.
+VIZCORE_API bool attribute_fades(const std::string& attribute);
+// The same of a channel: its first function's attribute, unless the file says the channel snaps.
+VIZCORE_API bool channel_fades(const DmxChannel& channel);
 
 // What one fixture draws in this mode, in watts. If the file rates a power connection (a wiring
 // object's ElectricalPayLoad), that is it, and `rated` is set. Otherwise it is what the mode's

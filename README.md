@@ -5,8 +5,10 @@
 A show-lighting visualizer built on Unreal Engine 5.8. A lighting console sends DMX (Art-Net or sACN) and Openviz shows the rig as it would look: beams in haze with gobos, prisms, framing and shadows, LED walls and video screens, set pieces.
 
 - Reads rigs as **MVR** (from grandMA3, Vectorworks, Capture and others) and fixture types as **GDTF**, with the fixtures' own 3D models, wheels, gobos and prisms. Finds and downloads fixtures from GDTF Share.
-- Patch lists, fixture types swapped in for a console's placeholders, set pieces (decks, truss, drapes, model files), screens showing pictures, films, NDI streams or DMX pixels.
-- Light plots and paperwork as PDF, MVR export, MVR-xchange with the console, OSC remote control, DMX recording and playback, video recording and rendering.
+- A **Stage editor** in plan, front, side and 3D: fixtures, truss, decks, drapes, screens and LED walls moved, sized, added and removed, and looks built without a console.
+- Patch lists, fixture types swapped in for a console's placeholders, screens and projectors showing pictures, films, NDI streams, media servers' outputs or DMX pixels, lasers, mirrors.
+- Scenes, cues, a timeline along a song (also by timecode) and a schedule; control panels, also on phones; OSC, MIDI, CITP, PosiStageNet.
+- Light plots and paperwork as PDF, a presentation for clients as one web page or a video, MVR export, MVR-xchange with the console, DMX recording and playback, video recording and rendering.
 
 The same folder runs on a Mac and on Windows: the visualizer is built on the computer it runs on.
 

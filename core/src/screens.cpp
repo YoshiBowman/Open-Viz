@@ -92,6 +92,53 @@ ScreenFace standing_screen(double x, double y, double z, double width, double he
     return face;
 }
 
+Mesh curved_face(double width, double height, double curve) {
+    const double bend = std::max(-350.0, std::min(350.0, std::isfinite(curve) ? curve : 0.0)) * 3.14159265358979323846 / 180.0;
+    const bool flat = std::fabs(bend) < 1e-4;
+    const int steps = flat ? 1 : std::max(2, static_cast<int>(std::ceil(std::fabs(bend) / (3.0 * 3.14159265358979323846 / 180.0))));    // three degrees each at most
+    Mesh mesh;
+    for (int n = 0; n <= steps; ++n) {
+        const double share = static_cast<double>(n) / steps, angle = (share - 0.5) * bend, radius = flat ? 0.0 : width / bend;
+        const double x = flat ? (share - 0.5) * width : radius * std::sin(angle), z = flat ? 0.0 : radius * (1.0 - std::cos(angle));
+        for (int row = 0; row < 2; ++row) {
+            const double y = row == 0 ? height / 2.0 : -height / 2.0;
+            mesh.positions.insert(mesh.positions.end(), {static_cast<float>(x), static_cast<float>(y), static_cast<float>(z)});
+            mesh.normals.insert(mesh.normals.end(), {static_cast<float>(-std::sin(angle)), 0.0f, static_cast<float>(std::cos(angle))});
+            mesh.uvs.insert(mesh.uvs.end(), {static_cast<float>(share), static_cast<float>(row)});
+        }
+        if (n == 0) continue;
+        const uint32_t top = static_cast<uint32_t>(n) * 2, before = top - 2;    // anticlockwise seen from the front
+        mesh.triangles.insert(mesh.triangles.end(), {before, before + 1, top + 1, before, top + 1, top});
+    }
+    for (size_t v = 0; v < mesh.vertex_count(); ++v) {
+        for (size_t k = 0; k < 3; ++k) {
+            const float value = mesh.positions[v * 3 + k];
+            if (v == 0 || value < mesh.min[k]) mesh.min[k] = value;
+            if (v == 0 || value > mesh.max[k]) mesh.max[k] = value;
+        }
+    }
+    return mesh;
+}
+
+ScreenFace face_part(const ScreenFace& face, double curve, double left, double top, double right, double bottom) {
+    ScreenFace part = face;
+    part.width = face.width * (right - left);
+    part.height = face.height * (bottom - top);
+    const double bend = std::max(-350.0, std::min(350.0, std::isfinite(curve) ? curve : 0.0)) * 3.14159265358979323846 / 180.0;
+    const double across = (left + right) / 2.0 - 0.5, up = (0.5 - (top + bottom) / 2.0) * face.height, angle = across * bend;
+    double x = across * face.width, z = 0.0;
+    if (std::fabs(bend) >= 1e-4) {
+        x = face.width / bend * std::sin(angle);
+        z = face.width / bend * (1.0 - std::cos(angle));
+        for (int k = 0; k < 3; ++k) {    // its right and its out, turned round the way up it by as much as the wall has bent there
+            part.world.u[k] = std::cos(angle) * face.world.u[k] + std::sin(angle) * face.world.w[k];
+            part.world.w[k] = std::cos(angle) * face.world.w[k] - std::sin(angle) * face.world.u[k];
+        }
+    }
+    for (int k = 0; k < 3; ++k) part.world.o[k] = face.world.o[k] + x * face.world.u[k] + up * face.world.v[k] + z * face.world.w[k];
+    return part;
+}
+
 std::vector<ScreenFace> screen_faces(const MvrScene& scene, const Archive& archive) {
     std::vector<ScreenFace> faces;
     std::map<std::string, MeshResult> shapes;    // by file name: only their boxes are wanted

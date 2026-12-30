@@ -131,4 +131,23 @@ struct PixelOrder {
 VIZCORE_API std::string pixel_list(const std::vector<std::string>& names);
 VIZCORE_API std::vector<std::string> parse_pixel_list(std::string_view text);
 
+// Barn doors on a fixture: four leaves at the front of the lens, set by hand on the rig, as a fresnel's
+// or a par's are. GDTF and MVR do not describe them, so they are a setting of the fixture in the show.
+// Each leaf: how far in it comes, 0 at the rim of the beam, 0.5 at its centre, 1 at the far rim, as a
+// framing blade's position is; and the whole set turned about the beam.
+struct BarnDoors {
+    double cut[4] = {0.0, 0.0, 0.0, 0.0};    // top, right, bottom, left
+    double degrees = 0.0;
+
+    bool empty() const { return cut[0] <= 0.0 && cut[1] <= 0.0 && cut[2] <= 0.0 && cut[3] <= 0.0; }
+    bool operator==(const BarnDoors& other) const {
+        return cut[0] == other.cut[0] && cut[1] == other.cut[1] && cut[2] == other.cut[2] && cut[3] == other.cut[3] && degrees == other.degrees;
+    }
+    bool operator!=(const BarnDoors& other) const { return !(*this == other); }
+};
+// "0.2 0 0.1 0 15": the four leaves, top first, and the turn, as the show's files write them; and back.
+// A text that is not five numbers, or a leaf beyond 0 to 1, gives nothing.
+VIZCORE_API std::string barn_doors_text(const BarnDoors& doors);
+VIZCORE_API bool parse_barn_doors(std::string_view text, BarnDoors& out);
+
 }  // namespace viz

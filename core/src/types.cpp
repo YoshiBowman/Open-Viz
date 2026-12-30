@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <utility>
 
 #include "text.h"
@@ -218,6 +219,37 @@ std::string pixel_list(const std::vector<std::string>& names) {
         out += name;
     }
     return out;
+}
+
+std::string barn_doors_text(const BarnDoors& doors) {
+    std::string out;
+    for (int k = 0; k < 5; ++k) {
+        char buffer[32];
+        std::snprintf(buffer, sizeof(buffer), "%.6g", k < 4 ? doors.cut[k] : doors.degrees);
+        for (char* c = buffer; *c; ++c) {
+            if (*c == ',') *c = '.';    // a host application may have set a comma locale
+        }
+        out += (k ? " " : "") + std::string(buffer);
+    }
+    return out;
+}
+
+bool parse_barn_doors(std::string_view text, BarnDoors& out) {
+    double values[5];
+    int count = 0;
+    for (std::string_view part : text::split(text::trim(text), ' ')) {
+        part = text::trim(part);
+        if (part.empty()) continue;
+        if (count == 5 || !text::parse_double(part, values[count]) || !std::isfinite(values[count])) return false;
+        ++count;
+    }
+    if (count != 5) return false;
+    for (int k = 0; k < 4; ++k) {
+        if (values[k] < 0.0 || values[k] > 1.0) return false;    // before anything is written: a bad text leaves `out` as it was
+    }
+    for (int k = 0; k < 4; ++k) out.cut[k] = values[k];
+    out.degrees = std::fmod(values[4], 360.0);
+    return true;
 }
 
 std::vector<std::string> parse_pixel_list(std::string_view text) {

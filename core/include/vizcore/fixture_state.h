@@ -40,6 +40,9 @@
 //   Frost<n>                     0 to 1; the strongest of several counts
 //   Focus<n>                     how far the channel is from where the file's default leaves it:
 //                                GDTF does not say at what distance a focus value is sharp
+//   LaserWidth, LaserHeight, LaserPosX, LaserPosY, LaserBeams, LaserSpeed, LaserColorEffect,
+//   LaserDraw                    what a laser draws (see LaserControls): GDTF has no attributes for it,
+//                                these are Openviz's own show laser's
 //   Blade<n>A, Blade<n>B, Blade<n>Rot, ShaperRot      framing shutters 1 to 4 (top, right, bottom, left)
 //
 // Not modelled yet: continuous pan/tilt rotation, wheels driven by sound or at random, frost and
@@ -87,6 +90,7 @@ struct GateLayer {
     double shake_hz = 0.0;                    // the slot shaking about its place
     double wheel_degrees = 0.0;               // slot 0: the wheel held at this angle; 0 has its first slot in the beam
     double wheel_degrees_per_second = 0.0;    // slot 0: the wheel turning, its slots passing through the beam
+    double random_hz = 0.0;                   // slot 0: the wheel jumping to a slot chosen at random this often (at random or to sound)
 };
 
 struct PrismState {
@@ -104,6 +108,20 @@ struct BladeState {
     double degrees = 0.0;    // otherwise: the edge's own rotation
 };
 
+// What a laser's own channels ask for, beside what they share with a beam: the dimmer, shutter and
+// colours; the pattern, which is gobo wheel 1's slot (by its name, vizcore/laser.h) and its turning;
+// and the zoom, which is how far the pattern reaches from edge to edge.
+struct LaserControls {
+    double width = 1.0;         // shares of the size, across and up; negative mirrors
+    double height = 1.0;
+    double x = 0.0;             // degrees the pattern's middle is moved
+    double y = 0.0;
+    double beams = 0.0;         // the pattern as this many single beams; 0 drawn through
+    double speed = 0.0;         // how fast a moving pattern moves, cycles a second
+    double color_effect = 0.0;  // 0 the colour as mixed; 1 a rainbow along the pattern; above 1 running along it, that less 1 times a second
+    double draw = 1.0;          // the share of the pattern that is drawn, from its start
+};
+
 constexpr int kGateLayers = 3;    // gobo wheel 1, gobo wheel 2, animation wheel 1
 constexpr int kPrisms = 2;
 
@@ -118,6 +136,7 @@ struct BeamState {
     const Wheel* wheel = nullptr;
     double wheel_degrees = 0.0;
     double wheel_degrees_per_second = 0.0;
+    double wheel_random_hz = 0.0;    // above 0 the wheel jumps to a slot chosen at random this often (at random or to sound)
     ColorRGB color;              // linear sRGB with the largest component at 1; white if uncoloured
     double beam_angle = 25.0;    // degrees, full angle
     double field_angle = 25.0;
@@ -129,9 +148,12 @@ struct BeamState {
     double iris_hz = 0.0;        // above 0 the iris pulses at this rate, between `iris` and open
     StrobeShape iris_shape = StrobeShape::Square;
     double frost = 0.0;          // 0 none to 1 full
+    double frost_hz = 0.0;       // above 0 the frost pulses at this rate, between `frost` and full
+    StrobeShape frost_shape = StrobeShape::RampUp;
     double defocus = 0.0;        // 0 sharp to 1 as soft as the focus channel makes it
     BladeState blades[4];        // top, right, bottom, left
     double shaper_degrees = 0.0; // the four blades turned together
+    LaserControls laser;         // for a Laser geometry
 
     // True when nothing but the lens shapes the beam: no gobo, prism, iris, frost, blade or blur.
     bool gate_open() const;
@@ -170,6 +192,7 @@ struct BladeEdge {
 };
 VIZCORE_API BladeEdge blade_edge(int blade, const BladeState& state, double shaper_degrees);
 
+
 // How a channel moves a geometry. Pan and Tilt are turns too, kept apart because an MVR may
 // invert them per fixture.
 enum class Motion { Pan, Tilt, Turn, Slide };
@@ -199,6 +222,10 @@ struct FixtureState {
     // ATMe has an output level and an output switch. 0 for a fixture that has none.
     double fog = 0.0;
 };
+// Lays a fixture's barn doors on its beams as four blades, turned together: on every beam that the
+// fixture's own channels do not already shape with framing blades.
+VIZCORE_API void apply_barn_doors(FixtureState& state, const BarnDoors& doors);
+
 
 // A beam as it stands when the fixture is at rest: every channel at its default, the dimmers
 // full. For a plot's light levels. In the fixture's own frame, metres; the light leaves the
@@ -326,6 +353,11 @@ public:
     // up without a console: start from evaluator().default_frame() and call this.
     void set_dimmers(std::vector<uint8_t>& frame, double level) const;
 
+    // The other end: makes a break-1 frame dark. Every dimmer goes to zero, and where no dimmer
+    // governs a beam (an LED wall's cells, a plain RGB par), its colours do: such a file's defaults
+    // are often full, and a wall that nothing is sent to does not glow.
+    void set_dark(std::vector<uint8_t>& frame) const;
+
     // `values` is what ModeEvaluator::evaluate produced for this model's evaluator.
     // An axis whose channel is currently doing something else (continuous rotation, say) keeps
     // the target already in `out`, so pass the same FixtureState every frame. `curve` bends what
@@ -336,16 +368,16 @@ public:
 private:
     enum class Kind {
         None, Pan, Tilt, Dimmer, Shutter, Strobe, Zoom, Additive, DirectRgb, Subtractive, Wheel, WheelSpin, WheelIndex, Temperature,
-        Gate, Prism, Iris, IrisPulse, Frost, Focus, Blade, ShaperRot, Fog, Slide, Turn,
+        Gate, Prism, Iris, IrisPulse, Frost, FrostPulse, Focus, Blade, ShaperRot, Fog, Slide, Turn, WheelRandom, Laser,
     };
     // What a Gate or Prism function does to its wheel.
-    enum Role { Select, SelectSpin, SelectShake, WheelTurn, WheelHold, WheelShake, Pos, PosRotate, PosShake };
+    enum Role { Select, SelectSpin, SelectShake, WheelTurn, WheelHold, WheelShake, Pos, PosRotate, PosShake, WheelRandomly };
 
     struct FunctionInfo {
         Kind kind = Kind::None;
-        int component = 0;             // 0-2 for DirectRgb and Subtractive; a Role for Gate and Prism; A, B or Rot (0-2) for Blade; X, Y or Z (0-2) for Slide and Turn
+        int component = 0;             // 0-2 for DirectRgb and Subtractive; a Role for Gate and Prism; A, B or Rot (0-2) for Blade; X, Y or Z (0-2) for Slide and Turn; which of LaserControls (0-7) for Laser
         int index = 0;                 // which layer, prism or blade
-        double reference = 0.0;        // Focus: the physical value at the function's default
+        double reference = 0.0;        // Focus: the physical value at the function's default; a wheel driven by sound: its fixed rate
         int slot = -1;                 // nearest-wins slot: functions sharing it are the same control
         ColorRGB color;                // Additive: the emitter's colour; Subtractive: the filter's. Largest component 1
         StrobeShape shape = StrobeShape::Square;

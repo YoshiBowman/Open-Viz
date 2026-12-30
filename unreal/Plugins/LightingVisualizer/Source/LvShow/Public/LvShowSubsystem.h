@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "LvRig.h"
 #include "Subsystems/WorldSubsystem.h"
 #include "LvShowSubsystem.generated.h"
 
@@ -45,6 +46,9 @@ DECLARE_MULTICAST_DELEGATE_OneParam(FLvShowReadyToEdit, const FBox&);
  *   -LvHaze=<density>         fog density, 0 to 0.5 (default 0.06)
  *   -LvAmbient=<0..1>         house lights: an even light on everything (default 0, off)
  *   -LvFloor=<0..1>           how rough the stage floor is: 0 a mirror, 1 matte (default 0.8)
+ *   -LvWet=<0..1>             water on the stage: 0 dry, a third damp, two thirds puddles, 1 under water
+ *   -LvFloorBeams=0           beams in haze do not show in a smooth or wet floor
+ *   -LvRain=1                 raindrops draw rings in the puddles
  *   -LvFloorShade=<0..1>      its colour, black to white (default 0.14, a dark grey)
  *   -LvBloom=<0..4>           how far bright parts glow into what is around them (default 0.675, the engine's)
  *   -LvMotionBlur=0|1         what moves fast is blurred along its path (default 1)
@@ -70,6 +74,8 @@ DECLARE_MULTICAST_DELEGATE_OneParam(FLvShowReadyToEdit, const FBox&);
  *   -LvIdleLook=0|1           light fixtures at their defaults until DMX arrives (default 1)
  *   -LvDmx=<slot:level,...>   with the idle look: these levels in these slots of every fixture, slots counted
  *                             from the fixture's own first. For seeing a gobo or a prism without a console
+ *   -LvSelection=<file>       the fixtures selected in Openviz or on the console, as JSON {"fixtures": [uuid, ...]}, looked at
+ *                             five times a second: each is marked with a box round its housing while watching
  *   -LvPictures=<folder>      where the P key saves pictures (default: the project's Saved/Screenshots)
  *   -LvShot=<file>            save a screenshot, -LvShotAfter=<seconds> in (default 8)
  *   -LvViewSelfTest           press the view keys the way a hand would (through the engine's input), check what they do, then quit
@@ -83,6 +89,8 @@ DECLARE_MULTICAST_DELEGATE_OneParam(FLvShowReadyToEdit, const FBox&);
  *   -LvFixtureLibrary=<dir>   the folder of GDTF files that fixtures added in Openviz take their types from
  *   -LvScreens=<file>         what the show's screens show, and screens added in Openviz (default: "<show>.screens.json" beside the show)
  *   -LvPieces=<file>          the set pieces added in Openviz: decks, drapes, trusses (default: "<show>.pieces.json" beside the show)
+ *   -LvProjectors=<file>      the show's projectors and what they throw (default: "<show>.projectors.json" beside the show)
+ *   -LvProjectorSquare        projectors throw the square their light function is drawn in (red across, green down), for checks
  *   -LvEditSelfTest           in the editor: move, re-patch and re-mode three fixtures and move an added screen, then quit
  *   -LvEditDeleteTest         in the editor: delete the last fixture of the rig file and the last added one, then quit
  *
@@ -181,6 +189,10 @@ private:
 	void UpdateOrthoCamera(APlayerController& Controller, APawn& Pawn);
 	void SpawnPieces(UWorld& World);
 	void FollowPiecesFile(UWorld& World);
+	// Projectors (<show>.projectors.json): built, changed where they stand and taken away as the file says, twice a second.
+	void SpawnProjectors(UWorld& World);
+	void FollowProjectorsFile(UWorld& World);
+	void ReportProjectors();
 	// PosiStageNet (-LvPsnPort): what Openviz's receiver passes on, on this computer's own address, of
 	// a tracking system's trackers. Set pieces given a tracker follow it, only while watching.
 	void OpenPsn(int32 Port);
@@ -288,10 +300,24 @@ private:
 	FString EditsSeen;
 	FString TypesSeen;
 	double NextFilesLook = 0.0;
+	double NextPictureLook = 0.0;
 	bool bReconciling = false;       // fixtures are being taken away by us, not by someone in the editor
 	TArray<TWeakObjectPtr<class ALvSceneryActor>> AddedPieces;    // the set pieces added in Openviz
 	FString PiecesFile;
 	FDateTime PiecesStamp;
+	TArray<TWeakObjectPtr<class ALvProjectorActor>> Projectors;
+	TMap<FString, FString> ProjectorsSaid;    // what was last logged about each projector's picture, by id
+	TMap<TWeakObjectPtr<class ALvProjectorActor>, FTransform> ProjectorsPlaced;    // where each was put: one moved in the editor is written back (SaveProjectorMoves)
+	void SaveProjectorMoves();
+	FString ProjectorsFile;
+	FDateTime ProjectorsStamp;
+	FString SelectionFile;           // what is selected in Openviz or on the console (-LvSelection): those fixtures are marked
+	FDateTime SelectionStamp;
+	double NextSelectionLook = 0.0;
+	TArray<TWeakObjectPtr<ALvFixtureActor>> Selected;
+	bool bSelectionSaid = false;
+	void FollowSelection();
+	void MarkSelected();
 	FString CommandsFile;            // Openviz's word to an open visualizer: views to go to, pictures to take
 	FDateTime CommandsStamp;
 	int64 CommandSerial = -1;
@@ -330,6 +356,8 @@ private:
 	float AmbientNow = 0.0f;
 	float FloorShade = 0.14f;        // the floor's colour, 0 black to 1 white
 	float FloorRoughness = 0.8f;     // 0 a mirror, 1 matte
+	float Wet = 0.0f;                // water on the stage: 0 dry to 1 under water
+	bool bRain = false;              // drops fall into it
 	float BloomNow = 0.675f;         // how far bright parts glow: the engine's bloom
 	bool bMotionBlur = true;
 	TWeakObjectPtr<class ASkyLight> AmbientLight;
@@ -337,6 +365,7 @@ private:
 	// The picture settings every fixture gets, kept for fixtures that are built later.
 	bool bSurfaceShadows = false;
 	bool bBeamShadowsOn = true;
+	bool bFloorBeams = true;         // beams in haze show in a floor that mirrors
 	float HazeDriftSetting = 0.4f;
 	TArray<TPair<int32, uint8>> Poked;
 	// How fast the picture runs, and the beam detail that is lowered while it runs too slowly.
@@ -369,6 +398,9 @@ private:
 	FString ShowPath;            // the MVR being shown; empty for a fixture preview
 	FString LibraryFolder;       // where Openviz keeps its fixture types, for fixtures added to a show
 	TArray<FString> RemovedUuids;    // fixtures of the MVR taken out of the show: kept when the edits are saved
+	TArray<FLvObjectEdit> ObjectEdits;    // and what was changed about the MVR's scenery
+	TArray<ALvSceneryActor*> LiveScenery() const;
+	void FollowScenery(UWorld& World);
 	FDelegateHandle ActorDeletedHandle;
 	void OnActorDeleted(AActor* Actor);
 	int32 SelfTestKind = 0;      // 0: move, re-patch and re-mode; 1: delete two fixtures

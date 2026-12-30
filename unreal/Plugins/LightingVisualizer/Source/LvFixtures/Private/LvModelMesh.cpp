@@ -104,8 +104,13 @@ UStaticMesh* LvBuildStaticMesh(const viz::Mesh& Mesh, UObject* Outer, UMaterialI
 			const uint32 Worn = Mesh.triangle_material[static_cast<size_t>(Triangle)];
 			InSection = Worn != viz::kNoMaterial && SectionOf.IsValidIndex(static_cast<int32>(Worn)) ? SectionOf[static_cast<int32>(Worn)] : Plain;
 		}
-		// Mirroring turns every triangle inside out, so its corners are given in the opposite order.
-		Description.CreatePolygon(Groups[InSection], {Corners[0], Corners[2], Corners[1]});
+		// The core's triangles run counter-clockwise seen from outside, in right-handed coordinates.
+		// Mirrored into Unreal's left-handed ones and kept in the same order, they are what Unreal
+		// takes for front faces. (Until 2026-11-11 the order was turned round here on the thought
+		// that mirroring turns a triangle inside out: so every model was inside out to the engine,
+		// and under the two-sided surface material, which turns the normal of a back face round, was
+		// lit from the wrong side: a deck's top black under a light straight above it.)
+		Description.CreatePolygon(Groups[InSection], {Corners[0], Corners[1], Corners[2]});
 	}
 
 	UStaticMesh* StaticMesh = NewObject<UStaticMesh>(Outer);

@@ -4,6 +4,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <vector>
 
 #include "pugixml.hpp"
@@ -98,8 +99,31 @@ struct Walk {
     const ShowEdits& edits;
     std::vector<bool> used;
     std::vector<bool> removed_used;
+    std::vector<bool> objects_used;
+    std::map<std::string, int> object_uuids;    // how often the file has each: only one that is its own can be changed
     MvrExport& result;
 };
+
+// The things of a scene that are not fixtures and not groups.
+bool is_object(const xml_node& node) {
+    for (const char* name : {"SceneObject", "Truss", "Support", "VideoScreen", "Projector", "FocusPoint"}) {
+        if (std::strcmp(node.name(), name) == 0) return true;
+    }
+    return false;
+}
+
+std::string upper(std::string text) {
+    for (char& c : text) c = c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c;
+    return text;
+}
+
+void count_objects(const xml_node& child_list, std::map<std::string, int>& counts, int depth = 0) {
+    if (depth > 64) return;
+    for (const xml_node& node : child_list.children()) {
+        if (is_object(node)) ++counts[upper(node.attribute("uuid").as_string())];
+        count_objects(node.child("ChildList"), counts, depth + 1);
+    }
+}
 
 // `was` is where the file puts the thing this list belongs to, `now` where the export puts it;
 // they differ below a fixture that was moved.
@@ -129,6 +153,33 @@ void walk(xml_node child_list, const Transform& was, const Transform& now, bool 
                 ++state.result.changed;
                 continue;
             }
+        }
+        // Something that is not a fixture, moved or taken out.
+        const bool object = is_object(node);
+        const ObjectEdit* object_edit = nullptr;
+        if (object) {
+            const char* uuid = node.attribute("uuid").as_string();
+            for (size_t e = 0; e < state.edits.objects.size(); ++e) {
+                if (uuid[0] != '\0' && text::iequals(state.edits.objects[e].uuid, uuid) && state.object_uuids[upper(uuid)] == 1) {
+                    object_edit = &state.edits.objects[e];
+                    state.objects_used[e] = true;
+                }
+            }
+        }
+        if (object_edit && object_edit->removed) {
+            ++state.result.changed;
+            if (!node.child("ChildList").first_child()) {
+                taken_out.push_back(node);
+                continue;
+            }
+            // What hangs on it stays: a group stands in its place, there to hold it.
+            node.set_name("GroupObject");
+            for (xml_node child = node.first_child(); child;) {
+                const xml_node next = child.next_sibling();
+                if (std::strcmp(child.name(), "Matrix") != 0 && std::strcmp(child.name(), "Classing") != 0 && std::strcmp(child.name(), "ChildList") != 0) node.remove_child(child);
+                child = next;
+            }
+            object_edit = nullptr;
         }
         const Transform local = matrix_of(node);
         const Transform world_was = compose(was, local);
@@ -208,6 +259,19 @@ void walk(xml_node child_list, const Transform& was, const Transform& now, bool 
             }
             if (edit) ++state.result.changed;
         }
+        if (is_object(node) && ((object_edit && object_edit->world) || moved)) {
+            const Transform wanted = object_edit && object_edit->world ? *object_edit->world : world_was;
+            Transform back;
+            if (invert(now, back)) {
+                set_child_text(node, "Matrix", matrix_text(compose(back, wanted)), true);
+                world_now = wanted;
+                below_moved = true;
+                if (object_edit) ++state.result.changed;
+            } else {
+                state.result.diagnostics.warn(std::string(node.name()) + " '" + node.attribute("name").as_string() + "'",
+                                              "sits in something scaled to nothing, so its place cannot be written; left as the file has it");
+            }
+        }
         walk(node.child("ChildList"), world_was, world_now, below_moved, state, depth + 1);
     }
     for (xml_node node : taken_out) child_list.remove_child(node);
@@ -228,7 +292,8 @@ MvrExport apply_show_edits(std::string_view scene_xml, const ShowEdits& edits, c
         result.diagnostics.error("GeneralSceneDescription.xml", parsed ? "no <Scene> to write the changes into" : std::string("XML error: ") + parsed.description());
         return result;
     }
-    Walk state{edits, std::vector<bool>(edits.fixtures.size(), false), std::vector<bool>(edits.removed.size(), false), result};
+    Walk state{edits, std::vector<bool>(edits.fixtures.size(), false), std::vector<bool>(edits.removed.size(), false), std::vector<bool>(edits.objects.size(), false), {}, result};
+    for (xml_node layer : scene.child("Layers").children("Layer")) count_objects(layer.child("ChildList"), state.object_uuids);
     for (xml_node layer : scene.child("Layers").children("Layer")) {
         walk(layer.child("ChildList"), matrix_of(layer), matrix_of(layer), false, state, 0);
     }
@@ -240,6 +305,11 @@ MvrExport apply_show_edits(std::string_view scene_xml, const ShowEdits& edits, c
     for (size_t r = 0; r < edits.removed.size(); ++r) {
         if (!state.removed_used[r]) {
             result.diagnostics.warn("Fixture " + edits.removed[r], "was removed, but the file has no such fixture");
+        }
+    }
+    for (size_t e = 0; e < edits.objects.size(); ++e) {
+        if (!state.objects_used[e] && !edits.objects[e].empty()) {
+            result.diagnostics.warn("Object " + edits.objects[e].uuid, "was changed, but the file has no such object; that change is not in the export");
         }
     }
 

@@ -234,9 +234,13 @@ FixtureModel::FixtureModel(const FixtureType& fixture, size_t mode_index)
                         measured = ColorRGB{clamp01(measured.r), clamp01(measured.g), clamp01(measured.b)};
                         if (normalise(measured) > 0.0) entry.color = measured;
                     }
-                } else if (numbered(attribute, "Color", rest) && (rest.empty() || rest == "WheelSpin" || rest == "WheelIndex")) {
-                    // One wheel, three ways of driving it; whichever the channel is doing counts.
-                    entry.kind = rest.empty() ? Kind::Wheel : rest == "WheelSpin" ? Kind::WheelSpin : Kind::WheelIndex;
+                } else if (numbered(attribute, "Color", rest) &&
+                           (rest.empty() || rest == "WheelSpin" || rest == "WheelIndex" || rest == "WheelRandom" || rest == "WheelAudio")) {
+                    // One wheel, several ways of driving it; whichever the channel is doing counts. At random or
+                    // to sound it jumps from slot to slot; with no sound to hear, sound is taken as a steady two
+                    // changes a second.
+                    entry.kind = rest.empty() ? Kind::Wheel : rest == "WheelSpin" ? Kind::WheelSpin : rest == "WheelIndex" ? Kind::WheelIndex : Kind::WheelRandom;
+                    if (rest == "WheelAudio") entry.reference = 2.0;
                     entry.slot = slot_for(attribute.substr(0, attribute.size() - rest.size()));
                     entry.wheel = function.wheel.empty() ? nullptr : fixture.find_wheel(function.wheel);
                 } else if (attribute == "CTO" || attribute == "CTC" || attribute == "CTB") {
@@ -251,7 +255,7 @@ FixtureModel::FixtureModel(const FixtureType& fixture, size_t mode_index)
                     static const Named roles[] = {{"", Select},          {"SelectSpin", SelectSpin}, {"SelectShake", SelectShake},
                                                   {"SelectEffects", Select}, {"WheelSpin", WheelTurn},   {"WheelIndex", WheelHold},
                                                   {"WheelShake", WheelShake}, {"Pos", Pos},               {"PosRotate", PosRotate},
-                                                  {"PosShake", PosShake}};
+                                                  {"PosShake", PosShake},     {"WheelRandom", WheelRandomly}, {"WheelAudio", WheelRandomly}};
                     for (const Named& named : roles) {
                         if (rest != named.suffix) continue;
                         entry.kind = Kind::Gate;
@@ -262,6 +266,7 @@ FixtureModel::FixtureModel(const FixtureType& fixture, size_t mode_index)
                         if (named.role == Pos || named.role == PosRotate || named.role == PosShake) control += "Pos";
                         entry.slot = slot_for(control);
                         entry.wheel = function.wheel.empty() ? nullptr : fixture.find_wheel(function.wheel);
+                        if (rest == "WheelAudio") entry.reference = 2.0;
                         break;
                     }
                 } else if (numbered(attribute, "Prism", number, rest) && number >= 1 && number <= kPrisms &&
@@ -292,6 +297,11 @@ FixtureModel::FixtureModel(const FixtureType& fixture, size_t mode_index)
                 } else if (numbered(attribute, "Frost", number, rest) && rest.empty()) {
                     entry.kind = Kind::Frost;
                     entry.slot = slot_for(attribute);
+                } else if (numbered(attribute, "Frost", number, rest) && (rest == "PulseOpen" || rest == "PulseClose" || rest == "Ramp")) {
+                    // The frost going in and out: fading in and snapping out (opening pulse, a ramp) or the other way.
+                    entry.kind = Kind::FrostPulse;
+                    entry.slot = slot_for(attribute);    // a control of its own: it pulses whatever frost is in
+                    entry.shape = rest == "PulseClose" ? StrobeShape::RampDown : StrobeShape::RampUp;
                 } else if (numbered(attribute, "Focus", number, rest) && rest.empty()) {
                     entry.kind = Kind::Focus;
                     entry.slot = slot_for(attribute);
@@ -305,6 +315,14 @@ FixtureModel::FixtureModel(const FixtureType& fixture, size_t mode_index)
                 } else if (attribute == "ShaperRot") {
                     entry.kind = Kind::ShaperRot;
                     entry.slot = slot_for(attribute);
+                } else if (starts_with(attribute, "Laser")) {
+                    static const char* const controls[] = {"Width", "Height", "PosX", "PosY", "Beams", "Speed", "ColorEffect", "Draw"};
+                    for (int control = 0; control < 8; ++control) {
+                        if (attribute.substr(5) != controls[control]) continue;
+                        entry.kind = Kind::Laser;
+                        entry.component = control;
+                        entry.slot = slot_for(attribute);
+                    }
                 }
                 info.functions.push_back(entry);
             }
@@ -975,6 +993,15 @@ bool FixtureModel::moves(const FunctionInfo& info, Motion& motion, char& axis) {
     }
 }
 
+// Writes a channel's value into its slots of a frame, most significant byte first.
+static void write_slots(std::vector<uint8_t>& frame, const ChannelInstance& instance, uint32_t value) {
+    for (size_t i = instance.offsets.size(); i-- > 0;) {
+        const size_t slot = static_cast<size_t>(instance.offsets[i] - 1);
+        if (slot < frame.size()) frame[slot] = static_cast<uint8_t>(value & 0xFFu);
+        value >>= 8;
+    }
+}
+
 void FixtureModel::set_dimmers(std::vector<uint8_t>& frame, double level) const {
     if (!evaluator_.valid()) return;
     const DmxMode& mode = evaluator_.mode();
@@ -989,11 +1016,38 @@ void FixtureModel::set_dimmers(std::vector<uint8_t>& frame, double level) const 
         // Full is whichever end of the function's range has the larger physical value.
         const bool rising = function.physical_to >= function.physical_from;
         const double position = rising ? clamp01(level) : 1.0 - clamp01(level);
-        uint32_t value = function.dmx_from + static_cast<uint32_t>(position * static_cast<double>(function.dmx_to - function.dmx_from) + 0.5);
-        for (size_t i = instance.offsets.size(); i-- > 0;) {
-            const size_t slot = static_cast<size_t>(instance.offsets[i] - 1);
-            if (slot < frame.size()) frame[slot] = static_cast<uint8_t>(value & 0xFFu);
-            value >>= 8;
+        write_slots(frame, instance, function.dmx_from + static_cast<uint32_t>(position * static_cast<double>(function.dmx_to - function.dmx_from) + 0.5));
+    }
+}
+
+void FixtureModel::set_dark(std::vector<uint8_t>& frame) const {
+    if (!evaluator_.valid()) return;
+    set_dimmers(frame, 0.0);
+    const DmxMode& mode = evaluator_.mode();
+    // What a channel does at rest, or null for one without an address.
+    const auto resting = [&](int channel_instance, const ChannelFunction*& function) -> const FunctionInfo* {
+        const ChannelInstance& instance = evaluator_.channels()[static_cast<size_t>(channel_instance)];
+        if (instance.offsets.empty()) return nullptr;
+        const DmxChannel& channel = mode.channels[static_cast<size_t>(instance.channel)];
+        const ChannelInfo& info = channels_[static_cast<size_t>(instance.channel)];
+        const size_t index = info.first_function[static_cast<size_t>(channel.initial_logical)] + static_cast<size_t>(channel.initial_function);
+        if (index >= info.functions.size()) return nullptr;
+        function = &channel.logical_channels[static_cast<size_t>(channel.initial_logical)].functions[static_cast<size_t>(channel.initial_function)];
+        return &info.functions[index];
+    };
+    for (const BeamBinding& beam : beams_) {
+        const ChannelFunction* function = nullptr;
+        bool dimmed = false;
+        for (const int channel : beam.channel_instances) {
+            const FunctionInfo* info = resting(channel, function);
+            dimmed = dimmed || (info && info->kind == Kind::Dimmer);
+        }
+        if (dimmed) continue;
+        for (const int channel : beam.channel_instances) {
+            const FunctionInfo* info = resting(channel, function);
+            const ChannelInstance& instance = evaluator_.channels()[static_cast<size_t>(channel)];
+            if (!info || instance.dmx_break != 1 || (info->kind != Kind::Additive && info->kind != Kind::DirectRgb)) continue;
+            write_slots(frame, instance, function->physical_to >= function->physical_from ? function->dmx_from : function->dmx_to);
         }
     }
 }
@@ -1195,6 +1249,7 @@ void FixtureModel::resolve(const std::vector<ChannelValue>& values, FixtureState
         beam.defocus = 0.0;
         for (BladeState& blade : beam.blades) blade = BladeState();
         beam.shaper_degrees = 0.0;
+        beam.laser = LaserControls();
 
         double level = 1.0;
         uint64_t seen[4] = {0, 0, 0, 0};
@@ -1202,6 +1257,7 @@ void FixtureModel::resolve(const std::vector<ChannelValue>& values, FixtureState
         ColorRGB mix{0.0, 0.0, 0.0};     // what the additive emitters add up to now
         ColorRGB full{0.0, 0.0, 0.0};    // what they add up to with every one at full
         bool has_rgb = false;
+        const ColorSpace* rgb_space = nullptr;    // the colour space the RGB channels name, if not the file's default
         double rgb[3] = {0.0, 0.0, 0.0};
         ColorRGB filter;                 // everything subtractive, multiplied together
 
@@ -1239,6 +1295,12 @@ void FixtureModel::resolve(const std::vector<ChannelValue>& values, FixtureState
             };
             // A shake's rate in Hz. A file that leaves the range at 0 to 1 gives no real figure: 1 to 10 Hz then.
             const auto shake_rate = [&]() { return (low == 0.0 && high == 1.0) ? 1.0 + 9.0 * fraction : std::max(value.physical, 0.0); };
+            // How often a wheel driven at random jumps: its rate where the file gives one in Hz, else (0 to 1) up
+            // to five times a second; 0 is still. To sound, a steady rate (`reference`): there is no sound to hear.
+            const auto random_rate = [&]() {
+                if (info->reference > 0.0) return info->reference;
+                return (low == 0.0 && high == 1.0) ? 5.0 * fraction : std::max(value.physical, 0.0);
+            };
 
             switch (info->kind) {
                 case Kind::Gate: {
@@ -1261,6 +1323,13 @@ void FixtureModel::resolve(const std::vector<ChannelValue>& values, FixtureState
                                 layer.wheel = info->wheel;
                                 layer.slot = 0;
                                 (info->component == WheelTurn ? layer.wheel_degrees_per_second : layer.wheel_degrees) = value.physical;
+                            }
+                            break;
+                        case WheelRandomly:
+                            if (info->wheel && info->wheel->slots.size() > 1) {
+                                layer.wheel = info->wheel;
+                                layer.slot = 0;
+                                layer.random_hz = random_rate();
                             }
                             break;
                         case Pos:
@@ -1303,6 +1372,10 @@ void FixtureModel::resolve(const std::vector<ChannelValue>& values, FixtureState
                 case Kind::Frost:
                     beam.frost = std::max(beam.frost, clamp01(high > 1.0 ? value.physical / high : value.physical));
                     break;
+                case Kind::FrostPulse:
+                    beam.frost_hz = (low == 0.0 && high == 1.0) ? 10.0 * fraction : std::max(value.physical, 0.0);    // as a rate, 0 is none
+                    beam.frost_shape = info->shape;
+                    break;
                 case Kind::Focus: {
                     const double reach = std::max(info->reference - low, high - info->reference);
                     beam.defocus = reach > 0.0 ? clamp01(std::fabs(value.physical - info->reference) / reach) : 0.0;
@@ -1324,6 +1397,12 @@ void FixtureModel::resolve(const std::vector<ChannelValue>& values, FixtureState
                 case Kind::ShaperRot:
                     beam.shaper_degrees = value.physical;
                     break;
+                case Kind::Laser: {
+                    LaserControls& laser = beam.laser;
+                    double* const controls[] = {&laser.width, &laser.height, &laser.x, &laser.y, &laser.beams, &laser.speed, &laser.color_effect, &laser.draw};
+                    *controls[info->component] = value.physical;
+                    break;
+                }
                 case Kind::Dimmer:
                     level *= dimmer_curve(curve, fraction);
                     break;
@@ -1371,6 +1450,7 @@ void FixtureModel::resolve(const std::vector<ChannelValue>& values, FixtureState
                 case Kind::DirectRgb:
                     has_rgb = true;
                     rgb[info->component] = fraction;
+                    if (!function.color_space.empty()) rgb_space = &evaluator_.fixture().color_space_named(function.color_space);
                     break;
                 case Kind::Subtractive:
                     // Part way in, the beam is part filtered and part not.
@@ -1388,6 +1468,12 @@ void FixtureModel::resolve(const std::vector<ChannelValue>& values, FixtureState
                     if (info->wheel && !info->wheel->slots.empty()) {
                         beam.wheel = info->wheel;
                         beam.wheel_degrees = value.physical;
+                    }
+                    break;
+                case Kind::WheelRandom:
+                    if (info->wheel && info->wheel->slots.size() > 1) {
+                        beam.wheel = info->wheel;
+                        beam.wheel_random_hz = random_rate();
                     }
                     break;
                 case Kind::Wheel: {
@@ -1442,7 +1528,10 @@ void FixtureModel::resolve(const std::vector<ChannelValue>& values, FixtureState
             const double scale = largest(full);
             color = scale > 0.0 ? ColorRGB{mix.r / scale, mix.g / scale, mix.b / scale} : ColorRGB{0.0, 0.0, 0.0};
         } else if (has_rgb) {
-            color = ColorRGB{rgb[0], rgb[1], rgb[2]};
+            // Amounts of the fixture's own primaries: as sRGB, where its colour space is another.
+            double srgb[3];
+            (rgb_space ? *rgb_space : evaluator_.fixture().color_space).to_linear_srgb(rgb, srgb);
+            color = ColorRGB{clamp01(srgb[0]), clamp01(srgb[1]), clamp01(srgb[2])};
         }
         // A filament's light is warm, and warmer the lower it burns. Light grows about as the voltage
         // to the power 3.4 and colour temperature as its 0.42nd power, so a lamp burning at a fraction
@@ -1578,7 +1667,7 @@ bool BeamState::gate_open() const {
     for (const PrismState& prism : prisms) {
         if (prism.slot) return false;
     }
-    if (iris < 0.999 || iris_hz > 0.0 || frost > 0.001 || defocus > 0.001) return false;
+    if (iris < 0.999 || iris_hz > 0.0 || frost > 0.001 || frost_hz > 0.0 || defocus > 0.001) return false;
     for (const BladeState& blade : blades) {
         if (blade.present && (blade.a > 0.0 || (blade.two_ends && blade.b > 0.0))) return false;
     }
@@ -1623,6 +1712,22 @@ std::vector<PrismImage> prism_images(const WheelSlot& slot) {
         }
     }
     return images;
+}
+
+void apply_barn_doors(FixtureState& state, const BarnDoors& doors) {
+    if (doors.empty()) return;
+    for (BeamState& beam : state.beams) {
+        bool framed = false;
+        for (const BladeState& blade : beam.blades) framed = framed || blade.present;
+        if (framed) continue;
+        for (int leaf = 0; leaf < 4; ++leaf) {
+            beam.blades[leaf].present = doors.cut[leaf] > 0.0;
+            beam.blades[leaf].two_ends = false;
+            beam.blades[leaf].a = std::clamp(doors.cut[leaf], 0.0, 1.0);
+            beam.blades[leaf].degrees = 0.0;
+        }
+        beam.shaper_degrees = doors.degrees;
+    }
 }
 
 BladeEdge blade_edge(int blade, const BladeState& state, double shaper_degrees) {

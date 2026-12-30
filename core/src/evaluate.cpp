@@ -1,5 +1,7 @@
 #include "vizcore/evaluate.h"
 
+#include <set>
+
 #include <algorithm>
 #include <utility>
 
@@ -84,6 +86,7 @@ ModeEvaluator::ModeEvaluator(const FixtureType& fixture, size_t mode_index) {
         return;
     }
     mode_ = &fixture.modes[mode_index];
+    fixture_ = &fixture;
     const std::string where = "DMXMode '" + mode_->name + "'";
 
     geometry_ = expand_geometry(fixture, mode_->geometry, diagnostics_);
@@ -317,10 +320,41 @@ void ModeEvaluator::evaluate_one(size_t index, const std::vector<DmxBreakData>& 
         }
         double position = to > from ? static_cast<double>(value.dmx - from) / static_cast<double>(to - from) : 0.0;
         value.physical = physical_from + position * (physical_to - physical_from);
+        if (const DmxProfile* profile = fixture_ ? fixture_->find_dmx_profile(function.dmx_profile) : nullptr) {
+            // Not a straight line: the profile's curve over the function's whole DMX range, between its Min and Max.
+            const double along = function.dmx_to > function.dmx_from
+                                     ? static_cast<double>(value.dmx - function.dmx_from) / static_cast<double>(function.dmx_to - function.dmx_from)
+                                     : 0.0;
+            const double low = function.profile_min.value_or(function.physical_from), high = function.profile_max.value_or(function.physical_to);
+            value.physical = low + profile->at(along) * (high - low);
+        }
     }
 
     out[index] = value;
     state[index] = 2;
+}
+
+bool attribute_fades(const std::string& attribute) {
+    std::string plain;    // without its numbers: "Gobo1Pos" and "Gobo2Pos" are one kind of thing
+    for (const char c : attribute) {
+        if (c < '0' || c > '9') plain += c;
+    }
+    static const std::set<std::string> kFading = {
+        "Dimmer", "ForegroundDimmer", "BackgroundDimmer", "Pan", "Tilt", "PanRotate", "TiltRotate", "Zoom", "Iris", "Frost", "Focus", "FocusDistance",
+        "CTO", "CTC", "CTB", "Tint", "ColorRGB_Red", "ColorRGB_Green", "ColorRGB_Blue", "HSB_Hue", "HSB_Saturation", "HSB_Brightness", "CIE_X", "CIE_Y", "CIE_Brightness",
+        "GoboPos", "GoboPosRotate", "PrismPos", "PrismPosRotate", "AnimationWheelPos", "AnimationWheelPosRotate", "ShaperRot", "StrobeDuration", "StrobeRate",
+        "EffectsPos", "EffectsRate", "EffectsFade", "EffectsAdjust", "Fog", "Haze", "Fan", "Fans"};
+    if (kFading.count(plain)) return true;
+    for (const char* family : {"ColorAdd_", "ColorSub_", "XYZ_", "Rot_", "Scale_", "Blade"}) {
+        if (plain.rfind(family, 0) == 0) return true;
+    }
+    return false;
+}
+
+bool channel_fades(const DmxChannel& channel) {
+    const size_t first = channel.initial_logical >= 0 ? static_cast<size_t>(channel.initial_logical) : 0;
+    if (first >= channel.logical_channels.size()) return false;
+    return !channel.logical_channels[first].snap && attribute_fades(channel.logical_channels[first].attribute);
 }
 
 double mode_power_watts(const ModeEvaluator& mode, bool* rated) {

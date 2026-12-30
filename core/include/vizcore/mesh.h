@@ -9,14 +9,15 @@
 // Read: triangles and, from GLB, the normals stored with them. Where a file has no normals (3DS
 // never does) they are worked out here, smooth across edges of less than 45 degrees. Also each
 // material's base colour and picture (a GLB's own, embedded; a 3DS's or a GLB's by file name,
-// read from the archive the model came in), which faces wear which, and texture coordinates.
-// Not read: animation, metalness and roughness, normal maps, and compressed GLB (Draco,
-// meshopt), which is refused.
+// read from the archive the model came in), which faces wear which, texture coordinates, and
+// how rough and how metallic each material is. Not read: animation, normal maps, pictures of
+// roughness or metalness, and compressed GLB (Draco, meshopt), which is refused.
 #pragma once
 
 #include <cstddef>
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -31,6 +32,10 @@ namespace viz {
 struct MeshMaterial {
     std::string name;
     float color[4] = {1, 1, 1, 1};     // linear, 0 to 1; the picture is multiplied by it
+    // How the surface takes light: 0 a mirror to 1 matte, and 0 paint or cloth to 1 bare metal.
+    // Where the file does not say (a 3DS without shininess, an OBJ without Ns), a little rough and not metal.
+    float roughness = 0.65f;
+    float metallic = 0.0f;
     bool double_sided = false;
     std::string texture_file;          // the picture's file name as the model names it, if any
     std::string image_type;            // "image/png", "image/jpeg": the picture's kind, where known
@@ -68,6 +73,10 @@ VIZCORE_API MeshResult parse_3ds(const uint8_t* data, size_t size);
 
 // glTF is in metres with Y up; it is turned to Z up.
 VIZCORE_API MeshResult parse_glb(const uint8_t* data, size_t size);
+// A text glTF (.gltf): the same scene as a GLB, described as JSON text, with its buffers either
+// packed into the text (data URIs) or in files beside it, which `load` reads by the name the
+// file gives them (empty when there is none). Read like a GLB in every other respect.
+VIZCORE_API MeshResult parse_gltf(std::string_view json, const std::function<std::vector<uint8_t>(const std::string&)>& load);
 
 // The mesh as a binary glTF 2 file, the form an MVR is best given its models in: metres, with
 // glTF's Y up (the mesh's Z becomes Y, its Y becomes -Z), one primitive for each material worn and
@@ -80,11 +89,28 @@ VIZCORE_API std::vector<uint8_t> write_glb(const Mesh& mesh, std::string_view na
 // triangles; normals are worked out from the faces unless every corner names one.
 VIZCORE_API MeshResult parse_obj(std::string_view obj, std::string_view mtl = std::string_view());
 
-// A model file on its own, for a set piece: GLB, 3DS or OBJ by its ending, with an OBJ's MTL file
-// and the pictures its materials name read from beside it. Metres, Z up. `units` says what the
-// file's numbers are ("mm", "cm", "m", "in", "ft"; empty: as its format has it, GLB metres, 3DS
-// millimetres, OBJ metres). `up` says which of its axes is up ("y" or "z"; empty: as its format
-// has it, GLB Y, 3DS Z, OBJ Y).
+// A binary FBX file (7.x, as 3D programs export): the meshes of its models, each placed as its
+// node and its parents place it, in metres and Z up as the file's own settings say, with a
+// material per FBX material (diffuse colour, shininess as roughness). Not read: FBX written as
+// text, pictures, normals (worked out afresh), skinning and animation.
+// `metres_per_unit` gets what the file says its unit is (centimetres unless it says otherwise).
+VIZCORE_API MeshResult parse_fbx(const uint8_t* data, size_t size, double* metres_per_unit = nullptr);
+
+// A DXF file as text, the open form of a CAD drawing: its 3DFACEs, polyface and polygon meshes,
+// mesh cages, and whatever is drawn with a thickness (closed and open polylines with their arcs,
+// circles, lines, solids), with the blocks it inserts placed; a material per layer and colour.
+// Outlines without thickness are not surfaces and are left out, as are AutoCAD's own solids
+// (3DSOLID), which a DXF does not describe as faces. Metres, Z up; `metres_per_unit` gets what
+// the file's header says a unit is (millimetres where it is silent in a metric drawing, inches
+// in an imperial one), which is what its numbers were taken to be.
+VIZCORE_API MeshResult parse_dxf(std::string_view text, double* metres_per_unit = nullptr);
+
+// A model file on its own, for a set piece: GLB, glTF, FBX, OBJ, 3DS or DXF by its ending, with
+// an OBJ's MTL file, a text glTF's buffers and the pictures the materials name read from beside
+// it. Metres, Z up. `units` says what the file's numbers are ("mm", "cm", "m", "in", "ft"; empty:
+// as its format or the file itself has it: GLB and glTF metres, 3DS millimetres, OBJ metres, FBX
+// and DXF what their own settings say). `up` says which of its axes is up ("y" or "z"; empty: as
+// its format has it: GLB, glTF and OBJ Y, 3DS and DXF Z, FBX what it says).
 VIZCORE_API MeshResult load_model_file(const std::string& path, std::string_view units = std::string_view(), std::string_view up = std::string_view());
 
 // Stretches a mesh from its origin so that its bounding box measures length x width x height.

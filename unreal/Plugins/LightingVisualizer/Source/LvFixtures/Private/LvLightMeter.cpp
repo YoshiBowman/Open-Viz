@@ -147,8 +147,9 @@ void FLvLightMeter::Start(UWorld& World, const FBox& Stage, const TArray<AActor*
 			const uint32 B = A + 1;
 			const uint32 C = A + static_cast<uint32>(Across);
 			const uint32 D = C + 1;
-			// Facing up, as the screen material only glows on its front (worked out by looking: the other way it is black).
-			Sheet.triangles.insert(Sheet.triangles.end(), {A, B, C, B, D, C});
+			// Facing up, as the screen material only glows on its front: counter-clockwise seen from above
+			// in the rig file's terms, where the columns run along X and the rows, Y mirrored, toward -Y.
+			Sheet.triangles.insert(Sheet.triangles.end(), {A, C, B, B, C, D});
 		}
 	}
 	UStaticMesh* Mesh = LvBuildStaticMesh(Sheet, GetTransientPackage(), Base, false, {});

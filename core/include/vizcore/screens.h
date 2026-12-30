@@ -10,6 +10,7 @@
 #include <string_view>
 #include <vector>
 
+#include "vizcore/mesh.h"
 #include "vizcore/mvr.h"
 #include "vizcore/types.h"
 
@@ -45,6 +46,18 @@ VIZCORE_API bool screen_face(const Transform& placed, const double low[3], const
 // middle of its lower edge at x, y, z. `turn_degrees` turns it anticlockwise as seen from above;
 // at 0 it faces the house. Millimetres.
 VIZCORE_API ScreenFace standing_screen(double x, double y, double z, double width, double height, double turn_degrees);
+
+// A curved LED wall. `curve` is how many degrees it bends round in all, measured along its width,
+// which stays its length along the surface: above 0 its ends come forward, round whoever looks at
+// it; below 0 they fall away. The middle of its width stays where a flat screen has it.
+//
+// The surface itself, in metres about its own middle: x to the picture's right, y up it, z out of
+// it toward whoever looks. Texture coordinates run from 0, 0 at the picture's top left along the
+// surface to 1, 1. Flat for a curve of 0.
+VIZCORE_API Mesh curved_face(double width, double height, double curve);
+// The part of a face between those shares of its width and height (0 left and top, 1 right and
+// bottom), as a face of its own; it bends by its share of the curve.
+VIZCORE_API ScreenFace face_part(const ScreenFace& face, double curve, double left, double top, double right, double bottom);
 
 // The face of every video screen in a scene that has a shape, in the scene's order. A screen's
 // models are read from `archive` for their sizes.

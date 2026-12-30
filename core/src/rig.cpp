@@ -394,6 +394,37 @@ std::vector<std::string> drop_missing_stand_ins(std::vector<RigFixture>& rig, co
     return missed;
 }
 
+std::vector<bool> changeable_objects(const MvrScene& scene) {
+    std::map<std::string, int> seen;
+    auto key = [](std::string uuid) {
+        for (char& c : uuid) c = c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c;
+        return uuid;
+    };
+    for (const MvrObject& object : scene.objects) ++seen[key(object.uuid)];
+    std::vector<bool> out;
+    out.reserve(scene.objects.size());
+    for (const MvrObject& object : scene.objects) out.push_back(!object.uuid.empty() && seen[key(object.uuid)] == 1);
+    return out;
+}
+
+void apply_object_edits(MvrScene& scene, const ShowEdits& edits, std::vector<MvrObject>* removed) {
+    if (edits.objects.empty()) return;
+    const std::vector<bool> changeable = changeable_objects(scene);
+    std::vector<MvrObject> kept;
+    kept.reserve(scene.objects.size());
+    for (size_t i = 0; i < scene.objects.size(); ++i) {
+        MvrObject& object = scene.objects[i];
+        const ObjectEdit* edit = changeable[i] ? edits.find_object(object.uuid) : nullptr;
+        if (edit && edit->world) object.world = *edit->world;
+        if (edit && edit->removed) {
+            if (removed) removed->push_back(std::move(object));
+        } else {
+            kept.push_back(std::move(object));
+        }
+    }
+    scene.objects = std::move(kept);
+}
+
 ShowEdits edits_for_export(const MvrScene& scene, const ShowEdits& edits, const TypeSwaps& swaps) {
     ShowEdits out = edits;
     if (swaps.empty()) return out;
@@ -497,6 +528,7 @@ std::vector<RigFixture> merge_rig(const MvrScene& scene, const ShowEdits& edits,
                     fixture.pixels = *edit->pixels;
                     fixture.own_pixels = true;
                 }
+                if (edit->barn_doors) fixture.barn_doors = *edit->barn_doors;
             }
         }
         fixture.own_invert_pan = fixture.invert_pan;
@@ -542,6 +574,7 @@ std::vector<RigFixture> merge_rig(const MvrScene& scene, const ShowEdits& edits,
             fixture.pixels = *entry.pixels;
             fixture.own_pixels = true;
         }
+        if (entry.barn_doors) fixture.barn_doors = *entry.barn_doors;
         rig.push_back(std::move(fixture));
     }
     return rig;

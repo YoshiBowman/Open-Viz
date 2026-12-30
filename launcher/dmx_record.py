@@ -16,6 +16,7 @@ and that many levels.
 from __future__ import annotations
 
 import argparse
+import heapq
 import os
 import select
 import socket
@@ -172,6 +173,34 @@ def trim(source, target, start, end):
         for held, (held_levels, written) in sorted(writer._last.items()):
             if written < end - start:
                 writer.write(end - start, held, held_levels, force=True)
+    finally:
+        writer.close()
+    return summary(target)
+
+
+def combine(first, second, target, offset=0.0):
+    """Writes two recordings played together as one: `second` starting `offset` seconds after
+    `first` (before it, if negative). A universe in only one of them is as it was there; one in both
+    takes the higher level of the two, slot by slot, as two consoles merged highest-takes-precedence
+    would. Returns its summary."""
+    if offset != offset or abs(offset) > LONGEST:
+        raise ValueError("the offset is a number of seconds")
+    shift = (max(-offset, 0.0), max(offset, 0.0))    # neither starts before 0
+
+    def stream(path, which):
+        for at, universe, levels in read(path):
+            yield at + shift[which], which, universe, levels
+
+    standing = ({}, {})    # per recording: universe -> its levels as last heard
+    writer = Writer(target)
+    try:
+        for at, which, universe, levels in heapq.merge(stream(first, 0), stream(second, 1), key=lambda record: (record[0], record[1])):
+            standing[which][universe] = levels
+            other = standing[1 - which].get(universe)
+            if other is not None:
+                size = max(len(levels), len(other))
+                levels = bytes(map(max, levels.ljust(size, b"\0"), other.ljust(size, b"\0")))
+            writer.write(at, universe, levels)
     finally:
         writer.close()
     return summary(target)

@@ -11,6 +11,38 @@ class USpotLightComponent;
 class UStaticMeshComponent;
 struct FLvGateLook;
 
+/** A laser that is lit now (a GDTF Laser part): for ULvLaserSubsystem, which draws it. */
+struct FLvLitLaser
+{
+	FTransform Place;                 // its aperture, looking along its own X; its pattern's right is its Z, the pattern's up away from its Y
+	const viz::LaserProperties* Laser = nullptr;
+	const viz::BeamState* State = nullptr;
+	double Level = 0.0;               // 0 to 1: dimmer, shutter and strobe
+	float Haze = 0.0f;
+	float Drift = 0.0f;
+	bool bInHaze = false;
+};
+
+/** A beam that is lit now, as its fixture last set it: for what throws it back (LvMirrors.h). */
+struct FLvLitBeam
+{
+	FTransform Light;             // the light: shining along its own X, rolled as its gobo is
+	FVector Apex = FVector::ZeroVector;    // where the cone it is drawn on comes to a point, behind the lens
+	double Back = 0.0;            // from there to the lens, in centimetres
+	double LensRadius = 1.0;      // centimetres
+	double TanHalf = 0.1;         // of the cone's half angle
+	float Outer = 5.0f;           // the light's cone, half angles in degrees
+	float Inner = 4.0f;
+	float Core = 0.6f;            // where the fade to the beam's edge starts, 0 to 1
+	float Candela = 0.0f;
+	float Haze = 0.0f;
+	float Drift = 0.0f;
+	bool bCone = false;           // whether it is drawn in haze
+	FLinearColor Color = FLinearColor::White;        // the light's, and the beam's in haze
+	FLinearColor ConeColor = FLinearColor::White;
+	const struct FLvGateLook* Look = nullptr;        // what is in its path, or null
+};
+
 /**
  * A lighting fixture built at runtime from a GDTF file: one scene component per geometry, a spot
  * light per beam, pan and tilt moved by a motor model, all driven by raw DMX.
@@ -83,6 +115,9 @@ public:
 
 	USceneComponent* GetGeometryComponent(const FString& GeometryName) const;
 
+	/** The box the fixture's housing fills on stage now, without its beams; a small one about its place if it has no shape. */
+	FBox GetBodyBounds() const;
+
 	/**
 	 * The part of this fixture that what hangs on it rides on: the geometry an MVR's ChildPosition
 	 * names, else the deepest part an XYZ or Rot channel moves (a winch's hook, a turntable's top).
@@ -94,6 +129,18 @@ public:
 
 	/** The cone that beam is drawn on in haze, or null if it has none. For checks. */
 	UStaticMeshComponent* GetBeamCone(const FString& GeometryName) const;
+
+	/** A beam by its place in the mode, if it has a light of its own and that is on. */
+	int32 GetBeamSlots() const { return BeamLights.Num(); }
+	bool GetLitBeam(int32 Index, FLvLitBeam& Out) const;
+
+	/** Which of its beams are lasers, by the same places; and one of them, if it is lit. */
+	const TArray<int32>& GetLasers() const { return Lasers; }
+	bool GetLitLaser(int32 Index, FLvLitLaser& Out) const;
+
+	/** The nineteen places across a beam where it is felt along for what stands in it, in cone radii, as the beam materials take them. */
+	static constexpr int32 kShadeCount = 19;
+	static const FVector2D* GetShadePlaces();
 	int32 GetBeamCount() const { return BeamLights.Num(); }
 
 	/** What the DMX currently asks of the fixture, before motors and strobes. Null until initialised. */
@@ -160,6 +207,12 @@ public:
 	void SetPixelOrder(const viz::PixelOrder& Order, bool bOwn);
 	const viz::PixelOrder& GetPixelOrder() const { return PixelMenu; }
 	bool HasOwnPixelOrder() const { return bOwnPixels; }
+	/**
+	 * Its barn doors (vizcore BarnDoors): four leaves set by hand on the rig, laid on every beam that
+	 * the fixture's own channels do not frame with blades. Kept as an edit; none by default.
+	 */
+	void SetBarnDoors(const viz::BarnDoors& Doors) { BarnDoors = Doors; }
+	const viz::BarnDoors& GetBarnDoors() const { return BarnDoors; }
 	/** The order in force now: the menu's with what DMX has set or says. */
 	const viz::PixelOrder& GetPixelOrderNow() const { return PixelNow.order(); }
 
@@ -198,6 +251,16 @@ public:
 	 * places. The drifts are the same for every fixture and wander slowly through the room.
 	 */
 	void SetHazeDrift(float Amount) { HazeDrift = FMath::Clamp(Amount, 0.0f, 1.0f); }
+
+	/**
+	 * Whether beams in haze show in the stage floor (at height 0): each lit one gets an image under
+	 * it, drawn as far as the floor mirrors there. For a floor that is smooth or wet; the image is the plain beam,
+	 * without its gobo or what shades it. Costs up to as much again as the beams do, where the floor is seen.
+	 */
+	void SetFloorImages(bool bImages);
+
+	/** The image of one of its beams in the floor; null while there is none. */
+	UStaticMeshComponent* GetFloorImage(int32 Beam) const { return BeamImages.IsValidIndex(Beam) ? BeamImages[Beam].Get() : nullptr; }
 
 	/** The patch of DMX break 1. Universe 0 is never received: an unpatched fixture. */
 	UPROPERTY(EditAnywhere, Category = "Openviz|Patch", meta = (ClampMin = 0, ClampMax = 32767))
@@ -297,6 +360,10 @@ private:
 	UPROPERTY(Transient)
 	TArray<TObjectPtr<UStaticMeshComponent>> BeamCones;
 
+	/** One per beam that has shown in the floor: its image there. */
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<UStaticMeshComponent>> BeamImages;
+
 	/** One per beam: the lens or LED cell that glows with the beam's colour; null if it has no size. */
 	UPROPERTY(Transient)
 	TArray<TObjectPtr<UStaticMeshComponent>> BeamSurfaces;
@@ -309,6 +376,10 @@ private:
 	int32 ShadedBeams = 0;
 	bool bConeBeams = true;
 	bool bBeamShadows = true;
+	bool bFloorImages = false;
+	void HideFloorImage(int32 Beam);
+	void ShowFloorImage(int32 Beam, const FVector& Apex, const FVector& Along, double Length, double Radius, const FVector4f& Light, const FVector4f& Shape);
+	TArray<int32> Lasers;
 	float ConeHaze = 0.00036f;
 	float HazeDrift = 0.0f;
 
@@ -319,6 +390,7 @@ private:
 	TSharedPtr<FRuntime> Runtime;
 
 	viz::PixelOrder PixelMenu;
+	viz::BarnDoors BarnDoors;
 	bool bOwnPixels = false;
 	viz::PixelMemory PixelNow;
 };

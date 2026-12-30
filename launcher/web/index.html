@@ -15,6 +15,7 @@
   </aside>
 
   <main>
+    <p id="boot" class="boot" role="status">Opening Openviz…</p>
     <section id="view-shows" hidden><div class="page" id="shows-page"></div></section>
     <section id="view-show" hidden><div class="page wide" id="show-page"></div></section>
 
@@ -22,7 +23,7 @@
       <div class="page">
         <div class="page-head">
           <div class="lead"><h1>Fixture Library</h1><div class="subtitle">GDTF fixture types for your shows, downloaded from GDTF Share or added as files.</div></div>
-          <div class="actions"><button id="reveal-fixtures" class="subtle">Show Folder</button><button id="build-fixture">New Fixture Type</button></div>
+          <div class="actions"><button id="reveal-fixtures" class="subtle">Show Folder</button><button id="add-laser">Show Laser…</button><button id="build-fixture">New Fixture Type</button></div>
         </div>
         <div class="card">
           <div class="card-head">
@@ -62,7 +63,9 @@
 </div>
 
 <footer id="runbar" hidden></footer>
-<input id="file" type="file" accept=".mvr,.gdtf,.openviz,.glb,.3ds,.obj" multiple hidden>
+<input id="file" type="file" accept=".mvr,.gdtf,.openviz,.glb,.gltf,.fbx,.obj,.3ds,.dxf" multiple hidden>
+<script src="stage3d.js"></script>
+<script src="stage.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

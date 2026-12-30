@@ -28,6 +28,16 @@ namespace LvStage
 	 */
 	LVFIXTURES_API void SetFloor(UWorld& World, float Shade, float Roughness);
 
+	/** Whether a floor this rough and this wet shows beams in haze (ALvFixtureActor::SetFloorImages). */
+	LVFIXTURES_API bool MirrorsBeams(float Roughness, float Wet);
+
+	/**
+	 * Water on the floor, the scenery and the fixtures: 0 dry, a film from there on (darker and
+	 * smoother), from about a third puddles where water can stand, 1 nearly all under water. `bRain`:
+	 * drops fall into the puddles and draw rings (the falling rain itself is not drawn).
+	 */
+	LVFIXTURES_API void SetWeather(UWorld& World, float Wet, bool bRain);
+
 	/**
 	 * How bright parts of the picture glow into what is around them (the engine's bloom: 0 none,
 	 * 0.675 its own default), and whether what moves fast is blurred along its path. Without

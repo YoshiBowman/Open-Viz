@@ -10,6 +10,6 @@ public class LvFixtures : ModuleRules
 
 		// VizCore is public because this module's headers expose the core's types.
 		PublicDependencyModuleNames.AddRange(new string[] { "Core", "CoreUObject", "Engine", "VizCore" });
-		PrivateDependencyModuleNames.AddRange(new string[] { "DMXProtocol", "MeshDescription", "StaticMeshDescription", "MediaAssets" });
+		PrivateDependencyModuleNames.AddRange(new string[] { "DMXProtocol", "MeshDescription", "StaticMeshDescription", "MediaAssets", "ImageWrapper", "Sockets" });
 	}
 }

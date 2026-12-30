@@ -1,6 +1,7 @@
 #include "vizcore/gdtf.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <utility>
 
@@ -243,6 +244,96 @@ void parse_emitters(const xml_node& fixture_type, FixtureType& fixture, Diagnost
     }
 }
 
+// The colour spaces GDTF names (spec, table 21). ProPhoto's and ANSI's blue differ there only in
+// their y (0.0001 and 0.001); both are far off any colour a light makes.
+ColorSpace named_color_space(const std::string& mode) {
+    ColorSpace space;
+    space.mode = mode;
+    if (mode == "ProPhoto") {
+        space.red = ColorCIE{0.7347, 0.2653, 100.0};
+        space.green = ColorCIE{0.1596, 0.8404, 100.0};
+        space.blue = ColorCIE{0.0366, 0.0001, 100.0};
+        space.white = ColorCIE{0.3457, 0.3585, 100.0};
+    } else if (mode == "ANSI") {
+        space.red = ColorCIE{0.7347, 0.2653, 100.0};
+        space.green = ColorCIE{0.1596, 0.8404, 100.0};
+        space.blue = ColorCIE{0.0366, 0.001, 100.0};
+        space.white = ColorCIE{0.4254, 0.4044, 100.0};
+    }
+    return space;
+}
+
+ColorSpace parse_color_space(const xml_node& node, size_t index, Diagnostics& diagnostics) {
+    const std::string mode = has_value(node, "Mode") ? str(node, "Mode") : std::string("sRGB");
+    ColorSpace space = named_color_space(mode);
+    space.name = has_value(node, "Name") ? str(node, "Name") : index == 0 ? std::string("Default") : "ColorSpace " + std::to_string(index + 1);
+    const std::string where = "ColorSpace " + quoted(space.name);
+    if (mode == "Custom") {
+        // Its own primaries; one that is missing or cannot be a colour (y of 0) leaves sRGB's in its place.
+        struct { const char* name; ColorCIE* into; } primaries[] = {{"Red", &space.red}, {"Green", &space.green}, {"Blue", &space.blue}, {"WhitePoint", &space.white}};
+        for (const auto& primary : primaries) {
+            const std::optional<ColorCIE> given = optional_color(node, primary.name, diagnostics, where);
+            if (!given) {
+                diagnostics.warn(where, std::string("a custom colour space without ") + primary.name + "; sRGB's is used");
+            } else if (!(given->y > 1e-6) || !(given->x >= 0.0) || given->x + given->y > 1.0 + 1e-6) {
+                diagnostics.warn(where, std::string(primary.name) + " is not a colour; sRGB's is used");
+            } else {
+                *primary.into = *given;
+            }
+        }
+    } else if (mode != "sRGB" && mode != "ProPhoto" && mode != "ANSI") {
+        diagnostics.warn(where, "Mode=\"" + mode + "\" is not a colour space GDTF names; sRGB is used");
+        space.mode = "sRGB";
+    }
+    return space;
+}
+
+void parse_color_spaces(const xml_node& fixture_type, FixtureType& fixture, Diagnostics& diagnostics) {
+    const xml_node physical = fixture_type.child("PhysicalDescriptions");
+    if (const xml_node node = physical.child("ColorSpace")) fixture.color_space = parse_color_space(node, 0, diagnostics);
+    size_t index = 1;
+    for (const xml_node& node : physical.child("AdditionalColorSpaces").children("ColorSpace")) {
+        fixture.additional_color_spaces.push_back(parse_color_space(node, index++, diagnostics));
+    }
+    index = 0;
+    for (const xml_node& node : physical.child("Gamuts").children("Gamut")) {
+        Gamut gamut;
+        gamut.name = name_or_indexed(node, "Gamut", index++);
+        // "{x,y,Y}{x,y,Y}...": as many corners as there are.
+        std::string_view points = node.attribute("Points").value();
+        while (true) {
+            const size_t open = points.find('{'), close = points.find('}');
+            if (open == std::string_view::npos || close == std::string_view::npos || close < open) break;
+            ColorCIE corner;
+            if (text::parse_color(points.substr(open + 1, close - open - 1), corner)) {
+                gamut.points.push_back(corner);
+            } else {
+                diagnostics.warn("Gamut " + quoted(gamut.name), "a point that is not an x,y,Y colour is left out");
+            }
+            points.remove_prefix(close + 1);
+        }
+        fixture.gamuts.push_back(std::move(gamut));
+    }
+}
+
+void parse_dmx_profiles(const xml_node& fixture_type, FixtureType& fixture, Diagnostics& diagnostics) {
+    size_t index = 0;
+    for (const xml_node& node : fixture_type.child("PhysicalDescriptions").child("DMXProfiles").children("DMXProfile")) {
+        DmxProfile profile;
+        profile.name = name_or_indexed(node, "DMXProfile", index++);
+        const std::string where = "DMXProfile " + quoted(profile.name);
+        for (const xml_node& point_node : node.children("Point")) {
+            DmxProfilePoint point;
+            point.dmx_percentage = number(point_node, "DMXPercentage", 0, diagnostics, where);
+            static const char* const names[4] = {"CFC0", "CFC1", "CFC2", "CFC3"};
+            for (int k = 0; k < 4; ++k) point.coefficient[k] = number(point_node, names[k], 0, diagnostics, where);
+            profile.points.push_back(point);
+        }
+        profile.prepare();
+        fixture.dmx_profiles.push_back(std::move(profile));
+    }
+}
+
 void parse_models(const xml_node& fixture_type, FixtureType& fixture, Diagnostics& diagnostics) {
     size_t index = 0;
     for (const xml_node& node : fixture_type.child("Models").children("Model")) {
@@ -303,6 +394,28 @@ void parse_geometry_children(const xml_node& parent, std::vector<Geometry>& out,
             beam.color_rendering_index = static_cast<int>(
                 integer(node, "ColorRenderingIndex", beam.color_rendering_index, diagnostics, where));
             beam.emitter_spectrum = str(node, "EmitterSpectrum");
+            geometry.beam = beam;
+        }
+        if (geometry.type == GeometryType::Laser) {
+            LaserProperties laser;
+            laser.rgb = str(node, "ColorType") != "SingleWaveLength";
+            laser.wavelength = laser.rgb ? 0.0 : number(node, "Color", 532.0, diagnostics, where);
+            laser.watts = std::max(0.0, number(node, "OutputStrength", laser.watts, diagnostics, where));
+            laser.beam_diameter = std::max(0.0005, number(node, "BeamDiameter", laser.beam_diameter, diagnostics, where));
+            laser.divergence = std::max(0.05, number(node, "BeamDivergenceMin", laser.divergence, diagnostics, where));
+            laser.scan_pan = std::min(std::max(number(node, "ScanAnglePan", laser.scan_pan, diagnostics, where), 0.0), 160.0);
+            laser.scan_tilt = std::min(std::max(number(node, "ScanAngleTilt", laser.scan_tilt, diagnostics, where), 0.0), 160.0);
+            laser.scan_speed = number(node, "ScanSpeed", laser.scan_speed, diagnostics, where);
+            geometry.laser = laser;
+            // What the rest of the core asks of anything that gives light: a dimmer, colours and a
+            // shutter work on a laser as they do on a beam.
+            BeamProperties beam;
+            beam.lamp_type = LampType::LED;
+            beam.power_consumption = 0.0;
+            beam.luminous_flux = laser_lumens(laser);
+            beam.beam_angle = beam.field_angle = std::max(laser.scan_pan, 0.5);
+            beam.beam_radius = laser.beam_diameter * 0.5;
+            beam.beam_type = BeamType::None;
             geometry.beam = beam;
         }
         if (geometry.type == GeometryType::GeometryReference) {
@@ -448,6 +561,10 @@ bool parse_channel(const xml_node& node, const std::string& mode_where, DmxChann
             function.emitter = str(function_node, "Emitter");
             function.filter = str(function_node, "Filter");
             function.dmx_profile = str(function_node, "DMXProfile");
+            if (has_value(function_node, "Min")) function.profile_min = number(function_node, "Min", function.physical_from, diagnostics, function_where);
+            if (has_value(function_node, "Max")) function.profile_max = number(function_node, "Max", function.physical_to, diagnostics, function_where);
+            function.color_space = str(function_node, "ColorSpace");
+            function.gamut = str(function_node, "Gamut");
             function.mode_master = str(function_node, "ModeMaster");
             held.mode_from = optional_dmx(function_node, "ModeFrom", diagnostics, function_where);
             held.mode_to = optional_dmx(function_node, "ModeTo", diagnostics, function_where);
@@ -744,6 +861,93 @@ const Wheel* FixtureType::find_wheel(std::string_view wheel_name) const { return
 
 const Filter* FixtureType::find_filter(std::string_view filter_name) const { return find_named(filters, filter_name); }
 
+const DmxProfile* FixtureType::find_dmx_profile(std::string_view profile_name) const {
+    return profile_name.empty() ? nullptr : find_named(dmx_profiles, profile_name);
+}
+
+const ColorSpace& FixtureType::color_space_named(std::string_view space_name) const {
+    if (!space_name.empty()) {
+        if (const ColorSpace* found = find_named(additional_color_spaces, space_name)) return *found;
+    }
+    return color_space;
+}
+
+void ColorSpace::to_linear_srgb(const double rgb[3], double out[3]) const {
+    if (mode == "sRGB") {
+        for (int k = 0; k < 3; ++k) out[k] = rgb[k];
+        return;
+    }
+    // XYZ of each primary at unit luminance, then how much of each makes the white point: the
+    // usual way a colour space's matrix is found from its chromaticities.
+    auto xyz = [](const ColorCIE& c, double v[3]) {
+        v[0] = c.x / c.y;
+        v[1] = 1.0;
+        v[2] = (1.0 - c.x - c.y) / c.y;
+    };
+    double p[3][3], w[3];
+    xyz(red, p[0]);
+    xyz(green, p[1]);
+    xyz(blue, p[2]);
+    xyz(white, w);
+    // Solve [p0 p1 p2] s = w by Cramer's rule (columns are the primaries).
+    auto det = [](const double a[3], const double b[3], const double c[3]) {
+        return a[0] * (b[1] * c[2] - b[2] * c[1]) - b[0] * (a[1] * c[2] - a[2] * c[1]) + c[0] * (a[1] * b[2] - a[2] * b[1]);
+    };
+    const double whole = det(p[0], p[1], p[2]);
+    if (std::fabs(whole) < 1e-12) {    // primaries in a line: no colour space at all
+        for (int k = 0; k < 3; ++k) out[k] = rgb[k];
+        return;
+    }
+    const double share[3] = {det(w, p[1], p[2]) / whole, det(p[0], w, p[2]) / whole, det(p[0], p[1], w) / whole};
+    double X = 0.0, Y = 0.0, Z = 0.0;
+    for (int k = 0; k < 3; ++k) {
+        X += rgb[k] * share[k] * p[k][0];
+        Y += rgb[k] * share[k] * p[k][1];
+        Z += rgb[k] * share[k] * p[k][2];
+    }
+    // XYZ (D65 white at Y 1) to linear sRGB.
+    out[0] = 3.2404542 * X - 1.5371385 * Y - 0.4985314 * Z;
+    out[1] = -0.9692660 * X + 1.8760108 * Y + 0.0415560 * Z;
+    out[2] = 0.0556434 * X - 0.2040259 * Y + 1.0572252 * Z;
+}
+
+namespace {
+
+double profile_raw(const std::vector<DmxProfilePoint>& points, double x) {
+    const DmxProfilePoint* piece = nullptr;
+    for (const DmxProfilePoint& point : points) {
+        if (point.dmx_percentage <= x) piece = &point;
+    }
+    if (!piece) return 0.0;
+    const double d = x - piece->dmx_percentage;
+    return ((piece->coefficient[3] * d + piece->coefficient[2]) * d + piece->coefficient[1]) * d + piece->coefficient[0];
+}
+
+}  // namespace
+
+void DmxProfile::prepare() {
+    std::stable_sort(points.begin(), points.end(), [](const DmxProfilePoint& a, const DmxProfilePoint& b) { return a.dmx_percentage < b.dmx_percentage; });
+    x_scale = 1.0;
+    y_scale = 1.0;
+    if (points.empty()) return;
+    auto near_full = [](double value) { return value > 0.5 && value < 1.5; };
+    const double to_one = profile_raw(points, 1.0), to_hundred = profile_raw(points, 100.0);
+    if (points.back().dmx_percentage > 1.0 + 1e-9) {
+        x_scale = 100.0;
+    } else if (!near_full(to_one) && (near_full(to_hundred) || near_full(to_hundred / 100.0))) {
+        x_scale = 100.0;    // read to 1 the curve never gets anywhere; read to 100 it ends at full
+    }
+    if (x_scale == 100.0 && to_hundred > 1.5) y_scale = 100.0;
+}
+
+double DmxProfile::at(double position) const {
+    position = position < 0.0 ? 0.0 : position > 1.0 ? 1.0 : position;
+    if (points.empty()) return position;    // a profile that says nothing is a straight line
+    const double share = profile_raw(points, position * x_scale) / y_scale;
+    if (!(share > 0.0)) return 0.0;    // also where the curve gives no number at all
+    return share > 1.0 ? 1.0 : share;
+}
+
 const Emitter* FixtureType::find_emitter(std::string_view emitter_name) const {
     return find_named(emitters, emitter_name);
 }
@@ -801,6 +1005,8 @@ GdtfResult parse_gdtf_description(std::string_view xml) {
     parse_wheels(fixture_type, fixture, result.diagnostics);
     parse_emitters(fixture_type, fixture, result.diagnostics);
     parse_filters(fixture_type, fixture, result.diagnostics);
+    parse_color_spaces(fixture_type, fixture, result.diagnostics);
+    parse_dmx_profiles(fixture_type, fixture, result.diagnostics);
     parse_models(fixture_type, fixture, result.diagnostics);
     parse_geometry_children(fixture_type.child("Geometries"), fixture.geometries, result.diagnostics, 0);
     parse_modes(fixture_type, fixture, result.diagnostics);

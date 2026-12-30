@@ -303,13 +303,19 @@ TArray<UMaterialInterface*> ULvFixtureLibrary::GetModelMaterials(const viz::Mesh
 				SurfacePictures.Add(Sum, Picture);
 			}
 		}
-		const FString Key = FString::Printf(TEXT("%.4f %.4f %.4f %s %s"), Colour.R, Colour.G, Colour.B, Picture ? *Picture->GetName() : TEXT("-"),
-			Described.double_sided ? TEXT("2") : TEXT("1"));
+		// How the surface takes light, in steps of a twentieth so that looks stay shared. Never quite a mirror:
+		// under a hundred lights a perfectly smooth surface is a hundred pin-points and nothing else.
+		const float Rough = FMath::Clamp(FMath::RoundToFloat(Described.roughness * 20.0f) / 20.0f, 0.1f, 1.0f);
+		const float Metal = FMath::Clamp(FMath::RoundToFloat(Described.metallic * 20.0f) / 20.0f, 0.0f, 1.0f);
+		const FString Key = FString::Printf(TEXT("%.4f %.4f %.4f %s %s %.2f %.2f"), Colour.R, Colour.G, Colour.B, Picture ? *Picture->GetName() : TEXT("-"),
+			Described.double_sided ? TEXT("2") : TEXT("1"), Rough, Metal);
 		TObjectPtr<UMaterialInstanceDynamic>& Made = SurfaceMaterials.FindOrAdd(Key);
 		if (!Made)
 		{
 			Made = UMaterialInstanceDynamic::Create(SurfaceBase, this);
 			Made->SetVectorParameterValue(TEXT("Color"), Colour);
+			Made->SetScalarParameterValue(TEXT("Roughness"), Rough);
+			Made->SetScalarParameterValue(TEXT("Metallic"), Metal);
 			if (Picture)
 			{
 				Made->SetTextureParameterValue(TEXT("Picture"), Picture);
@@ -350,6 +356,16 @@ UMaterialInterface* ULvFixtureLibrary::GetShadowBeam()
 	return ShadowBeam;
 }
 
+UMaterialInterface* ULvFixtureLibrary::GetFloorBeam()
+{
+	if (!bFloorBeamTried)
+	{
+		bFloorBeamTried = true;
+		FloorBeam = LoadObject<UMaterialInterface>(nullptr, TEXT("/LightingVisualizer/Materials/M_LvBeamFloor.M_LvBeamFloor"));
+	}
+	return FloorBeam;
+}
+
 UStaticMesh* ULvFixtureLibrary::GetBeamCone()
 {
 	if (bBeamConeTried)
@@ -380,10 +396,11 @@ UStaticMesh* ULvFixtureLibrary::GetBeamCone()
 		const float A1 = 2.0f * UE_PI * (Side + 1) / Sides;
 		const FVector3f P0(Unit, Unit * FMath::Cos(A0), Unit * FMath::Sin(A0));
 		const FVector3f P1(Unit, Unit * FMath::Cos(A1), Unit * FMath::Sin(A1));
-		// Each triangle is wound so that it faces away from the axis: the material draws the far
-		// side of the cone only, and which side is far is decided by this.
+		// Each triangle is wound so that it faces the axis: the cone is inside out on purpose. The
+		// beam materials are one-sided and shade the far side of the cone only, and with the faces
+		// turned inward the far side is what the engine keeps. The normals still point outward.
 		const FVector3f Outward = FVector3f(-1.0f, FMath::Cos((A0 + A1) * 0.5f), FMath::Sin((A0 + A1) * 0.5f)).GetSafeNormal();
-		const bool bFlip = FVector3f::DotProduct(FVector3f::CrossProduct(P0, P1), Outward) < 0.0f;
+		const bool bFlip = FVector3f::DotProduct(FVector3f::CrossProduct(P0, P1), Outward) > 0.0f;
 		const uint32 Apex = Add(0.0f, 0.0f, 0.0f, Outward);
 		const uint32 V0 = Add(P0.X, P0.Y, P0.Z, Outward);
 		const uint32 V1 = Add(P1.X, P1.Y, P1.Z, Outward);
@@ -391,7 +408,7 @@ UStaticMesh* ULvFixtureLibrary::GetBeamCone()
 		// The far end, facing along +X.
 		const FVector3f Along(1.0f, 0.0f, 0.0f);
 		const FVector3f Centre(Unit, 0.0f, 0.0f);
-		const bool bFlipEnd = FVector3f::DotProduct(FVector3f::CrossProduct(P0 - Centre, P1 - Centre), Along) < 0.0f;
+		const bool bFlipEnd = FVector3f::DotProduct(FVector3f::CrossProduct(P0 - Centre, P1 - Centre), Along) > 0.0f;    // inward as well: facing the apex
 		const uint32 C = Add(Centre.X, Centre.Y, Centre.Z, Along);
 		const uint32 E0 = Add(P0.X, P0.Y, P0.Z, Along);
 		const uint32 E1 = Add(P1.X, P1.Y, P1.Z, Along);
@@ -426,7 +443,7 @@ UStaticMesh* ULvFixtureLibrary::GetGlowSurface(bool bRound)
 				}
 				for (int32 Side = 0; Side < Sides; ++Side)
 				{
-					// Both windings, so it shows whichever way the mirroring leaves it facing.
+					// Both windings, so it shows from either side.
 					const uint32 A = static_cast<uint32>(1 + Side);
 					const uint32 B = static_cast<uint32>(1 + (Side + 1) % Sides);
 					Surface.triangles.insert(Surface.triangles.end(), {0u, A, B, 0u, B, A});

@@ -2,9 +2,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <string>
@@ -13,6 +16,7 @@
 #include "vizcore/evaluate.h"
 
 #include "json.h"
+#include "mesh_raw.h"
 #include "text.h"
 #include "vizcore/files.h"
 
@@ -26,14 +30,7 @@ const size_t kMaxMaterials = 4096;
 const double kCreaseCos = 0.70710678;    // cos 45 degrees
 
 // What a reader gathers before it is checked and finished: any units, no normals required.
-struct Raw {
-    std::vector<double> positions;
-    std::vector<double> normals;    // empty, or one per position
-    std::vector<double> uvs;        // empty, or two per position
-    std::vector<uint32_t> triangles;
-    std::vector<uint32_t> triangle_material;    // empty, or one per triangle
-    std::vector<MeshMaterial> materials;
-};
+using detail::Raw;    // what a reader hands over: see mesh_raw.h
 
 // A colour as a file stores it (sRGB bytes) into the linear light a renderer works in.
 float srgb_to_linear(double encoded) {
@@ -402,6 +399,15 @@ void read_material(const uint8_t* data, const Chunk& block, Raw& raw) {
             }
         } else if (chunk.id == 0xA081) {
             material.double_sided = true;
+        } else if (chunk.id == 0xA040) {    // shininess, a percentage: the shinier, the less rough
+            size_t inside = chunk.begin;
+            Chunk amount;
+            while (next_chunk(data, chunk.end, inside, amount)) {
+                double percent = -1.0;
+                if (amount.id == 0x0030 && amount.end - amount.begin >= 2) percent = static_cast<double>(data[amount.begin] | (data[amount.begin + 1] << 8));
+                if (amount.id == 0x0031 && amount.end - amount.begin >= 4) percent = static_cast<double>(f32(data + amount.begin)) * 100.0;
+                if (percent >= 0.0 && percent <= 100.0) material.roughness = static_cast<float>(1.0 - 0.9 * percent / 100.0);
+            }
         }
     }
     raw.materials.push_back(std::move(material));
@@ -451,9 +457,18 @@ Matrix node_matrix(const json::Value& node) {
 
 struct Glb {
     const json::Value* root = nullptr;
-    const uint8_t* bin = nullptr;
-    size_t bin_size = 0;
+    // The file's buffers: a GLB carries one, a text glTF names as many as it likes (null: not found).
+    std::vector<std::pair<const uint8_t*, size_t>> buffers;
     Raw raw;
+
+    // The bytes of the buffer a view lies in; false if the file has no such buffer.
+    bool buffer_of(const json::Value& view, const uint8_t*& bin, size_t& bin_size) const {
+        const long long index = view.get("buffer") ? view.get("buffer")->integer(0) : 0;
+        if (index < 0 || static_cast<size_t>(index) >= buffers.size() || !buffers[static_cast<size_t>(index)].first) return false;
+        bin = buffers[static_cast<size_t>(index)].first;
+        bin_size = buffers[static_cast<size_t>(index)].second;
+        return true;
+    }
     std::string problem;
     size_t visited = 0;
 
@@ -470,9 +485,9 @@ struct Glb {
         const long long view_index = view_number ? view_number->integer() : -1;
         if (in_type != components || view_index < 0 || static_cast<size_t>(view_index) >= views->size()) return false;
         const json::Value& view = views->array[static_cast<size_t>(view_index)];
-        if (const json::Value* buffer = view.get("buffer")) {
-            if (buffer->integer() != 0) return false;    // a GLB carries one buffer
-        }
+        const uint8_t* bin = nullptr;
+        size_t bin_size = 0;
+        if (!buffer_of(view, bin, bin_size)) return false;
         const long long component = accessor.get("componentType") ? accessor.get("componentType")->integer() : -1;
         const size_t width = component == 5120 || component == 5121 ? 1 : component == 5122 || component == 5123 ? 2 : component == 5125 || component == 5126 ? 4 : 0;
         const long long count = accessor.get("count") ? accessor.get("count")->integer() : -1;
@@ -530,6 +545,22 @@ struct Glb {
                     material.color[k] = static_cast<float>(value < 0.0 ? 0.0 : value > 1.0 ? 1.0 : value);
                 }
             }
+            auto share = [](const json::Value* written, double unsaid) {
+                const double value = written ? written->num(unsaid) : unsaid;
+                return static_cast<float>(value < 0.0 ? 0.0 : value > 1.0 ? 1.0 : value);
+            };
+            const bool pictured = pbr && pbr->get("metallicRoughnessTexture") != nullptr;
+            if (pbr && (pbr->get("roughnessFactor") || pbr->get("metallicFactor") || pictured)) {
+                // glTF's own defaults are fully rough and fully metal, and a program that leaves one factor out
+                // means that. One that gives neither (grandMA3's stage models, a hundred materials of them) wrote
+                // a colour and no more: taken as saying nothing, or every such model would be bare metal. A file
+                // that gives a metal-roughness picture and no metal factor means the picture, which is not read:
+                // then not metal, as most stage things are.
+                material.roughness = share(pbr->get("roughnessFactor"), 1.0);
+                material.metallic = pictured && !pbr->get("metallicFactor") ? 0.0f : share(pbr->get("metallicFactor"), 1.0);
+            } else if (gloss) {
+                material.roughness = 1.0f - share(gloss->get("glossinessFactor"), 1.0);
+            }
             const json::Value* texture = pbr ? pbr->get("baseColorTexture") : gloss ? gloss->get("diffuseTexture") : nullptr;
             if (texture && texture->get("index")) read_image(texture->get("index")->integer(), material);
             raw.materials.push_back(std::move(material));
@@ -553,6 +584,9 @@ struct Glb {
             const json::Value& view = views->array[static_cast<size_t>(view_index)];
             const long long offset = view.get("byteOffset") ? view.get("byteOffset")->integer(0) : 0;
             const long long length = view.get("byteLength") ? view.get("byteLength")->integer() : -1;
+            const uint8_t* bin = nullptr;
+            size_t bin_size = 0;
+            if (!buffer_of(view, bin, bin_size)) return;
             if (offset < 0 || length <= 0 || static_cast<unsigned long long>(length) > kMaxImageBytes ||
                 static_cast<unsigned long long>(offset) + static_cast<unsigned long long>(length) > bin_size) {
                 return;
@@ -730,6 +764,10 @@ MeshResult parse_3ds(const uint8_t* data, size_t size) {
     return result;
 }
 
+namespace {
+void read_gltf_scene(Glb& glb, const json::Value& root, MeshResult& result, const char* where);
+}
+
 MeshResult parse_glb(const uint8_t* data, size_t size) {
     MeshResult result;
     const char* where = "GLB";
@@ -745,10 +783,7 @@ MeshResult parse_glb(const uint8_t* data, size_t size) {
         const uint32_t type = u32(data + at + 4);
         if (length > total - at - 8) break;
         if (type == 0x4E4F534A && text.empty()) text = std::string_view(reinterpret_cast<const char*>(data + at + 8), length);
-        if (type == 0x004E4942 && !glb.bin) {
-            glb.bin = data + at + 8;
-            glb.bin_size = length;
-        }
+        if (type == 0x004E4942 && glb.buffers.empty()) glb.buffers.emplace_back(data + at + 8, length);
         at += 8 + length + (4 - length % 4) % 4;
     }
     json::Value root;
@@ -756,19 +791,55 @@ MeshResult parse_glb(const uint8_t* data, size_t size) {
         result.diagnostics.error(where, "its scene description cannot be read");
         return result;
     }
+    read_gltf_scene(glb, root, result, where);
+    return result;
+}
+
+MeshResult parse_gltf(std::string_view json_text, const std::function<std::vector<uint8_t>(const std::string&)>& load) {
+    MeshResult result;
+    const char* where = "glTF";
+    json::Value root;
+    if (json_text.empty() || !json::parse(json_text, root)) {
+        result.diagnostics.error(where, "its scene description cannot be read");
+        return result;
+    }
+    // Its buffers: packed into the text as data URIs, or files beside it.
+    std::vector<std::vector<uint8_t>> held;
+    Glb glb;
+    if (const json::Value* buffers = root.get("buffers")) {
+        held.resize(buffers->size());
+        for (size_t i = 0; i < buffers->size() && i < 64; ++i) {
+            const json::Value* uri = buffers->array[i].get("uri");
+            if (uri && !uri->string.empty()) {
+                std::string type;
+                held[i] = data_uri_bytes(uri->string, type);
+                if (held[i].empty() && uri->string.compare(0, 5, "data:") != 0 && load) held[i] = load(uri->string);
+                if (held[i].empty()) result.diagnostics.warn(where, "its buffer '" + uri->string.substr(0, 80) + "' was not found");
+            }
+        }
+        for (const std::vector<uint8_t>& bytes : held) glb.buffers.emplace_back(bytes.empty() ? nullptr : bytes.data(), bytes.size());
+    }
+    read_gltf_scene(glb, root, result, where);
+    return result;
+}
+
+namespace {
+
+// The scene of a glTF file, binary or text, once its description is read and its buffers are at hand.
+void read_gltf_scene(Glb& glb, const json::Value& root, MeshResult& result, const char* where) {
     for (const char* list : {"extensionsRequired", "extensionsUsed"}) {
         if (const json::Value* extensions = root.get(list)) {
             for (const json::Value& name : extensions->array) {
                 if (name.string == "KHR_draco_mesh_compression" || name.string == "EXT_meshopt_compression") {
                     result.diagnostics.error(where, "its meshes are compressed (" + name.string + "), which is not read");
-                    return result;
+                    return;
                 }
             }
         }
     }
-    if (!glb.bin) {
+    if (std::none_of(glb.buffers.begin(), glb.buffers.end(), [](const std::pair<const uint8_t*, size_t>& buffer) { return buffer.first != nullptr; })) {
         result.diagnostics.error(where, "it carries no mesh data");
-        return result;
+        return;
     }
     glb.root = &root;
     glb.read_materials();
@@ -800,14 +871,15 @@ MeshResult parse_glb(const uint8_t* data, size_t size) {
     for (size_t node : roots) glb.walk(node, Matrix(), 0);
     if (!glb.problem.empty()) {
         result.diagnostics.error(where, glb.problem);
-        return result;
+        return;
     }
     // Normals are used only if every part of the model brought its own.
     if (!glb.all_have_normals || glb.raw.normals.size() != glb.raw.positions.size()) glb.raw.normals.clear();
     if (!glb.any_uvs) glb.raw.uvs.clear();
     finish(glb.raw, result, where);
-    return result;
 }
+
+}  // namespace
 
 void fit_mesh(Mesh& mesh, double length, double width, double height) {
     const double wanted[3] = {length, width, height};
@@ -1173,7 +1245,8 @@ std::vector<uint8_t> write_glb(const Mesh& mesh, std::string_view name) {
     for (size_t m = 0; m < mesh.materials.size(); ++m) {
         const MeshMaterial& material = mesh.materials[m];
         std::string pbr = "\"baseColorFactor\":[" + json_number(material.color[0]) + "," + json_number(material.color[1]) + "," + json_number(material.color[2]) +
-                          "," + json_number(material.color[3]) + "],\"metallicFactor\":0,\"roughnessFactor\":0.8";
+                          "," + json_number(material.color[3]) + "],\"metallicFactor\":" + json_number(material.metallic) + ",\"roughnessFactor\":" +
+                          json_number(material.roughness);
         if (material.textured() && uvs) {
             const size_t view = add_view(material.image.data(), material.image.size(), 0);
             const std::string type = material.image_type.empty() ? "image/png" : material.image_type;
@@ -1262,6 +1335,16 @@ std::map<std::string, MeshMaterial> read_mtl(std::string_view mtl) {
             }
         } else if (current && words[0] == "map_Kd" && words.size() >= 2) {
             current->texture_file = std::string(words.back());    // options such as -s come before the file's name
+        } else if (current && (words[0] == "Ns" || words[0] == "Pr" || words[0] == "Pm") && words.size() >= 2) {
+            bool ok = true;
+            const double value = number_of(words[1], ok);
+            if (!ok || !(value >= 0.0)) continue;
+            if (words[0] == "Ns") {
+                // A specular exponent, 0 to 1000: the usual way round to a roughness, sqrt(2 / (Ns + 2)).
+                current->roughness = static_cast<float>(std::min(1.0, std::sqrt(2.0 / (std::min(value, 1000.0) + 2.0))));
+            } else {
+                (words[0] == "Pr" ? current->roughness : current->metallic) = static_cast<float>(std::min(value, 1.0));
+            }
         }
     }
     return found;
@@ -1397,9 +1480,10 @@ MeshResult load_model_file(const std::string& path, std::string_view units, std:
         const size_t length = std::strlen(ending);
         return lower.size() >= length && lower.compare(lower.size() - length, length, ending) == 0;
     };
-    const bool glb = ends(".glb"), three_ds = ends(".3ds"), obj = ends(".obj");
-    if (!glb && !three_ds && !obj) {
-        result.diagnostics.error(path, "is not a model file this reads (GLB, 3DS or OBJ)");
+    const bool gltf = ends(".gltf"), fbx = ends(".fbx"), dxf = ends(".dxf");
+    const bool glb = ends(".glb") || gltf, three_ds = ends(".3ds"), obj = ends(".obj");
+    if (!glb && !three_ds && !obj && !fbx && !dxf) {
+        result.diagnostics.error(path, "is not a model file this reads (GLB, glTF, FBX, OBJ, 3DS or DXF)");
         return result;
     }
     bool ok = false;
@@ -1413,8 +1497,32 @@ MeshResult load_model_file(const std::string& path, std::string_view units, std:
     // What the file's numbers are taken to be by its reader, and which way up.
     double assumed = 1.0;    // metres
     bool z_up = true;
-    if (glb) {
+    if (gltf) {
+        // Its buffers are files beside it: plain names in its own folder (or a folder below it), never elsewhere.
+        result = parse_gltf(bytes, [&folder](const std::string& name) {
+            std::string plain;
+            for (size_t i = 0; i < name.size(); ++i) {    // a URI: %20 is a space
+                if (name[i] == '%' && i + 2 < name.size() && std::isxdigit(static_cast<unsigned char>(name[i + 1])) && std::isxdigit(static_cast<unsigned char>(name[i + 2]))) {
+                    plain += static_cast<char>(std::strtol(name.substr(i + 1, 2).c_str(), nullptr, 16));
+                    i += 2;
+                } else {
+                    plain += name[i];
+                }
+            }
+            std::vector<uint8_t> out;
+            if (plain.empty() || plain[0] == '/' || plain[0] == '\\' || plain.find("..") != std::string::npos || plain.find(':') != std::string::npos) return out;
+            bool found = false;
+            std::string read = read_whole(folder + plain, size_t(1) << 30, found);
+            if (!found) read = read_whole(folder + base_name(plain), size_t(1) << 30, found);    // kept flat beside it, as Openviz keeps models
+            if (found) out.assign(read.begin(), read.end());
+            return out;
+        });
+    } else if (glb) {
         result = parse_glb(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
+    } else if (fbx) {
+        result = parse_fbx(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &assumed);    // metres and Z up already, by its own settings
+    } else if (dxf) {
+        result = parse_dxf(bytes, &assumed);
     } else if (three_ds) {
         result = parse_3ds(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
         assumed = 0.001;
@@ -1454,14 +1562,14 @@ MeshResult load_model_file(const std::string& path, std::string_view units, std:
         }
         scale = metres / assumed;
     }
-    // Up: the reader has the file Z up already for GLB (turned from glTF's Y) and 3DS; OBJ is read as it is.
+    // Up: the reader has the file Z up already for GLB and glTF (turned from glTF's Y), FBX (by its own settings), 3DS and DXF; OBJ is read as it is.
     const bool want_y_up = up == "y" ? true : up == "z" ? false : !z_up;
     Mesh& mesh = result.mesh;
     for (size_t i = 0; i + 2 < mesh.positions.size(); i += 3) {
         float* p = &mesh.positions[i];
         float* n = i < mesh.normals.size() ? &mesh.normals[i] : nullptr;
         // GLB was turned from Y up as glTF has it; told it is Z up, it is turned back. 3DS and OBJ are as written; told Y up, they are turned.
-        const bool turn_to_z = (obj || three_ds) && want_y_up;
+        const bool turn_to_z = (obj || three_ds || fbx || dxf) && want_y_up;
         const bool turn_back = glb && up == "z";
         for (float* v : {p, n}) {
             if (!v) continue;
@@ -1481,5 +1589,13 @@ MeshResult load_model_file(const std::string& path, std::string_view units, std:
     for (int k = 0; k < 3; ++k) result.native_size[k] = static_cast<double>(mesh.max[k]) - static_cast<double>(mesh.min[k]);
     return result;
 }
+
+namespace detail {
+
+float linear_from_srgb(double encoded) { return srgb_to_linear(encoded); }
+
+void finish_mesh(Raw& raw, MeshResult& result, const char* where) { finish(raw, result, where); }
+
+}  // namespace detail
 
 }  // namespace viz

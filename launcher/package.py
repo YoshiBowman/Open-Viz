@@ -32,7 +32,8 @@ FORMAT = "Openviz show package"
 VERSION = 1
 MANIFEST = "openviz-package.json"
 EXTENSION = ".openviz"
-SIDE_ENDINGS = (".edits.xml", ".types.xml", ".pieces.json", ".screens.json", ".hidden.json", ".views.txt", ".paper.json", ".groups.json")
+SIDE_ENDINGS = (".edits.xml", ".types.xml", ".pieces.json", ".screens.json", ".hidden.json", ".views.txt", ".paper.json", ".groups.json", ".focus.json",
+                ".projectors.json", ".cues.json", ".levels.json", ".control.json", ".present.json")
 
 
 class PackageError(Exception):

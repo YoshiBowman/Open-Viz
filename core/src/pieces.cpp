@@ -29,7 +29,7 @@ Vec unit(Vec a) {
 
 // One flat face of four corners, anticlockwise seen from outside: its own four vertices, so that its edges stay sharp.
 void face(Mesh& mesh, Vec a, Vec b, Vec c, Vec d) {
-    const Vec normal = unit(cross(b - a, c - a));
+    const Vec normal = unit(cross(c - a, d - b));    // from its diagonals: right also where one edge has shrunk to nothing
     const uint32_t first = static_cast<uint32_t>(mesh.vertex_count());
     for (const Vec& corner : {a, b, c, d}) {
         mesh.positions.insert(mesh.positions.end(), {static_cast<float>(corner.x), static_cast<float>(corner.y), static_cast<float>(corner.z)});
@@ -111,10 +111,63 @@ double held(double value, double low, double high, double otherwise) {
     return std::min(std::max(value, low), high);
 }
 
+// A cloth hung in folds: a wave along its width, a little uneven as cloth is, deeper at the foot than at
+// the top, where it is tied. Its two sides are a few millimetres apart, each with the wave's own normals, so
+// that light rolls over the folds.
+void folds(Mesh& mesh, double width, double height, double fullness) {
+    constexpr double pi = 3.14159265358979323846, period = 0.3;
+    const double depth = 2.1 * std::sqrt(fullness) * period / (2.0 * pi);
+    const int columns = std::clamp(static_cast<int>(std::ceil(width / period * 8.0)), 8, 3200);
+    auto wave = [&](double x) {
+        const double phase = x / period + 0.35 * std::sin(1.7 * x) + 0.25 * std::sin(0.53 * x + 1.0);
+        return depth * (0.82 + 0.18 * std::sin(0.9 * x + 0.5)) * std::sin(2.0 * pi * phase);
+    };
+    for (int side = 0; side < 2; ++side) {
+        const uint32_t first = static_cast<uint32_t>(mesh.vertex_count());
+        const double out = side == 0 ? -1.0 : 1.0;    // first the side toward its own -Y
+        for (int k = 0; k <= columns; ++k) {
+            const double x = -width * 0.5 + width * k / columns;
+            const double slope = (wave(x + 0.002) - wave(x - 0.002)) / 0.004;
+            for (const double share : {1.15, 0.8}) {    // the foot, then the top
+                const Vec normal = unit(Vec{-slope * share, 1.0, 0.0}) * out;
+                mesh.positions.insert(mesh.positions.end(), {static_cast<float>(x), static_cast<float>(wave(x) * share + out * 0.003), static_cast<float>(share > 1.0 ? 0.0 : height)});
+                mesh.normals.insert(mesh.normals.end(), {static_cast<float>(normal.x), static_cast<float>(normal.y), static_cast<float>(normal.z)});
+            }
+        }
+        for (int k = 0; k < columns; ++k) {
+            const uint32_t foot = first + static_cast<uint32_t>(k) * 2, top = foot + 1, next = foot + 2, above = foot + 3;
+            if (side == 0) mesh.triangles.insert(mesh.triangles.end(), {foot, next, above, foot, above, top});
+            else mesh.triangles.insert(mesh.triangles.end(), {next, foot, top, next, top, above});
+        }
+    }
+}
+
+// A deck on legs: a platform 12 cm thick on 48 mm pipes, a pair for every 2.5 m across and 1.3 m deep, as stage decks stand.
+void deck_on_legs(Mesh& mesh, double width, double depth, double height) {
+    const double slab = std::min(0.12, height * 0.6), leg = std::min({0.048, width * 0.2, depth * 0.2});
+    box(mesh, {-width * 0.5, -depth * 0.5, height - slab}, {width * 0.5, depth * 0.5, height});
+    const int across = std::clamp(static_cast<int>(std::ceil(width / 2.5)), 1, 60), deep = std::clamp(static_cast<int>(std::ceil(depth / 1.3)), 1, 60);
+    const double inset = std::min({0.06, width * 0.25, depth * 0.25});
+    for (int i = 0; i <= across; ++i) {
+        for (int j = 0; j <= deep; ++j) {
+            const double x = -width * 0.5 + inset + (width - 2.0 * inset) * i / across, y = -depth * 0.5 + inset + (depth - 2.0 * inset) * j / deep;
+            rod(mesh, {x, y, 0}, {x, y, height - slab}, leg, 8);
+        }
+    }
+}
+
 void finish(Mesh& mesh, const SetPiece& piece) {
     MeshMaterial material;
     material.name = piece.kind;
     for (int k = 0; k < 3; ++k) material.color[k] = std::min(std::max(piece.color[k], 0.0f), 1.0f);
+    if (piece.kind == "mirror" || piece.kind == "ball") {    // glass over silver
+        material.metallic = 1.0f;
+        material.roughness = 0.1f;
+    }
+    if (piece.finish == "matte") material.roughness = 0.95f, material.metallic = 0.0f;
+    else if (piece.finish == "satin") material.roughness = 0.45f, material.metallic = 0.0f;
+    else if (piece.finish == "gloss") material.roughness = 0.12f, material.metallic = 0.0f;
+    else if (piece.finish == "metal") material.roughness = 0.3f, material.metallic = 1.0f;
     mesh.materials.push_back(material);
     mesh.triangle_material.assign(mesh.triangle_count(), 0);
     if (mesh.vertex_count() == 0) return;
@@ -213,23 +266,93 @@ void corner(Mesh& mesh, double arm, double side) {
     append_turned(mesh, part, 3.14159265358979323846 * 0.5, {0, side * 0.5 + arm * 0.5, 0});
 }
 
-// A figure of that height from a few boxes: enough to say how big a person is beside the rig.
-void person(Mesh& mesh, double tall) {
-    const double h = tall;
-    const double leg = 0.47 * h, hip = 0.09 * h, shoulder = 0.82 * h;
-    box(mesh, {-hip - 0.055 * h, -0.05 * h, 0}, {-hip + 0.055 * h, 0.05 * h, leg});            // legs
-    box(mesh, {hip - 0.055 * h, -0.05 * h, 0}, {hip + 0.055 * h, 0.05 * h, leg});
-    box(mesh, {-0.13 * h, -0.065 * h, leg}, {0.13 * h, 0.065 * h, shoulder});                  // trunk
-    box(mesh, {-0.13 * h - 0.065 * h, -0.04 * h, 0.45 * h}, {-0.13 * h, 0.04 * h, shoulder});  // arms
-    box(mesh, {0.13 * h, -0.04 * h, 0.45 * h}, {0.13 * h + 0.065 * h, 0.04 * h, shoulder});
-    box(mesh, {-0.035 * h, -0.035 * h, shoulder}, {0.035 * h, 0.035 * h, 0.87 * h});           // neck
-    box(mesh, {-0.065 * h, -0.075 * h, 0.87 * h}, {0.065 * h, 0.065 * h, h});                  // head, its face a little forward
+// A round body between level rings, from the lowest up: each an ellipse about its middle. Smooth all over, closed at both ends.
+struct Ring {
+    Vec middle;
+    double across, deep;
+};
+void loft(Mesh& mesh, const std::vector<Ring>& rings, int sides) {
+    constexpr double turn = 2.0 * 3.14159265358979323846;
+    const uint32_t first = static_cast<uint32_t>(mesh.vertex_count()), count = static_cast<uint32_t>(sides);
+    auto at = [&](size_t r, double angle) { return rings[r].middle + Vec{rings[r].across * std::cos(angle), rings[r].deep * std::sin(angle), 0.0}; };
+    auto put = [&mesh](Vec p, Vec n) {
+        mesh.positions.insert(mesh.positions.end(), {static_cast<float>(p.x), static_cast<float>(p.y), static_cast<float>(p.z)});
+        mesh.normals.insert(mesh.normals.end(), {static_cast<float>(n.x), static_cast<float>(n.y), static_cast<float>(n.z)});
+    };
+    for (size_t r = 0; r < rings.size(); ++r) {
+        for (int k = 0; k < sides; ++k) {
+            const double angle = turn * k / sides;
+            const Vec along = at(std::min(r + 1, rings.size() - 1), angle) - at(r > 0 ? r - 1 : 0, angle);
+            const Vec round{-rings[r].across * std::sin(angle), rings[r].deep * std::cos(angle), 0.0};
+            put(at(r, angle), unit(cross(round, along)));
+        }
+    }
+    for (size_t r = 0; r + 1 < rings.size(); ++r) {
+        for (uint32_t k = 0; k < count; ++k) {
+            const uint32_t low = first + static_cast<uint32_t>(r) * count, a = low + k, b = low + (k + 1) % count;
+            mesh.triangles.insert(mesh.triangles.end(), {a, b, b + count, a, b + count, a + count});
+        }
+    }
+    for (int end = 0; end < 2; ++end) {
+        const Ring& ring = end == 0 ? rings.front() : rings.back();
+        const uint32_t middle = static_cast<uint32_t>(mesh.vertex_count());
+        const Vec way{0.0, 0.0, end == 0 ? -1.0 : 1.0};
+        put(ring.middle, way);
+        for (int k = 0; k < sides; ++k) put(ring.middle + Vec{ring.across * std::cos(turn * k / sides), ring.deep * std::sin(turn * k / sides), 0.0}, way);
+        for (uint32_t k = 0; k < count; ++k) {
+            const uint32_t a = middle + 1 + k, b = middle + 1 + (k + 1) % count;
+            if (end == 0) mesh.triangles.insert(mesh.triangles.end(), {middle, b, a});
+            else mesh.triangles.insert(mesh.triangles.end(), {middle, a, b});
+        }
+    }
+}
+
+// A figure like a tailor's dummy, `h` tall, facing its own -Y: enough to be read as a person and to
+// take the light as one. `sides` how round it is.
+void person(Mesh& mesh, double h, int sides = 14, bool hands_up = false) {
+    auto body = [&](std::vector<Ring> rings, double x) {
+        for (Ring& ring : rings) ring = {{(ring.middle.x + x) * h, ring.middle.y * h, ring.middle.z * h}, ring.across * h, ring.deep * h};
+        loft(mesh, rings, sides);
+    };
+    body({{{0, 0, 0.455}, 0.060, 0.045}, {{0, 0.004, 0.49}, 0.090, 0.060}, {{0, 0.006, 0.53}, 0.096, 0.066}, {{0, 0, 0.60}, 0.076, 0.055}, {{0, -0.004, 0.67}, 0.088, 0.062},
+          {{0, -0.006, 0.735}, 0.103, 0.070}, {{0, 0, 0.79}, 0.112, 0.060}, {{0, 0.002, 0.815}, 0.090, 0.046}, {{0, 0.002, 0.832}, 0.045, 0.036}, {{0, 0, 0.88}, 0.030, 0.032}}, 0.0);
+    std::vector<Ring> head;
+    for (const double share : {-0.97, -0.75, -0.4, 0.0, 0.4, 0.72, 0.92, 1.0}) {    // an egg, narrower at the chin
+        const double wide = std::sqrt(std::max(0.02, 1.0 - share * share)) * (share < 0.0 ? 1.0 + 0.18 * share : 1.0);
+        head.push_back({{0, -0.010 - 0.006 * (1.0 - share), 0.932 + 0.068 * share}, 0.045 * wide, 0.056 * wide});
+    }
+    body(head, 0.0);
+    for (const double side : {-1.0, 1.0}) {
+        body({{{0, 0.004, 0.02}, 0.021, 0.026}, {{0, 0.004, 0.06}, 0.021, 0.025}, {{0, 0.008, 0.19}, 0.034, 0.038}, {{0, 0.0, 0.275}, 0.031, 0.033}, {{0, -0.002, 0.38}, 0.043, 0.046}, {{0, 0, 0.485}, 0.050, 0.055}}, side * 0.052);
+        // A shoe.
+        body({{{side * 0.004, -0.030, 0.0}, 0.029, 0.072}, {{side * 0.004, -0.030, 0.015}, 0.028, 0.071}, {{side * 0.003, -0.018, 0.034}, 0.022, 0.048}, {{0, 0.002, 0.05}, 0.018, 0.024}}, side * 0.052);
+        if (hands_up) {
+            body({{{0, 0, 0.77}, 0.026, 0.028}, {{side * 0.030, -0.01, 0.83}, 0.027, 0.029}, {{side * 0.045, -0.02, 0.93}, 0.021, 0.022}, {{side * 0.030, -0.03, 1.05}, 0.015, 0.016}, {{side * 0.025, -0.03, 1.09}, 0.020, 0.012}, {{side * 0.022, -0.03, 1.13}, 0.008, 0.006}}, side * 0.108);
+        } else {
+            body({{{side * 0.040, -0.035, 0.415}, 0.006, 0.012}, {{side * 0.040, -0.034, 0.445}, 0.012, 0.021}, {{side * 0.040, -0.028, 0.485}, 0.015, 0.018}, {{side * 0.034, -0.008, 0.60}, 0.021, 0.023}, {{side * 0.024, 0.004, 0.70}, 0.025, 0.028},
+                  {{side * 0.010, 0.002, 0.775}, 0.028, 0.032}, {{0, 0.001, 0.808}, 0.014, 0.018}}, side * 0.108);
+        }
+    }
+}
+
+// The same from few faces, some 130: for a crowd of thousands, and for one on a page.
+void plain_person(Mesh& mesh, double h, bool hands_up) {
+    auto body = [&](std::vector<Ring> rings, int sides) {
+        for (Ring& ring : rings) ring = {ring.middle * h, ring.across * h, ring.deep * h};
+        loft(mesh, rings, sides);
+    };
+    body({{{0, 0, 0}, 0.075, 0.055}, {{0, 0, 0.47}, 0.090, 0.058}, {{0, 0, 0.60}, 0.076, 0.052}, {{0, 0, 0.78}, 0.115, 0.062}, {{0, 0, 0.84}, 0.040, 0.034}}, 6);
+    body({{{0, 0, 0.84}, 0.030, 0.034}, {{0, -0.01, 0.93}, 0.050, 0.060}, {{0, -0.01, 1.0}, 0.018, 0.020}}, 6);
+    for (const double side : {-1.0, 1.0}) {
+        if (hands_up) body({{{side * 0.112, 0, 0.77}, 0.028, 0.028}, {{side * 0.140, -0.03, 1.13}, 0.014, 0.012}}, 4);
+        else body({{{side * 0.150, -0.03, 0.43}, 0.014, 0.018}, {{side * 0.118, 0, 0.80}, 0.030, 0.032}}, 4);
+    }
 }
 
 // An audience standing in a field `width` across and `depth` deep, about one and a half people to a
 // square metre, set out in rows with a little give, each as tall as `tall` give or take a tenth,
 // some with their hands up. The same field always gives the same crowd.
-void crowd(Mesh& mesh, double width, double depth, double tall) {
+void crowd(Mesh& mesh, double width, double depth, double tall, bool plain) {
     uint32_t seed = 0x9E3779B9u;
     auto next = [&seed]() {
         seed ^= seed << 13;
@@ -246,23 +369,89 @@ void crowd(Mesh& mesh, double width, double depth, double tall) {
             const double y = -depth * 0.5 + (row + 0.5 + (next() - 0.5) * 0.5) * depth / rows;
             const double h = tall * (0.9 + 0.2 * next());
             Mesh one;
-            person(one, h);
-            if (next() < 0.25) {
-                // Hands up: the arms raised above the shoulders.
-                box(one, {-0.13 * h - 0.06 * h, -0.035 * h, 0.82 * h}, {-0.13 * h, 0.035 * h, 1.12 * h});
-                box(one, {0.13 * h, -0.035 * h, 0.82 * h}, {0.13 * h + 0.06 * h, 0.035 * h, 1.12 * h});
-            }
+            const bool hands_up = next() < 0.25;    // a quarter with their hands in the air
+            if (plain || across * rows > 1500) plain_person(one, h, hands_up);
+            else person(one, h, 7, hands_up);
             // Facing the stage, which is upstage of them (+Y), more or less.
             append_turned(mesh, one, 3.14159265358979323846 + (next() - 0.5) * 0.6, {x, y, 0});
         }
     }
 }
 
+constexpr double kPi = 3.14159265358979323846;
+constexpr int kBallRows = 24;    // rows of tiles from pole to pole: about 730 tiles, each some two centimetres on a 50 cm ball
+
+// A panel with its glass at the mirror's face and two centimetres of back behind it.
+void mirror(Mesh& mesh, const MirrorFace& glass) {
+    const Vec middle{glass.middle[0], glass.middle[1], glass.middle[2]};
+    const Vec across = Vec{glass.across[0], glass.across[1], glass.across[2]} * glass.half_width;
+    const Vec up = Vec{glass.up[0], glass.up[1], glass.up[2]} * glass.half_height;
+    const Vec back = Vec{glass.normal[0], glass.normal[1], glass.normal[2]} * -0.02;
+    const Vec near[4] = {middle - across - up, middle + across - up, middle + across + up, middle - across + up};
+    const Vec far[4] = {near[0] + back, near[1] + back, near[2] + back, near[3] + back};
+    prism(mesh, near, far);
+}
+
+// Flat tiles in rows round a sphere standing on its foot, and a plain ball just inside them that closes the joints.
+void ball(Mesh& mesh, double radius) {
+    const Vec middle{0, 0, radius};
+    for (int inside = 1; inside >= 0; --inside) {
+        const double r = inside ? radius * 0.985 : radius;
+        for (int row = 0; row < kBallRows; ++row) {
+            const double low = -kPi * 0.5 + kPi * row / kBallRows, high = low + kPi / kBallRows;
+            const int count = std::max(4, static_cast<int>(std::lround(2.0 * kBallRows * std::cos((low + high) * 0.5))));
+            for (int k = 0; k < count; ++k) {
+                const double from = 2.0 * kPi * k / count, to = 2.0 * kPi * (k + 1) / count;
+                auto at = [&](double lat, double turn) { return middle + Vec{std::cos(lat) * std::cos(turn), std::cos(lat) * std::sin(turn), std::sin(lat)} * r; };
+                face(mesh, at(low, from), at(low, to), at(high, to), at(high, from));
+            }
+        }
+    }
+}
+
 }  // namespace
+
+MirrorFace mirror_face(const SetPiece& piece) {
+    MirrorFace glass;
+    glass.half_width = held(piece.width, 0.001, 100.0, 1.0) * 0.5;
+    glass.half_height = held(piece.height, 0.001, 100.0, 1.0) * 0.5;
+    const double lean = held(piece.tilt, -90.0, 90.0, 0.0) * kPi / 180.0;
+    // Leaning back, its top goes upstage (+Y) and its glass, toward the house, comes to look up.
+    glass.normal[1] = -std::cos(lean);
+    glass.normal[2] = std::sin(lean);
+    glass.up[1] = std::sin(lean);
+    glass.up[2] = std::cos(lean);
+    // On its lowest corner: of the glass or of the back two centimetres behind it.
+    const double lowest = -glass.half_height * std::cos(lean) + std::min(0.0, -0.02 * std::sin(lean));
+    glass.middle[2] = -lowest;
+    return glass;
+}
+
+double mirror_ball_radius(const SetPiece& piece) { return held(piece.width, 0.05, 10.0, 0.5) * 0.5; }
+
+std::vector<MirrorTile> mirror_tiles(const SetPiece& piece) {
+    std::vector<MirrorTile> tiles;
+    const double radius = mirror_ball_radius(piece);
+    for (int row = 0; row < kBallRows; ++row) {
+        const double lat = -kPi * 0.5 + kPi * (row + 0.5) / kBallRows;
+        const int count = std::max(4, static_cast<int>(std::lround(2.0 * kBallRows * std::cos(lat))));
+        for (int k = 0; k < count; ++k) {
+            const double turn = 2.0 * kPi * (k + 0.5) / count;
+            MirrorTile tile;
+            tile.normal[0] = std::cos(lat) * std::cos(turn);
+            tile.normal[1] = std::cos(lat) * std::sin(turn);
+            tile.normal[2] = std::sin(lat);
+            tile.width = 2.0 * kPi * radius * std::cos(lat) / count;
+            tile.height = kPi * radius / kBallRows;
+            tiles.push_back(tile);
+        }
+    }
+    return tiles;
+}
 
 bool is_piece_kind(std::string_view kind) {
     return kind == "deck" || kind == "drape" || kind == "truss" || kind == "box" || kind == "person" || kind == "circle" || kind == "corner" || kind == "model" ||
-           kind == "triangle" || kind == "pipe" || kind == "boom" || kind == "crowd" || kind == "stairs";
+           kind == "triangle" || kind == "pipe" || kind == "boom" || kind == "crowd" || kind == "stairs" || kind == "mirror" || kind == "ball";
 }
 
 SetPiece default_piece(std::string_view kind) {
@@ -274,6 +463,7 @@ SetPiece default_piece(std::string_view kind) {
         shade(0.03f);
     } else if (piece.kind == "drape") {    // a black backdrop
         piece.width = 12.0, piece.depth = 0.04, piece.height = 7.0;
+        piece.fullness = 0.5;
         shade(0.012f);
     } else if (piece.kind == "truss") {    // twelve metres of 29 cm box truss
         piece.width = 12.0, piece.depth = 0.29, piece.height = 0.29;
@@ -302,6 +492,13 @@ SetPiece default_piece(std::string_view kind) {
     } else if (piece.kind == "stairs") {    // up onto a 60 cm riser: a metre and twenty wide, four steps
         piece.width = 1.2, piece.depth = 1.2, piece.height = 0.6;
         shade(0.03f);
+    } else if (piece.kind == "mirror") {    // a dressing mirror's size, upright
+        piece.width = 1.0, piece.depth = 0.02, piece.height = 2.0;
+        shade(0.9f);
+    } else if (piece.kind == "ball") {    // a 50 cm ball turning once in forty seconds
+        piece.width = 0.5, piece.depth = 0.5, piece.height = 0.5;
+        piece.spin = 1.5;
+        shade(0.9f);
     } else {
         piece.width = 1.0, piece.depth = 1.0, piece.height = 1.0;
         shade(0.08f);
@@ -324,7 +521,7 @@ Mesh piece_mesh(const SetPiece& piece) {
     } else if (piece.kind == "corner") {
         corner(mesh, width, std::min(depth, 2.0));
     } else if (piece.kind == "crowd") {
-        crowd(mesh, std::min(width, 160.0), std::min(depth, 160.0), std::min(height, 2.5));
+        crowd(mesh, std::min(width, 160.0), std::min(depth, 160.0), std::min(height, 2.5), piece.plain);
     } else if (piece.kind == "triangle") {
         triangle(mesh, width, std::min(depth, 2.0));
     } else if (piece.kind == "pipe") {
@@ -337,7 +534,15 @@ Mesh piece_mesh(const SetPiece& piece) {
         box(mesh, {-plate * 0.5, -plate * 0.5, 0}, {plate * 0.5, plate * 0.5, 0.01});
         rod(mesh, {0, 0, 0.01}, {0, 0, std::max(height, 0.02)}, std::min(depth, 0.5), 12);
     } else if (piece.kind == "drape") {
-        box(mesh, {-width * 0.5, -0.02, 0}, {width * 0.5, 0.02, height});
+        const double fullness = held(piece.fullness, 0.0, 1.0, 0.0);
+        if (fullness < 0.01 || !piece.picture.empty()) box(mesh, {-width * 0.5, -0.02, 0}, {width * 0.5, 0.02, height});    // a printed cloth hangs flat
+        else folds(mesh, width, height, fullness);
+    } else if (piece.kind == "deck" && piece.legs && height > 0.1) {
+        deck_on_legs(mesh, width, depth, height);
+    } else if (piece.kind == "mirror") {
+        mirror(mesh, mirror_face(piece));
+    } else if (piece.kind == "ball") {
+        ball(mesh, mirror_ball_radius(piece));
     } else if (piece.kind == "stairs") {
         // Solid steps from the floor, each a little higher, the top one at `height` and at its +Y end:
         // set in front of a deck as tall, they climb onto it.
@@ -379,9 +584,9 @@ std::vector<PlacedPiece> parse_pieces(std::string_view text) {
             const std::string name = file ? file->string : std::string();
             std::string lower = name;
             for (char& c : lower) c = static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
-            auto ends = [&lower](const char* ending) { return lower.size() > 4 && lower.compare(lower.size() - 4, 4, ending) == 0; };
+            auto ends = [&lower](const char* ending) { const size_t n = std::strlen(ending); return lower.size() > n && lower.compare(lower.size() - n, n, ending) == 0; };
             const bool plain = !name.empty() && name.find_first_of("/\\") == std::string::npos && name != "." && name != ".." &&
-                               (ends(".glb") || ends(".3ds") || ends(".obj"));
+                               (ends(".glb") || ends(".gltf") || ends(".fbx") || ends(".dxf") || ends(".3ds") || ends(".obj"));    // what load_model_file reads
             const std::string unit = units ? units->string : std::string();
             const std::string axis = up ? up->string : std::string();
             if (!plain || !(unit.empty() || unit == "mm" || unit == "cm" || unit == "m" || unit == "in" || unit == "ft") || !(axis.empty() || axis == "y" || axis == "z")) continue;
@@ -417,6 +622,13 @@ std::vector<PlacedPiece> parse_pieces(std::string_view text) {
         placed.piece.width = number("width", placed.piece.width * 1000.0, 1.0, 100000.0) / 1000.0;
         placed.piece.depth = number("depth", placed.piece.depth * 1000.0, 1.0, 100000.0) / 1000.0;
         placed.piece.height = number("height", placed.piece.height * 1000.0, 1.0, 100000.0) / 1000.0;
+        if (placed.piece.kind == "drape") placed.piece.fullness = number("fullness", placed.piece.fullness, 0.0, 1.0);
+        if (const json::Value* legs = entry.get("legs")) placed.piece.legs = placed.piece.kind == "deck" && legs->type == json::Value::Type::Bool && legs->boolean;
+        if (const json::Value* finish = entry.get("finish")) {
+            if (finish->type == json::Value::Type::String) placed.piece.finish = finish->string;
+        }
+        if (placed.piece.kind == "mirror") placed.piece.tilt = number("tilt", placed.piece.tilt, -90.0, 90.0);
+        if (placed.piece.kind == "ball") placed.piece.spin = number("spin", placed.piece.spin, -60.0, 60.0);
         const double x = number("x", 0.0, -500000.0, 500000.0);
         const double y = number("y", 0.0, -500000.0, 500000.0);
         const double z = number("z", 0.0, -500000.0, 500000.0);

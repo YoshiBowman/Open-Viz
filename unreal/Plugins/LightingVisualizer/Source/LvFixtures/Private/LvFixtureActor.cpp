@@ -10,6 +10,7 @@
 #include "LvCoordinates.h"
 #include "LvDmxSubsystem.h"
 #include "LvGate.h"
+#include "LvLasers.h"
 #include "Materials/MaterialInterface.h"
 #include "UObject/ConstructorHelpers.h"
 
@@ -23,6 +24,24 @@ namespace
 	// SHADE_STRUCT) reads them in this order.
 	constexpr int32 kShadePlaces = 19;
 	constexpr int32 kShadePerFrame = 6;
+
+	// A wheel jumping from slot to slot at random: moves `Phase` on by `Cycles` and, when a period is up
+	// (or nothing was chosen yet), gives a new slot (from 0) other than `Slot`; else `Slot` again.
+	int32 LvJumpAtRandom(double& Phase, int32 Slot, double Cycles, int32 Count)
+	{
+		Phase += Cycles;
+		if (Slot >= 0 && Slot < Count && Phase < 1.0)
+		{
+			return Slot;
+		}
+		Phase = FMath::Fmod(Phase, 1.0);
+		if (Slot < 0 || Slot >= Count)
+		{
+			return FMath::RandRange(0, Count - 1);
+		}
+		const int32 Next = FMath::RandRange(0, Count - 2);
+		return Next >= Slot ? Next + 1 : Next;
+	}
 
 	// The cone a frost filter at full scatters light into, in degrees: GDTF gives frost only as an
 	// amount, and this is about what a heavy frost does to a beam fixture.
@@ -82,6 +101,8 @@ struct ALvFixtureActor::FRuntime
 	TArray<double> StrobePhase;          // per beam, in cycles
 	TArray<double> StrobeChance;         // per beam: drawn anew each cycle, for the random kinds of strobe
 	TArray<double> WheelTurns;           // per beam: how far a spinning colour wheel has turned, in revolutions
+	TArray<double> WheelRandomPhase;     // per beam: how far through its period a colour wheel jumping at random is
+	TArray<int32> WheelRandomSlot;       // per beam: the slot it jumped to (from 0), or -1
 
 	// Last values pushed to each light, so unchanged ones cost nothing.
 	struct FApplied
@@ -94,6 +115,8 @@ struct ALvFixtureActor::FRuntime
 		FVector4f Glow = FVector4f(-1.0f, -1.0f, -1.0f, -1.0f);
 		FVector4f ConeLight = FVector4f(-1.0f, -1.0f, -1.0f, -1.0f);
 		FVector4f ConeShape = FVector4f(-1.0f, -1.0f, -1.0f, -1.0f);
+		FVector4f ImageLight = FVector4f(-1.0f, -1.0f, -1.0f, -1.0f);
+		FVector4f ImageShape = FVector4f(-1.0f, -1.0f, -1.0f, -1.0f);
 		float ConeLength = -1.0f;
 		float ConeRadius = -1.0f;
 		// How far along the beam light gets at each of the places it is felt at, from the cone's
@@ -131,9 +154,12 @@ struct ALvFixtureActor::FRuntime
 		double Spin[viz::kGateLayers] = {};          // degrees each slot has turned in its holder
 		double Shake[viz::kGateLayers] = {};         // where each is in its shake, in cycles
 		double WheelTurns[viz::kGateLayers] = {};    // revolutions each wheel itself has made
+		double RandomPhase[viz::kGateLayers] = {};   // a wheel jumping at random: how far through its period
+		int32 RandomSlot[viz::kGateLayers] = {-1, -1, -1};    // and the slot it jumped to (from 0), or -1
 		double PrismSpin[viz::kPrisms] = {};
 		double IrisPhase = 0.0;
 		double IrisChance = 0.0;
+		double FrostPhase = 0.0;
 		float Roll = 0.0f;                           // how far the light is turned about its beam now
 		bool bSplit = false;                         // the look shows a colour wheel's two colours side by side
 		bool bGated = false;                         // its cone wears the gate's material
@@ -150,6 +176,7 @@ struct ALvFixtureActor::FRuntime
 	// This frame's light of each beam before it is added up: candela, and its colour.
 	TArray<float> Candela;
 	TArray<FLinearColor> Tint;
+	TArray<float> Level;           // 0 to 1 with the strobe in it, for a laser
 	TArray<FLinearColor> Clear;    // the colour without a colour wheel that stands between two slots, whose two colours the gate then shows
 
 	// What the channels ask of the pixel order this frame, and what of it the fixture took.
@@ -160,6 +187,7 @@ struct ALvFixtureActor::FRuntime
 	TMap<int32, TArray<uint8>> BreakOverride;     // the same for other breaks
 	std::vector<viz::DmxBreakData> BreakData;     // this frame's DMX, break by break, when there is more than one
 	bool bReceiving = false;
+	std::vector<uint8_t> Dark;                    // what it stands at while nothing is sent to it (viz::FixtureModel::set_dark)
 };
 
 void ALvFixtureActor::SetPixelOrder(const viz::PixelOrder& Order, bool bOwn)
@@ -221,11 +249,14 @@ bool ALvFixtureActor::Initialize(TSharedPtr<const FLvFixtureDefinition> InDefini
 	Model->evaluator().evaluate(nullptr, 0, Runtime->Values);
 	Model->resolve(Runtime->Values, Runtime->State);
 	Model->reorder(Runtime->State, PixelNow.order());
+	viz::apply_barn_doors(Runtime->State, BarnDoors);
 	Runtime->Motors.SetNum(static_cast<int32>(Model->axis_count()));
 	Runtime->MotorStarted.Init(false, static_cast<int32>(Model->axis_count()));
 	Runtime->StrobePhase.Init(0.0, static_cast<int32>(Model->beam_count()));
 	Runtime->StrobeChance.Init(0.0, static_cast<int32>(Model->beam_count()));
 	Runtime->WheelTurns.Init(0.0, static_cast<int32>(Model->beam_count()));
+	Runtime->WheelRandomPhase.Init(0.0, static_cast<int32>(Model->beam_count()));
+	Runtime->WheelRandomSlot.Init(-1, static_cast<int32>(Model->beam_count()));
 	Runtime->Applied.SetNum(static_cast<int32>(Model->beam_count()));
 	Runtime->Gates.SetNum(static_cast<int32>(Model->beam_count()));
 	const int32 BeamCount = static_cast<int32>(Model->beam_count());
@@ -233,6 +264,19 @@ bool ALvFixtureActor::Initialize(TSharedPtr<const FLvFixtureDefinition> InDefini
 	Runtime->Opening.Init(0.0f, BeamCount);
 	Runtime->OpeningAt.Init(FVector::ZeroVector, BeamCount);
 	Runtime->Candela.Init(0.0f, BeamCount);
+	Runtime->Level.Init(0.0f, BeamCount);
+	Lasers.Reset();
+	for (int32 Index = 0; Index < BeamCount; ++Index)
+	{
+		if (Runtime->Model->geometry()[static_cast<size_t>(Runtime->State.beams[Index].geometry)].geometry->laser)
+		{
+			Lasers.Add(Index);
+		}
+	}
+	if (ULvLaserSubsystem* Drawing = Lasers.Num() > 0 && GetWorld() ? GetWorld()->GetSubsystem<ULvLaserSubsystem>() : nullptr)
+	{
+		Drawing->Add(this);
+	}
 	Runtime->Tint.Init(FLinearColor::Black, BeamCount);
 	Runtime->Clear.Init(FLinearColor::Black, BeamCount);
 	for (int32 Beam = 0; Beam < BeamCount; ++Beam)
@@ -327,6 +371,14 @@ void ALvFixtureActor::BuildComponents()
 			Old->DestroyComponent();
 		}
 	}
+	for (UStaticMeshComponent* Old : BeamImages)
+	{
+		if (Old)
+		{
+			Old->DestroyComponent();
+		}
+	}
+	BeamImages.Reset();
 	GeometryComponents.Reset();
 	BeamLights.Reset();
 	BodyMeshes.Reset();
@@ -572,6 +624,7 @@ void ALvFixtureActor::SetUnplaced(bool bInUnplaced)
 			{
 				Cone->SetVisibility(false);
 			}
+			HideFloorImage(Index);
 			if (UStaticMeshComponent* Glow = BeamSurfaces.IsValidIndex(Index) ? BeamSurfaces[Index].Get() : nullptr)
 			{
 				Glow->SetCustomPrimitiveDataVector4(0, FVector4(1.0, 1.0, 1.0, 0.0));
@@ -602,6 +655,10 @@ void ALvFixtureActor::SetDefaultLook(float DimmerLevel)
 	}
 	std::vector<uint8_t> Frame = Runtime->Model->evaluator().default_frame();
 	Runtime->Model->set_dimmers(Frame, DimmerLevel);
+	if (DimmerLevel <= 0.0f)
+	{
+		Runtime->Model->set_dark(Frame);    // one without a dimmer too
+	}
 	Runtime->Override = TArray<uint8>(Frame.data(), static_cast<int32>(Frame.size()));
 }
 
@@ -693,6 +750,23 @@ const viz::FixtureState* ALvFixtureActor::GetState() const
 	return Runtime ? &Runtime->State : nullptr;
 }
 
+FBox ALvFixtureActor::GetBodyBounds() const
+{
+	FBox Box(ForceInit);
+	for (const TObjectPtr<UStaticMeshComponent>& Part : BodyMeshes)
+	{
+		if (Part && Part->GetStaticMesh())
+		{
+			Box += Part->Bounds.GetBox();
+		}
+	}
+	if (!Box.IsValid)
+	{
+		Box = FBox::BuildAABB(GetActorLocation(), FVector(15.0));
+	}
+	return Box;
+}
+
 USceneComponent* ALvFixtureActor::GetGeometryComponent(const FString& GeometryName) const
 {
 	if (!Runtime)
@@ -750,6 +824,64 @@ UStaticMeshComponent* ALvFixtureActor::GetBeamCone(const FString& GeometryName) 
 	return nullptr;
 }
 
+const FVector2D* ALvFixtureActor::GetShadePlaces()
+{
+	static_assert(kShadeCount == kShadePlaces);
+	return ShadePlaces();
+}
+
+bool ALvFixtureActor::GetLitBeam(int32 Index, FLvLitBeam& Out) const
+{
+	const USpotLightComponent* Light = BeamLights.IsValidIndex(Index) ? BeamLights[Index].Get() : nullptr;
+	if (!Light || !Runtime || !Runtime->Applied.IsValidIndex(Index) || Runtime->Applied[Index].Intensity <= 0.0f)
+	{
+		return false;
+	}
+	const FRuntime::FApplied& Applied = Runtime->Applied[Index];
+	const viz::BeamState& Beam = Runtime->State.beams[Index];
+	const viz::BeamProperties& Properties = *Runtime->Model->geometry()[static_cast<size_t>(Beam.geometry)].geometry->beam;
+	Out.Light = Light->GetComponentTransform();
+	Out.Outer = Applied.Outer;
+	Out.Inner = Applied.Inner;
+	Out.Candela = Applied.Intensity;
+	Out.Color = Applied.Color;
+	Out.TanHalf = FMath::Tan(FMath::DegreesToRadians(static_cast<double>(Applied.Outer)));
+	Out.LensRadius = Runtime->Opening[Index] > 0.0f ? static_cast<double>(Runtime->Opening[Index]) : FMath::Max(Properties.beam_radius * 100.0, 1.0);
+	Out.Back = Out.LensRadius / FMath::Max(Out.TanHalf, 1e-4);
+	Out.Apex = Out.Light.TransformPosition(Runtime->OpeningAt[Index]) - Light->GetForwardVector() * Out.Back;
+	Out.Core = FMath::Clamp(static_cast<float>(FMath::Tan(FMath::DegreesToRadians(static_cast<double>(Applied.Inner))) / FMath::Max(Out.TanHalf, 1e-4)), 0.0f, 0.98f);
+	Out.bCone = bConeBeams && BeamCones.IsValidIndex(Index) && BeamCones[Index] && BeamCones[Index]->IsVisible();
+	Out.ConeColor = Out.bCone ? FLinearColor(Applied.ConeLight.X, Applied.ConeLight.Y, Applied.ConeLight.Z) : Applied.Color;
+	Out.Haze = ConeHaze;
+	Out.Drift = HazeDrift;
+	const FRuntime::FGate& Shaping = Runtime->Gates[Index];
+	Out.Look = !Shaping.bOpen && !Shaping.bUnavailable ? &Shaping.Look : nullptr;
+	return true;
+}
+
+bool ALvFixtureActor::GetLitLaser(int32 Index, FLvLitLaser& Out) const
+{
+	if (!Runtime || !Runtime->Level.IsValidIndex(Index) || Runtime->Level[Index] <= 0.0f)
+	{
+		return false;
+	}
+	const viz::BeamState& Beam = Runtime->State.beams[Index];
+	const std::optional<viz::LaserProperties>& Laser = Runtime->Model->geometry()[static_cast<size_t>(Beam.geometry)].geometry->laser;
+	const USceneComponent* Part = GeometryComponents.IsValidIndex(Beam.geometry) ? GeometryComponents[Beam.geometry].Get() : nullptr;
+	if (!Laser || !Part)
+	{
+		return false;
+	}
+	Out.Place = FTransform(Part->GetComponentQuat(), Part->GetComponentLocation());
+	Out.Laser = &*Laser;
+	Out.State = &Beam;
+	Out.Level = Runtime->Level[Index] * IntensityScale;
+	Out.Haze = ConeHaze;
+	Out.Drift = HazeDrift;
+	Out.bInHaze = bConeBeams;
+	return true;
+}
+
 bool ALvFixtureActor::HasFogControl() const
 {
 	return Runtime && Runtime->Model && Runtime->Model->has_fog();
@@ -805,6 +937,17 @@ void ALvFixtureActor::Tick(float DeltaSeconds)
 		}
 	}
 	R.bReceiving = Data != nullptr;
+	if (!Data)
+	{
+		// Nothing is sent to it: at its defaults, and dark. A file's defaults may well be full (an LED wall's colours).
+		if (R.Dark.empty())
+		{
+			R.Dark = R.Model->evaluator().default_frame();
+			R.Model->set_dark(R.Dark);
+		}
+		Data = R.Dark.data();
+		Count = static_cast<int32>(R.Dark.size());
+	}
 
 	// 2. DMX to physical values to what each axis and beam should do.
 	if (BreakPatch.Num() == 0 && R.BreakOverride.Num() == 0)
@@ -848,6 +991,7 @@ void ALvFixtureActor::Tick(float DeltaSeconds)
 		}
 		R.Model->reorder(R.State, PixelNow.order());
 	}
+	viz::apply_barn_doors(R.State, BarnDoors);
 
 	// 3. Axes: the motor chases the target. Several on one geometry combine: the part is turned
 	// about its own origin, then slid along its own axes as they stand at rest. Pan and tilt turn;
@@ -923,7 +1067,18 @@ void ALvFixtureActor::Tick(float DeltaSeconds)
 		R.Clear[Index] = FLinearColor(static_cast<float>(Tint.r), static_cast<float>(Tint.g), static_cast<float>(Tint.b));
 		if (Beam.wheel)
 		{
-			R.WheelTurns[Index] = FMath::Fmod(R.WheelTurns[Index] + Beam.wheel_degrees_per_second * DeltaSeconds / 360.0, 1.0);
+			if (Beam.wheel_random_hz > 0.0 && Beam.wheel->slots.size() > 1)
+			{
+				// Jumping from slot to slot, at random or to sound: a new slot each period, never the same twice running.
+				R.WheelRandomSlot[Index] = LvJumpAtRandom(R.WheelRandomPhase[Index], R.WheelRandomSlot[Index], Beam.wheel_random_hz * DeltaSeconds,
+					static_cast<int32>(Beam.wheel->slots.size()));
+				R.WheelTurns[Index] = static_cast<double>(R.WheelRandomSlot[Index]) / Beam.wheel->slots.size() - Beam.wheel_degrees / 360.0;
+			}
+			else
+			{
+				R.WheelRandomSlot[Index] = -1;
+				R.WheelTurns[Index] = FMath::Fmod(R.WheelTurns[Index] + Beam.wheel_degrees_per_second * DeltaSeconds / 360.0, 1.0);
+			}
 			const viz::ColorRGB Glass = viz::wheel_color_at(*Beam.wheel, Beam.wheel_degrees / 360.0 + R.WheelTurns[Index]);
 			Tint.r *= Glass.r;
 			Tint.g *= Glass.g;
@@ -953,6 +1108,7 @@ void ALvFixtureActor::Tick(float DeltaSeconds)
 			const double SolidAngle = 2.0 * UE_DOUBLE_PI * (1.0 - FMath::Cos(FMath::DegreesToRadians(FieldAngle * 0.5)));
 			R.Candela[Index] = static_cast<float>(Properties.luminous_flux / SolidAngle * Beam.intensity * IntensityScale * Gate);
 			R.Tint[Index] = FLinearColor(static_cast<float>(Tint.r), static_cast<float>(Tint.g), static_cast<float>(Tint.b));
+			R.Level[Index] = static_cast<float>(Beam.intensity * Gate);
 		}
 	}
 
@@ -1081,6 +1237,7 @@ void ALvFixtureActor::Tick(float DeltaSeconds)
 		}
 		if (!bShow)
 		{
+			HideFloorImage(Index);
 			continue;
 		}
 		// The light leaves through a lens, not from a point: the cone's apex sits behind the lens,
@@ -1260,6 +1417,92 @@ void ALvFixtureActor::Tick(float DeltaSeconds)
 			Cone->SetCustomPrimitiveDataVector4(4, FVector4(ShapeData));
 			Applied.ConeShape = ShapeData;
 		}
+		if (bFloorImages && Apex.Z > 0.0)
+		{
+			// A gobo or a prism lets about half through; its image is the plain beam.
+			ShowFloorImage(Index, Apex, Along, Length, Radius, bGated ? FVector4f(LightData.X, LightData.Y, LightData.Z, LightData.W * 0.5f) : LightData, ShapeData);
+		}
+		else
+		{
+			HideFloorImage(Index);
+		}
+	}
+}
+
+void ALvFixtureActor::SetFloorImages(bool bImages)
+{
+	bFloorImages = bImages;
+	for (int32 Beam = 0; !bFloorImages && Beam < BeamImages.Num(); ++Beam)
+	{
+		HideFloorImage(Beam);
+	}
+}
+
+void ALvFixtureActor::HideFloorImage(int32 Beam)
+{
+	if (UStaticMeshComponent* Image = GetFloorImage(Beam))
+	{
+		if (Image->IsVisible())
+		{
+			Image->SetVisibility(false);
+		}
+	}
+}
+
+void ALvFixtureActor::ShowFloorImage(int32 Beam, const FVector& Apex, const FVector& Along, double Length, double Radius, const FVector4f& Light, const FVector4f& Shape)
+{
+	ULvFixtureLibrary* Library = ULvFixtureLibrary::Get();
+	UMaterialInterface* Material = Library ? Library->GetFloorBeam() : nullptr;
+	UStaticMesh* Mesh = Material ? Library->GetBeamCone() : nullptr;
+	if (!Mesh || !Runtime || !Runtime->Applied.IsValidIndex(Beam))
+	{
+		return;
+	}
+	if (BeamImages.Num() < BeamCones.Num())
+	{
+		BeamImages.SetNum(BeamCones.Num());
+	}
+	FRuntime::FApplied& Applied = Runtime->Applied[Beam];
+	UStaticMeshComponent* Image = BeamImages[Beam];
+	if (!Image)
+	{
+		Image = NewObject<UStaticMeshComponent>(this);
+		Image->SetMobility(EComponentMobility::Movable);
+		Image->SetStaticMesh(Mesh);
+		Image->SetMaterial(0, Material);
+		Image->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		Image->SetCastShadow(false);
+		Image->SetReceivesDecals(false);
+		Image->SetVisibleInRayTracing(false);
+		Image->bAffectDynamicIndirectLighting = false;
+		Image->bAffectDistanceFieldLighting = false;
+		Image->SetUsingAbsoluteLocation(true);
+		Image->SetUsingAbsoluteRotation(true);
+		Image->SetUsingAbsoluteScale(true);
+		Image->SetupAttachment(GetRootComponent());
+		Image->RegisterComponent();
+		BeamImages[Beam] = Image;
+		Applied.ImageLight = Applied.ImageShape = FVector4f(-1.0f, -1.0f, -1.0f, -1.0f);
+	}
+	if (!Image->IsVisible())
+	{
+		Image->SetVisibility(true);
+	}
+	// Where a mirror in the floor shows the beam: as far below it, running up. A cone is the same all round, so any turn about its own axis does.
+	const FTransform There(FRotationMatrix::MakeFromX(FVector(Along.X, Along.Y, -Along.Z)).ToQuat(), FVector(Apex.X, Apex.Y, -Apex.Z), FVector(Length, Radius, Radius));
+	if (!Image->GetComponentTransform().Equals(There, 1e-3))
+	{
+		Image->SetWorldTransform(There);
+	}
+	if (!Applied.ImageLight.Equals(Light, 1e-4f))
+	{
+		Image->SetCustomPrimitiveDataVector4(0, FVector4(Light));
+		Applied.ImageLight = Light;
+	}
+	if (!Applied.ImageShape.Equals(Shape, 1e-5f))
+	{
+		Image->SetCustomPrimitiveDataVector4(4, FVector4(Shape));
+		Applied.ImageShape = Shape;
 	}
 }
 
@@ -1281,6 +1524,7 @@ void ALvFixtureActor::SetBeamStyle(bool bCones, float Haze)
 		if (!bConeBeams && BeamCones.IsValidIndex(Index) && BeamCones[Index])
 		{
 			BeamCones[Index]->SetVisibility(false);
+			HideFloorImage(Index);
 		}
 	}
 }
@@ -1391,7 +1635,17 @@ bool ALvFixtureActor::BuildGateLook(int32 Index, float DeltaSeconds, double Fiel
 		if (In.wheel && Slot == 0)
 		{
 			// The wheel itself is turning or held between slots: whichever slot is nearest shows, off-centre.
-			Shaping.WheelTurns[L] = FMath::Fmod(Shaping.WheelTurns[L] + In.wheel_degrees_per_second * DeltaSeconds / 360.0, 1.0);
+			// Jumping at random or to sound, a new slot each period, centred.
+			if (In.random_hz > 0.0 && In.wheel->slots.size() > 1)
+			{
+				Shaping.RandomSlot[L] = LvJumpAtRandom(Shaping.RandomPhase[L], Shaping.RandomSlot[L], In.random_hz * DeltaSeconds, static_cast<int32>(In.wheel->slots.size()));
+				Shaping.WheelTurns[L] = static_cast<double>(Shaping.RandomSlot[L]) / In.wheel->slots.size() - In.wheel_degrees / 360.0;
+			}
+			else
+			{
+				Shaping.RandomSlot[L] = -1;
+				Shaping.WheelTurns[L] = FMath::Fmod(Shaping.WheelTurns[L] + In.wheel_degrees_per_second * DeltaSeconds / 360.0, 1.0);
+			}
 			const viz::WheelPlace Place = viz::wheel_place_at(*In.wheel, In.wheel_degrees / 360.0 + Shaping.WheelTurns[L]);
 			Slot = Place.slot;
 			Layers[L].Lateral = Place.offset * 2.4;    // neighbouring slots sit a little more than their own width apart
@@ -1467,6 +1721,18 @@ bool ALvFixtureActor::BuildGateLook(int32 Index, float DeltaSeconds, double Fiel
 	}
 	const bool bIris = Iris < 0.999;
 
+	// A frost pulsing: between the frost that is in and full, at its rate.
+	double Frost = Beam.frost;
+	if (Beam.frost_hz > 0.0)
+	{
+		Shaping.FrostPhase = FMath::Fmod(Shaping.FrostPhase + Beam.frost_hz * DeltaSeconds, 1.0);
+		Frost = FMath::Lerp(Beam.frost, 1.0, viz::strobe_level(Beam.frost_shape, Shaping.FrostPhase, 0.0));
+	}
+	else
+	{
+		Shaping.FrostPhase = 0.0;
+	}
+
 	viz::BladeEdge Edges[4];
 	bool bBlades = false;
 	for (int32 Blade = 0; Blade < 4; ++Blade)
@@ -1476,7 +1742,7 @@ bool ALvFixtureActor::BuildGateLook(int32 Index, float DeltaSeconds, double Fiel
 	}
 
 	// How far the pictures and edges are smeared, in beam radii. Frost does it more than a soft focus.
-	const double Blur = FMath::Max(Beam.frost * 0.45, Beam.defocus * 0.2);
+	const double Blur = FMath::Max(Frost * 0.45, Beam.defocus * 0.2);
 
 	// The materials take two pictures: the first two that are in, gobo wheels before the animation wheel.
 	int32 Active[2] = {0, 0};
@@ -1573,7 +1839,7 @@ bool ALvFixtureActor::BuildGateLook(int32 Index, float DeltaSeconds, double Fiel
 	// a soft wash of about that cone, a wide one changes little. The gate's pictures, iris and blades
 	// are spread with it (the materials divide by the widening), and the light is spread as thinly.
 	const double TanOwn = FMath::Tan(FMath::DegreesToRadians(FieldAngle * 0.5));
-	const double TanFrost = FMath::Tan(FMath::DegreesToRadians(kFrostDegrees * 0.5 * Beam.frost));
+	const double TanFrost = FMath::Tan(FMath::DegreesToRadians(kFrostDegrees * 0.5 * Frost));
 	const double Widen = FMath::RoundToDouble(FMath::Sqrt(TanOwn * TanOwn + TanFrost * TanFrost) / TanOwn * 64.0) / 64.0;
 	double Spread = Widen;
 	int32 Facets = 0;
@@ -1625,7 +1891,7 @@ bool ALvFixtureActor::BuildGateLook(int32 Index, float DeltaSeconds, double Fiel
 	const double Soft = FMath::RoundToDouble((0.015 + Blur) * 128.0) / 128.0;
 	const double Mip = Blur > 0.002 ? FMath::RoundToDouble(FMath::Clamp(FMath::Log2(256.0 * Blur), 0.0, 8.0) * 8.0) / 8.0 : 0.0;
 	Look.Set(FLvGateLook::Shape, bIris ? FMath::RoundToDouble(Iris * 128.0) / 128.0 : 4.0, Soft, Mip, Spread);
-	Look.Set(FLvGateLook::Shape2, FMath::RoundToDouble(FMath::Clamp(CoreShare * (1.0 - Beam.frost), 0.0, 0.98) * 64.0) / 64.0, Widen, Facets, 0.0);
+	Look.Set(FLvGateLook::Shape2, FMath::RoundToDouble(FMath::Clamp(CoreShare * (1.0 - Frost), 0.0, 0.98) * 64.0) / 64.0, Widen, Facets, 0.0);
 
 	if (bBlades)
 	{

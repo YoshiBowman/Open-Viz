@@ -19,6 +19,7 @@ only if "Stay logged in" is ticked, and then in the macOS Keychain, never in a f
 from __future__ import annotations
 
 import argparse
+import collections
 import contextlib
 import csv
 import hmac
@@ -28,6 +29,7 @@ import json
 import math
 import os
 import re
+import hashlib
 import secrets
 import select
 import shutil
@@ -38,6 +40,7 @@ import uuid
 import sys
 import tempfile
 import threading
+import traceback
 import time
 import urllib.parse
 import webbrowser
@@ -55,16 +58,30 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import dmx_record  # noqa: E402
 import fixture_builder  # noqa: E402
+import midi  # noqa: E402
 import mvr_xchange  # noqa: E402
 import osc  # noqa: E402
+import citp  # noqa: E402
+import control  # noqa: E402
+import remote  # noqa: E402
+import citp_video  # noqa: E402
 import psn  # noqa: E402
+import show_control  # noqa: E402
+import sun  # noqa: E402
+import timecode  # noqa: E402
+import timeline  # noqa: E402
 import ndi_find  # noqa: E402
 import core_build  # noqa: E402
 import setup_check  # noqa: E402
+import show_laser  # noqa: E402
 import updater  # noqa: E402
 import package  # noqa: E402
 import oslayer  # noqa: E402
 import paperwork  # noqa: E402
+from problem import Problem  # noqa: E402
+import stage  # noqa: E402
+import presentation  # noqa: E402
+import pdf  # noqa: E402
 
 WEB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 RELAY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dmx_relay.py")
@@ -100,10 +117,13 @@ DEFAULTS = {
     "house_lights": 0.0,           # 0 to 1: an even light on everything, off by default
     "beams": "cone",               # cone: each beam drawn as its own shaft; fog: beams only light the haze
     "beam_detail": 100,            # percent of the picture's resolution that beams in haze are drawn at: 100, 75 or 50
+    "floor_beams": True,           # beams in haze show in a gloss or wet floor
     "beam_shadows": True,          # what stands in a beam cuts the part of it behind
     "adapt_beams": True,           # draw beams in haze at less detail by itself while the picture runs below 30 frames a second
     "rig_haze": True,              # fog and haze machines in the rig, driven by DMX, add to the haze
     "floor": 0.8,                  # how rough the stage floor is: 0 a mirror, 1 matte
+    "wet": 0.0,                    # water on the stage: 0 dry, a third damp, two thirds puddles, 1 under water
+    "rain": False,                 # raindrops draw rings in it
     "floor_shade": 0.14,           # its colour, 0 black to 1 white
     "bloom": 0.675,                # how far bright parts glow into what is around them (the engine's bloom; 0.675 its own)
     "motion_blur": True,           # what moves fast is blurred along its path
@@ -117,15 +137,26 @@ DEFAULTS = {
     "share_user": "",              # set when "Stay logged in" is on; the password is in the Keychain
     "plot_paper": "auto",          # the sheet a plot is drawn on (paperwork.PAPERS); auto: by this computer's region
     "plot_units": "auto",          # metric, imperial, or auto likewise
+    "stage_units": "metric",       # what the Stage editor shows lengths in: metric (metres) or imperial (feet and inches)
     "xchange": False,              # take part in MVR-xchange: rigs to and from the console over the network
     "xchange_group": "",           # the group to be in; stations of one group see each other's files
     "xchange_name": "",            # what other stations call this one; empty: "Openviz on <this computer>"
     "xchange_uuid": "",            # this station's id, made once and kept
     "osc": False,                  # listen for OSC from a console or a control surface (views, pictures, exposure, haze)
     "osc_port": 8000,
+    "osc_feedback": "",            # host:port to tell what Openviz is set to, so a surface's faders follow; empty: nothing is sent
+    "latitude": None,              # where the shows are, degrees north and east: for a schedule that goes by the sun
+    "longitude": None,
+    "midi": False,                 # hear MIDI controllers and MIDI timecode
+    "midi_input": "",              # which input; empty: all there are
+    "citp": False,                 # be a visualizer on the CITP network: consoles find Openviz and tell their patch and selection
+    "citp_name": "",               # what other peers call this one; empty: "Openviz on <this computer>"
     "psn": False,                  # hear PosiStageNet: set pieces follow the trackers they are given
     "psn_group": "236.10.10.10",   # the multicast group it comes to; empty: sent to this computer's own address
     "psn_port": 56565,
+    "remote": False,               # serve the open show's control panel to phones and tablets on this network
+    "remote_port": 8480,
+    "remote_code": "",             # the passcode they enter: six digits, made when it is first turned on
     "update_check": True,          # look on GitHub for a newer Openviz when the System page or the window opens
 }
 
@@ -145,15 +176,6 @@ NOT_READABLE = {
 }
 
 
-class Problem(Exception):
-    """Something to show the user. `code` lets the page react, e.g. by asking for a login."""
-
-    def __init__(self, message, code="problem", status=400):
-        super().__init__(message)
-        self.code = code
-        self.status = status
-
-
 def editor_binary(engine):
     return oslayer.editor_binary(engine)
 
@@ -167,21 +189,44 @@ class PictureBytes(bytes):
     content_type = "image/png"
 
 
-MODEL_ENDINGS = (".glb", ".3ds", ".obj")
+MODEL_ENDINGS = (".glb", ".gltf", ".fbx", ".obj", ".3ds", ".dxf")
+MODEL_KINDS = "GLB, glTF, FBX, OBJ, 3DS or DXF"
+# Drawings and models in forms nobody outside their makers can read, and what to save them as instead.
+CLOSED_MODELS = {".dwg": "AutoCAD's own drawing format. Save it as DXF (File, Save As, AutoCAD DXF) and add that",
+                 ".skp": "SketchUp's own format. Export it from SketchUp as glTF, OBJ, FBX or DXF (File, Export, 3D Model) and add that",
+                 ".blend": "Blender's own format. Export it from Blender as glTF (File, Export, glTF 2.0) and add that",
+                 ".c4d": "Cinema 4D's own format. Export it as FBX or glTF and add that",
+                 ".max": "3ds Max's own format. Export it as FBX or glTF and add that",
+                 ".rvt": "Revit's own format. Export it as FBX or DXF and add that"}
 
 
 def model_companions(path):
-    """The files an OBJ names beside itself: its MTL file, and the pictures that names. Only plain
-    names in the OBJ's own folder are taken."""
-    if not path.lower().endswith(".obj"):
-        return []
+    """The files a model names beside itself: an OBJ's MTL file and the pictures that names, a text
+    glTF's buffers and pictures. Only plain names in the model's own folder are taken."""
     folder = os.path.dirname(path)
     found = []
 
     def beside(name):
-        name = name.strip().replace("\\", "/")
+        name = urllib.parse.unquote(name.strip().replace("\\", "/"))
         candidate = os.path.join(folder, os.path.basename(name))
         return candidate if name and os.path.isfile(candidate) else None
+    if path.lower().endswith(".gltf"):
+        try:
+            with open(path, encoding="utf-8") as handle:
+                described = json.load(handle)
+        except (OSError, ValueError):
+            return []
+        for part in ("buffers", "images"):
+            entries = described.get(part) if isinstance(described, dict) else None
+            for entry in entries if isinstance(entries, list) else []:
+                uri = entry.get("uri") if isinstance(entry, dict) else None
+                if isinstance(uri, str) and uri and not uri.startswith("data:"):
+                    there = beside(uri)
+                    if there and there not in found:
+                        found.append(there)
+        return found
+    if not path.lower().endswith(".obj"):
+        return []
     try:
         with open(path, encoding="utf-8", errors="replace") as handle:
             libraries = [line.split(None, 1)[1] for line in handle if line.startswith("mtllib ") and len(line.split(None, 1)) == 2]
@@ -280,11 +325,12 @@ def system_keychain():
     return None
 
 
-class Launcher:
+class Launcher(stage.Stage, presentation.Presentation):
     """Everything the page can ask for. No HTTP in here, so the tests call it directly too."""
 
     def __init__(self, library=DEFAULT_LIBRARY, share_url=gdtf_share.DEFAULT_URL, inspector=gdtf_share.INSPECTOR,
-                 project=PROJECT, export_folders=None, keychain="system", relay=False, xchange=False, osc_allowed=False, build_when_stale=False):
+                 project=PROJECT, export_folders=None, keychain="system", relay=False, xchange=False, osc_allowed=False, build_when_stale=False,
+                 citp_allowed=False, scheduled=False, sound_allowed=False, rules_allowed=False, remote_allowed=False, midi_allowed=False):
         # relay: receive the console's DMX here and pass it to Unreal (dmx_relay.py), which is what
         # makes the live monitor and recording during a show possible. Off unless asked for, so
         # that nothing takes the DMX ports just because a Launcher object exists; main() asks.
@@ -311,6 +357,11 @@ class Launcher:
         self._picture_path = os.path.join(self.logs_dir, "picture.json")        # the picture settings, read by a visualizer that is open
         self._commands_path = os.path.join(self.logs_dir, "visualizer-commands.json")    # a view or a picture asked of a visualizer that is open
         self._command_serial = int(time.time() * 1000) % 1_000_000_000
+        self._selection_path = os.path.join(self.logs_dir, "selection.json")    # the fixtures a visualizer that is open marks: selected in the patch or on the console
+        self._selection_lock = threading.Lock()
+        self._marked = {}              # show name -> the uuids selected in the page's Patch tab
+        self._selection_written = None
+        self._numbers_of = None        # (show, when its files last changed, {fixture number: uuid}): for a console's selection
         self._region = None        # (measures in inches, paper is Letter) for this computer's region; asked when first needed
         self._xchange_allowed = xchange    # whether this process goes on the network for MVR-xchange at all (tests do not)
         self._station = None       # the mvr_xchange.Station while exchange is on
@@ -320,10 +371,47 @@ class Launcher:
         self._osc = None                   # the osc.Listener while it is on
         self._osc_trouble = ""
         self._osc_heard = []               # the last messages, newest last, with what came of each
+        self._osc_out = None               # the osc.Feedback while feedback is sent
+        self._osc_out_trouble = ""
+        self._citp_allowed = citp_allowed  # whether this process goes on the network for CITP at all (tests do not)
+        self._citp = None                  # the citp.Peer while it is on
+        self._citp_streams = None          # and the pictures of the media servers it hears (citp_video.Streams)
+        self._citp_uses = None             # (show, stamp of its files, the CITP streams it shows)
+        self._pictures_out = None          # the socket those pictures go to the visualizer by
+        self.pictures_port = citp_video.VISUALIZER_PORT    # where the visualizer hears them, on 127.0.0.1
         self.received_dir = os.path.join(self.library, "received")
         self._recorder = None      # a dmx_record.Recorder while recording
         self._player = None        # a dmx_record.Player while playing back, with the name of what it plays
         self._playing = ""
+        self._cue_run = None       # {"show", "player", "timeline"} while a show's cues run, or its timeline plays (show_control.Player)
+        self._rules_allowed = rules_allowed  # whether shows' rules work by themselves (only main() asks: tests take the steps one by one)
+        self._remote_allowed = remote_allowed  # whether the panel for phones and tablets is served on the network at all
+        self._remote = None                # the remote.RemotePanel while it is on
+        self._logic = control.Logic()
+        self._logic_of = None              # (show, stamp of its control file): whose rules are at work
+        self._logic_told = None            # what the relay was last asked to tell
+        self._logic_seen = {}              # what the rules were last told of cues and of the visualizer
+        self._logic_ear = None             # the socket the relay tells slots' changes to
+        self._logic_levels = {}            # (action, value) -> level: faders' latest, done a few times a second
+        self._logic_done = collections.deque(maxlen=200)    # when rules last did something (against one that sets itself off)
+        self._logic_log = collections.deque(maxlen=50)      # what they did, for the page
+        self._logic_stop = threading.Event()
+        self._learned = None
+        self._midi_allowed = midi_allowed    # whether this computer's MIDI is opened (only main() asks: tests hear none)
+        self._midi = None                    # midi.Listener, while Receive MIDI is on
+        self._midi_queue = collections.deque(maxlen=1000)    # what came in, for the rules' next step
+        self._midi_heard = collections.deque(maxlen=12)      # the last of it in words, for the page
+        self._quarters = {}                  # input: the MIDI timecode it is in the middle of
+        self._timecode = timecode.Clock()
+        self._timecode_asked = -1e9          # when a page last wanted to know it
+        self._follow = None                  # what is kept of the timeline that follows it (_followed)
+        self._follow_held = False            # somebody stopped the timeline: not again before the timecode has stopped
+        self._sound_allowed = sound_allowed  # whether a timeline's sound is heard (only main() asks: tests are silent)
+        self._sound_lock = threading.Lock()  # one conversion of a sound at a time
+        self._cue_lock = threading.RLock()   # one Go at a time; never the other lock's business: ending a player waits for it
+        self._scheduled = scheduled          # whether shows' schedules are watched at all (only main() asks)
+        self._schedule_said = None           # what came of the last scheduled time, for the page
+        self._schedule_stop = threading.Event()
         self._takes = {}           # path -> (mtime, size, summary)
         for folder in (self.shows_dir, self.fixtures_dir, self.logs_dir):
             os.makedirs(folder, exist_ok=True)
@@ -382,7 +470,7 @@ class Launcher:
         for key, value in changes.items():
             if key not in DEFAULTS:
                 raise Problem(f"There is no setting named {key}.")
-            if key in ("megalights", "shadows", "beam_shadows", "adapt_beams", "rig_haze", "idle_look", "invert_y", "motion_blur", "surface_colour", "update_check"):
+            if key in ("megalights", "shadows", "beam_shadows", "floor_beams", "adapt_beams", "rig_haze", "idle_look", "invert_y", "motion_blur", "surface_colour", "update_check"):
                 if not isinstance(value, bool):
                     raise Problem(f"{key} must be on or off.")
             elif key == "protocol":
@@ -412,6 +500,13 @@ class Launcher:
                 if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 0.5:
                     raise Problem("Haze must be between 0 and 0.5.")
                 value = float(value)
+            elif key == "wet":
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
+                    raise Problem("Water on the stage must be between 0 and 1.")
+                value = float(value)
+            elif key == "rain":
+                if not isinstance(value, bool):
+                    raise Problem("Rain must be on or off.")
             elif key in ("floor", "floor_shade"):
                 if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
                     raise Problem("Floor finish and colour must be between 0 and 1.")
@@ -442,9 +537,31 @@ class Launcher:
                 if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0.5 <= value <= 50:
                     raise Problem("Movement speed must be between 0.5 and 50 m/s.")
                 value = float(value)
-            elif key in ("xchange", "osc", "psn"):
+            elif key in ("latitude", "longitude"):
+                most = 90 if key == "latitude" else 180
+                if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or not -most <= value <= most):
+                    raise Problem("Enter latitude from -90 to 90 and longitude from -180 to 180, in degrees; south and west are negative.")
+            elif key == "midi_input":
+                if not isinstance(value, str) or len(value) > 500:
+                    raise Problem("Choose a MIDI input.")
+            elif key in ("xchange", "osc", "psn", "citp", "remote", "midi"):
                 if not isinstance(value, bool):
-                    raise Problem(f"{ {'xchange': 'MVR-xchange', 'osc': 'OSC', 'psn': 'PosiStageNet'}[key]} must be on or off.")
+                    raise Problem(f"{ {'xchange': 'MVR-xchange', 'osc': 'OSC', 'psn': 'PosiStageNet', 'citp': 'CITP', 'remote': 'The remote panel', 'midi': 'MIDI'}[key]} must be on or off.")
+            elif key == "osc_feedback":
+                value = value.strip() if isinstance(value, str) else value
+                host, _, port = value.rpartition(":") if isinstance(value, str) else ("", "", "")
+                if value != "" and not (re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", host or "") and port.isdigit() and 1 <= int(port) <= 65535):
+                    raise Problem("Enter where to send feedback as an address and a port, such as 192.168.1.20:9000, or leave it empty.")
+            elif key == "remote_port":
+                if isinstance(value, bool) or not isinstance(value, int) or not 1024 <= value <= 65535:
+                    raise Problem("A port is a number from 1024 to 65535.")
+            elif key == "remote_code":
+                if not isinstance(value, str) or not re.fullmatch(r"\d{6}", value):
+                    raise Problem("The passcode is six digits.")
+            elif key == "citp_name":
+                if not isinstance(value, str) or len(value.strip()) > 60 or any(ord(ch) < 32 or ord(ch) > 255 for ch in value):
+                    raise Problem("The CITP name is up to 60 plain characters.")
+                value = value.strip()
             elif key in ("osc_port", "psn_port"):
                 if isinstance(value, bool) or not isinstance(value, int) or not 1024 <= value <= 65535:
                     raise Problem(f"The {'OSC' if key == 'osc_port' else 'PosiStageNet'} port must be a number from 1024 to 65535.")
@@ -467,6 +584,9 @@ class Launcher:
             elif key == "plot_paper":
                 if value != "auto" and value not in paperwork.PAPERS:
                     raise Problem("That is not a supported paper size.")
+            elif key == "stage_units":
+                if value not in ("metric", "imperial"):
+                    raise Problem("The Stage editor measures in metres or in feet and inches.")
             elif key == "plot_units":
                 if value != "auto" and value not in paperwork.UNITS:
                     raise Problem("Units must be metric or imperial.")
@@ -485,8 +605,8 @@ class Launcher:
 
     # The settings a visualizer that is open takes up as they change (LvShow, -LvPicture): how the
     # picture looks and how the camera flies. The window and its resolution wait for the next start.
-    PICTURE = ("exposure", "haze", "haze_drift", "house_lights", "beams", "beam_detail", "beam_shadows", "adapt_beams", "shadows", "megalights", "rig_haze",
-               "floor", "floor_shade", "bloom", "motion_blur", "mouse_look", "look_speed", "move_speed", "invert_y")
+    PICTURE = ("exposure", "haze", "haze_drift", "house_lights", "beams", "beam_detail", "beam_shadows", "floor_beams", "adapt_beams", "shadows", "megalights", "rig_haze",
+               "floor", "floor_shade", "wet", "rain", "bloom", "motion_blur", "mouse_look", "look_speed", "move_speed", "invert_y")
 
     def _write_picture(self, values):
         try:
@@ -635,7 +755,7 @@ class Launcher:
     # What a show is beside its rig file: what was changed in Openviz and in the Unreal Editor.
     # A change made from this page keeps these as they were before it and after it, so that it can
     # be undone, and redone, in order. Kept in library/history/, so that Openviz can be quit between.
-    SIDE_FILES = (".edits.xml", ".types.xml", ".pieces.json", ".screens.json", ".hidden.json", ".paper.json", ".groups.json")
+    SIDE_FILES = (".edits.xml", ".types.xml", ".pieces.json", ".screens.json", ".hidden.json", ".paper.json", ".groups.json", ".focus.json", ".projectors.json", ".cues.json", ".control.json", ".present.json")    # not .levels.json: large, and never changed, only added to (show_control.py)
     UNDO_DEPTH = 50
 
     def _side_files(self, mvr_path):
@@ -861,6 +981,109 @@ class Launcher:
             self._write_groups(path, [row for row in rows if row["id"] != group_id])
         return self.groups(name)
 
+    # Focus points of one's own: places on stage that lights are aimed at, kept beside the show as
+    # "<show>.focus.json", {"points": [{"id", "name", "x", "y", "z"}]} (millimetres, in the rig file's
+    # coordinates: x toward stage left, y upstage, z up). They are listed after the rig file's own,
+    # which cannot be changed here; the plot marks both, and the paperwork says what is focused where.
+    @staticmethod
+    def _focus_path(mvr_path):
+        return mvr_path[:-4] + ".focus.json"
+
+    def _focus_list(self, mvr_path):
+        try:
+            with open(self._focus_path(mvr_path), encoding="utf-8") as handle:
+                listed = json.load(handle).get("points", [])
+        except (OSError, ValueError, AttributeError):
+            return []
+        rows = []
+        for entry in listed if isinstance(listed, list) else []:
+            if not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or not isinstance(entry.get("name"), str) or \
+                    any(row["id"] == entry["id"] for row in rows):
+                continue
+            try:
+                at = [float(entry.get(axis, 0)) for axis in "xyz"]
+            except (TypeError, ValueError):
+                continue
+            if all(math.isfinite(value) for value in at):
+                rows.append({"id": entry["id"], "name": entry["name"], "x": at[0], "y": at[1], "z": at[2]})
+        return rows
+
+    def _write_focus(self, mvr_path, rows):
+        target = self._focus_path(mvr_path)
+        if rows:
+            with open(target + ".part", "w", encoding="utf-8") as handle:
+                json.dump({"points": rows}, handle, indent=1)
+            os.replace(target + ".part", target)
+        elif os.path.exists(target):
+            os.remove(target)
+
+    def _own_focus_points(self, mvr_path):
+        """A show's own focus points as the patch lists them, beside the rig file's."""
+        return [{"uuid": row["id"], "name": row["name"], "place": [row["x"], row["y"], row["z"]], "own": True} for row in self._focus_list(mvr_path)]
+
+    @staticmethod
+    def _focus_name(text, rows, but=None):
+        if not isinstance(text, str) or not text.strip() or len(text.strip()) > 60 or any(ord(ch) < 32 for ch in text):
+            raise Problem("A focus point needs a name of up to 60 characters.")
+        text = text.strip()
+        if any(row["name"].casefold() == text.casefold() and row["id"] != but for row in rows):
+            raise Problem(f"There is a focus point named {text} already.")
+        return text
+
+    @staticmethod
+    def _focus_place(value, axis):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or abs(value) > 1000000:
+            raise Problem(f"A focus point's {axis.upper()} must be a number of millimetres, within a kilometre of the rig's origin.")
+        return round(float(value), 1)
+
+    def focus_points(self, name):
+        """Every focus point of a show: the rig file's own first, then those added here ("own")."""
+        return {"name": name, "points": self.show_detail(name)["focus_points"]}
+
+    def add_focus_point(self, name, label, place):
+        """A focus point of the show's own: a name and where it is ([x, y, z], millimetres)."""
+        path = self._show_path(name)
+        if not isinstance(place, list) or len(place) != 3:
+            raise Problem("A focus point needs X, Y and Z.")
+        with self._lock:
+            rows = self._focus_list(path)
+            if len(rows) >= 500:
+                raise Problem("A show holds up to 500 focus points of its own.")
+            taken = {row["id"] for row in rows}
+            number = next(n for n in range(1, len(rows) + 2) if f"focus-{n}" not in taken)
+            rows.append({"id": f"focus-{number}", "name": self._focus_name(label, rows),
+                         **{axis: self._focus_place(place[index], axis) for index, axis in enumerate("xyz")}})
+            self._write_focus(path, rows)
+        return dict(self.focus_points(name), added=f"focus-{number}")
+
+    def set_focus_point(self, name, point_id, changes):
+        """Renames or moves one of the show's own focus points."""
+        path = self._show_path(name)
+        if not isinstance(changes, dict) or not changes or any(key not in ("name", "x", "y", "z") for key in changes):
+            raise Problem("A focus point has a name and X, Y and Z.")
+        with self._lock:
+            rows = self._focus_list(path)
+            row = next((row for row in rows if row["id"] == point_id), None)
+            if row is None:
+                raise Problem("That focus point is not one added in Openviz, or is no longer in the show.")
+            if "name" in changes:
+                row["name"] = self._focus_name(changes["name"], rows, but=point_id)
+            for axis in "xyz":
+                if axis in changes:
+                    row[axis] = self._focus_place(changes[axis], axis)
+            self._write_focus(path, rows)
+        return self.focus_points(name)
+
+    def remove_focus_point(self, name, point_id):
+        """Takes one of the show's own focus points away. Fixtures aimed at it stay as they are aimed."""
+        path = self._show_path(name)
+        with self._lock:
+            rows = self._focus_list(path)
+            if not any(row["id"] == point_id for row in rows):
+                raise Problem("That focus point is not one added in Openviz, or is no longer in the show.")
+            self._write_focus(path, [row for row in rows if row["id"] != point_id])
+        return self.focus_points(name)
+
     def set_hidden(self, name, layers, classes):
         """Chooses which layers and classes of a show are left out the next time it is opened."""
         path = self._show_path(name)
@@ -970,7 +1193,7 @@ class Launcher:
     # called. The shapes are made by the core (vizcore/pieces.h, default_piece): keep the two alike.
     PIECES = {
         "deck": {"label": "Deck", "size": (2440.0, 2440.0, 600.0), "grey": 0.03, "at": (0.0, 0.0, 0.0)},
-        "drape": {"label": "Drape", "size": (12000.0, 40.0, 7000.0), "grey": 0.012, "at": (0.0, 6000.0, 0.0)},
+        "drape": {"label": "Drape", "size": (12000.0, 40.0, 7000.0), "grey": 0.012, "at": (0.0, 6000.0, 0.0), "fullness": 0.5},
         "truss": {"label": "Truss", "size": (12000.0, 290.0, 290.0), "grey": 0.45, "at": (0.0, 0.0, 6000.0)},
         "box": {"label": "Box", "size": (1000.0, 1000.0, 1000.0), "grey": 0.08, "at": (0.0, 0.0, 0.0)},
         "person": {"label": "Person", "size": (500.0, 300.0, 1750.0), "grey": 0.25, "at": (0.0, 0.0, 0.0)},
@@ -981,8 +1204,11 @@ class Launcher:
         "boom": {"label": "Boom", "size": (450.0, 48.0, 3000.0), "grey": 0.04, "at": (0.0, 0.0, 0.0)},
         "crowd": {"label": "Crowd", "size": (12000.0, 8000.0, 1750.0), "grey": 0.12, "at": (0.0, -9000.0, 0.0)},
         "stairs": {"label": "Stairs", "size": (1200.0, 1200.0, 600.0), "grey": 0.03, "at": (0.0, -2000.0, 0.0)},
+        "mirror": {"label": "Mirror", "size": (1000.0, 20.0, 2000.0), "grey": 0.9, "at": (0.0, 2000.0, 0.0)},
+        "ball": {"label": "Mirror ball", "size": (500.0, 500.0, 500.0), "grey": 0.9, "at": (0.0, 0.0, 5000.0), "spin": 1.5},
         "model": {"label": "Model", "size": (1000.0, 1000.0, 1000.0), "grey": 0.5, "at": (0.0, 0.0, 0.0)},
     }
+    FINISHES = ("", "matte", "satin", "gloss", "metal")
     MODEL_UNITS = ("", "mm", "cm", "m", "in", "ft")
 
     @staticmethod
@@ -994,7 +1220,7 @@ class Launcher:
         """A set piece as it should be, or a Problem saying what is wrong with it. What is missing is as its kind usually is."""
         kind = entry.get("kind")
         if kind not in cls.PIECES:
-            raise Problem("A set piece must be a deck, stairs, drape, truss, truss circle, truss corner, triangle truss, pipe, boom, box, person, crowd or model.")
+            raise Problem("A set piece must be a deck, stairs, drape, truss, truss circle, truss corner, triangle truss, pipe, boom, box, person, crowd, mirror, mirror ball or model.")
         usual = cls.PIECES[kind]
 
         def number(key, otherwise, low, high, wrong):
@@ -1015,6 +1241,21 @@ class Launcher:
         for key, otherwise in zip(("x", "y", "z"), usual["at"]):
             out[key] = number(key, otherwise, -500000, 500000, "A set piece stands within 500 metres of the middle of the stage.")
         out["turn"] = number("turn", 0.0, -360, 360, "A set piece is turned by between -360 and 360 degrees.")
+        if kind == "drape":
+            out["fullness"] = number("fullness", usual["fullness"], 0, 1, "A drape's fullness is between 0% (flat) and 100% (twice as much cloth as width).")
+        if kind == "deck":
+            if not isinstance(entry.get("legs", False), bool):
+                raise Problem("A deck stands on legs or is closed to the floor.")
+            if entry.get("legs"):
+                out["legs"] = True
+        if entry.get("finish", "") not in cls.FINISHES or (entry.get("finish") and kind == "model"):
+            raise Problem("A finish is matte, satin, gloss or metal; a model brings its own.")
+        if entry.get("finish"):
+            out["finish"] = entry["finish"]
+        if kind == "mirror":
+            out["tilt"] = number("tilt", 0.0, -90, 90, "A mirror is tilted by between -90 degrees (facing down) and 90 (facing up).")
+        if kind == "ball":
+            out["spin"] = number("spin", usual["spin"], -60, 60, "A mirror ball turns at most 60 times a minute, either way.")
         tracker = entry.get("tracker")
         if tracker not in (None, 0, ""):
             # Where a tracking system's tracker of that number is (PosiStageNet), the piece goes, while a show is watched.
@@ -1035,7 +1276,7 @@ class Launcher:
             # A model file of the models folder, as big as it is: what its numbers are and which way is up.
             file, units, up = entry.get("file"), entry.get("units", ""), entry.get("up", "")
             if not isinstance(file, str) or os.path.basename(file) != file or not file.lower().endswith(MODEL_ENDINGS):
-                raise Problem("Choose a 3D model file (GLB, 3DS or OBJ) from your models.")
+                raise Problem(f"Choose a 3D model file ({MODEL_KINDS}) from your models.")
             if units not in cls.MODEL_UNITS:
                 raise Problem("Model units must be millimetres, centimetres, metres, inches, feet, or as in the file.")
             if up not in ("", "y", "z"):
@@ -1102,8 +1343,18 @@ class Launcher:
         if lower.endswith(".3ds") and head[:2] != b"MM":
             raise Problem(f"{os.path.basename(str(name))} is not a 3DS file.")
         extension = next(ending for ending in MODEL_ENDINGS if lower.endswith(ending))
+        # Read by the core before it is kept, where it sits with the files it names: a model that cannot
+        # be read, or that holds nothing beams could land on, is refused here with the reason.
+        if extension in (".gltf", ".fbx", ".dxf") and os.path.exists(self.inspector):
+            said = self._model_facts(source_path, extension)
+            if said["error"]:
+                beside = " A text glTF keeps its data in files beside it, which a dropped file does not bring: add it with 3D Model File… in a show's Set Pieces, or use GLB." \
+                    if extension == ".gltf" and not extra and "buffer" in said["error"] + " ".join(said["warnings"]) else ""
+                raise Problem(f"{os.path.basename(str(name))} cannot be used: {said['error']}.{beside}")
+        else:
+            said = {"warnings": []}
         os.makedirs(self.models_dir, exist_ok=True)
-        warnings = []
+        warnings = [f"{os.path.basename(str(name))}: {text[0].upper()}{text[1:]}." for text in said["warnings"] if text]
         with self._lock:
             target = os.path.join(self.models_dir, safe_name(name, extension))
             if os.path.exists(target):
@@ -1123,7 +1374,7 @@ class Launcher:
                     shutil.copyfile(path, there)
         if extension == ".obj" and not extra:
             warnings.append("An OBJ file's colours and pictures are in its MTL file and pictures beside it, which a dropped file does not bring: "
-                            "add it with \"Choose a model file\" in a show's Set pieces to have them, or use GLB, which carries them inside.")
+                            "add it with 3D Model File… in a show's Set Pieces to have them, or use GLB, which carries them inside.")
         return {"kind": "model", "name": os.path.basename(target), "renamed": os.path.basename(target) != safe_name(name, extension), "warnings": warnings}
 
     def import_model(self):
@@ -1142,8 +1393,41 @@ class Launcher:
             raise Problem(f"The file browser could not be opened: {done.stderr.strip() or 'no reason given'}")
         path = done.stdout.strip()
         if not path.lower().endswith(MODEL_ENDINGS) or not os.path.isfile(path):
-            raise Problem("That is not a GLB, 3DS or OBJ file.")
+            closed = next((why for ending, why in CLOSED_MODELS.items() if path.lower().endswith(ending)), None)
+            raise Problem(f"That file is in {closed}." if closed else f"That is not a model file Openviz reads ({MODEL_KINDS}).")
         return self._add_model(os.path.basename(path), path, model_companions(path))
+
+    def _model_facts(self, path, extension):
+        """What the core makes of a model file where it lies: {"error", "warnings", "size"} (metres)."""
+        # The core tells a model's kind by its ending: a file dropped on the window arrives under another name.
+        asked = path
+        if not path.lower().endswith(extension):
+            asked = path + extension
+            try:
+                os.link(path, asked)
+            except OSError:
+                shutil.copyfile(path, asked)
+        try:
+            done = subprocess.run([self.inspector, "--model", asked], capture_output=True, text=True, errors="replace", timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return {"error": f"it could not be read ({error})", "warnings": [], "size": None}
+        finally:
+            if asked != path:
+                with contextlib.suppress(OSError):
+                    os.remove(asked)
+        facts = {"error": "", "warnings": [], "size": None}
+        for line in done.stdout.splitlines():
+            parts = line.split("\t")
+            if parts[0] == "error" and len(parts) >= 2 and not facts["error"]:
+                facts["error"] = parts[1].rstrip(".")
+            elif parts[0] == "warning" and len(parts) >= 2:
+                facts["warnings"].append(parts[1].rstrip("."))
+            elif parts[0] == "model" and len(parts) == 6:
+                with contextlib.suppress(ValueError):
+                    facts["size"] = [float(part) for part in parts[3:6]]
+        if done.returncode != 0 and not facts["error"]:
+            facts["error"] = "it could not be read"
+        return facts
 
     def add_piece(self, name, kind, changes=None):
         """Adds a set piece to a show: a deck, a drape, a length of truss, a box or a person, as that
@@ -1174,7 +1458,7 @@ class Launcher:
     def set_piece(self, name, piece_id, changes):
         """Changes a set piece of a show: its name, its measures, where it stands, how it is turned, its colour."""
         path = self._show_path(name)
-        if not isinstance(changes, dict) or not changes or any(key not in ("name", "width", "depth", "height", "x", "y", "z", "turn", "colour", "file", "units", "up", "picture", "tracker", "follow_height") for key in changes):
+        if not isinstance(changes, dict) or not changes or any(key not in ("name", "width", "depth", "height", "x", "y", "z", "turn", "colour", "file", "units", "up", "picture", "tracker", "follow_height", "tilt", "spin", "fullness", "legs", "finish") for key in changes):
             raise Problem("Set pieces have a name, size, position, rotation, colour and a tracker to follow; models also have a file, units and an up axis.")
         with self._lock:
             rows = self._piece_list(path)
@@ -1186,8 +1470,9 @@ class Launcher:
                 raise Problem(f"{row['file']} is not in your 3D models.")
             if changes.get("picture") and not os.path.isfile(changes["picture"]):
                 raise Problem("That picture file could not be found.")
-            if "picture" in changes and not changes["picture"]:
-                row.pop("picture", None)
+            for key in ("picture", "legs", "finish"):
+                if key in changes and not changes[key]:
+                    row.pop(key, None)
             if "tracker" in changes and not changes["tracker"]:
                 row.pop("tracker", None)
                 row.pop("follow_height", None)
@@ -1470,6 +1755,36 @@ class Launcher:
             answer["types"] = self.set_stand_in(name, spec, file)
         return answer
 
+    def add_show_laser(self, watts, scan):
+        """Writes a show laser of that power and scan angle into the fixture library (show_laser.py): a
+        fixture type to patch and hang like any other, driven by sixteen channels."""
+        try:
+            data = show_laser.build(watts, scan)
+        except fixture_builder.BuildError as error:
+            raise Problem(str(error)) from None
+        file = show_laser.file_name(float(watts), float(scan))
+        target = os.path.join(self.fixtures_dir, file)
+        with self._lock:
+            os.makedirs(self.fixtures_dir, exist_ok=True)
+            with open(target + ".part", "wb") as stream:
+                stream.write(data)
+            os.replace(target + ".part", target)
+        return {"file": file, "mode": show_laser.MODE, "channels": show_laser.CHANNELS}
+
+    @staticmethod
+    def _has_show_laser(mvr_path):
+        """Whether a show has one of Openviz's show lasers: added here, or in the rig file."""
+        with contextlib.suppress(OSError):
+            for ending in (".edits.xml", ".types.xml"):
+                if os.path.exists(mvr_path[:-4] + ending):
+                    with open(mvr_path[:-4] + ending, encoding="utf-8", errors="replace") as handle:
+                        if "Openviz@Show Laser" in handle.read():
+                            return True
+        with contextlib.suppress(OSError, zipfile.BadZipFile):
+            with zipfile.ZipFile(mvr_path) as archive:
+                return any(entry.startswith("Openviz@Show Laser") for entry in archive.namelist())
+        return False
+
     def share_stand_in(self, name, spec, rid):
         """Fetches a fixture from GDTF Share into the library and has it stand in for a type of a show."""
         self._show_path(name)
@@ -1542,13 +1857,29 @@ class Launcher:
             raise Problem("A map is the picture's corner and its steps across and down: six numbers.")
         return [round(float(n), 7) for n in numbers]
 
+    @staticmethod
+    def _checked_curve(curve):
+        """How many degrees an LED wall bends round in all along its width: above 0 its ends come forward, round the audience."""
+        if isinstance(curve, bool) or not isinstance(curve, (int, float)) or not -350 <= curve <= 350:
+            raise Problem("A wall is curved by -350 to 350 degrees in all; 0 is flat.")
+        return round(float(curve), 3)
+
+    @staticmethod
+    def _checked_panel(panel):
+        """The size of the panels an LED wall is built from, [width, height] in millimetres; None for a screen in one piece."""
+        if panel is None:
+            return None
+        if not isinstance(panel, (list, tuple)) or len(panel) != 2 or any(isinstance(side, bool) or not isinstance(side, (int, float)) or not 50 <= side <= 5000 for side in panel):
+            raise Problem("An LED panel is between 50 millimetres and 5 metres each way.")
+        return [round(float(side), 2) for side in panel]
+
     @classmethod
     def _checked_more(cls, entry, added, files_must_exist=False):
         """What a screen has beyond its picture and its place: the part of the picture it shows, the
         sections it is split into, and, for a screen that lies where fixtures hang, its face and
         the fixtures it stands in for. Raises Problem at the first thing that is not right."""
         more = {"part": cls._checked_part(entry.get("part", [0, 0, 1, 1])), "columns": 0, "rows": 0, "sections": [], "replaces": [], "face": None,
-                "map": cls._checked_map(entry.get("map"))}
+                "map": cls._checked_map(entry.get("map")), "panel": cls._checked_panel(entry.get("panel")), "curve": cls._checked_curve(entry.get("curve", 0))}
         replaces, face = entry.get("replaces"), entry.get("face")
         if replaces is not None:
             if (not added or not isinstance(replaces, list) or not 1 <= len(replaces) <= 4096 or any(not isinstance(one, str) or not 0 < len(one) <= 64 for one in replaces)
@@ -1599,6 +1930,10 @@ class Launcher:
                 entry["face"] = row["face"]
             if row.get("map"):
                 entry["map"] = row["map"]
+            if row.get("curve"):
+                entry["curve"] = row["curve"]
+            if row.get("panel"):
+                entry["panel"] = row["panel"]    # for the Stage editor and for people: the visualizer has no use for it
             kept.append(entry)
         target = self._screens_path(mvr_path)
         with open(target + ".part", "w", encoding="utf-8") as handle:
@@ -1617,7 +1952,7 @@ class Launcher:
 
         out = {}
         if row["source"] not in SCREEN_SOURCES and not (wall and row["source"] == "fixtures"):
-            raise Problem("A screen's source must be a test pattern, picture, video file, NDI stream, DMX pixels or off."
+            raise Problem("A screen's source must be a test pattern, picture, video file, NDI stream, media server stream, DMX pixels or off."
                           if row["source"] != "fixtures" else "Only a screen made in the place of fixtures can leave its place to them.")
         out["source"] = row["source"]
         value = row["value"]
@@ -1635,7 +1970,7 @@ class Launcher:
                 raise Problem(f"File not found: {value}")
         if out["source"] == "pixels":
             value = pixel_map(value)["text"]
-        out["value"] = value if out["source"] in ("picture", "film", "ndi", "pixels") else ""
+        out["value"] = value if out["source"] in ("picture", "film", "ndi", "citp", "pixels") else ""
         out["nits"] = number("nits", 0, 10000, "Brightness is between 0 and 10,000 nits.")
         if added:
             name = row["name"]
@@ -1696,13 +2031,13 @@ class Launcher:
                 except Problem:
                     pass
             content["trouble"] = "the file is not there" if content["source"] in ("picture", "film") and content["value"] and not os.path.isfile(content["value"]) else \
-                "nothing chosen yet" if content["source"] in ("picture", "film", "ndi") and not content["value"] else ""
+                "nothing chosen yet" if content["source"] in ("picture", "film", "ndi", "citp") and not content["value"] else ""
 
         walls = self._rig_walls(path) if any(row.get("replaces") for row in rows) or want_walls else []
         taken = set()
         for row in rows:
             row["class"] = row.get("class", "")
-            for key, empty in (("part", [0, 0, 1, 1]), ("columns", 0), ("rows", 0), ("sections", []), ("replaces", []), ("face", None), ("map", None)):
+            for key, empty in (("part", [0, 0, 1, 1]), ("columns", 0), ("rows", 0), ("sections", []), ("replaces", []), ("face", None), ("map", None), ("panel", None), ("curve", 0)):
                 row.setdefault(key, empty)
             judged(row)
             row["sections"] = [dict(section) for section in row["sections"]]
@@ -1762,12 +2097,17 @@ class Launcher:
             now = self._one_screen(name, ident)
             content = {"source", "value", "nits", "part", "map"}
             # A screen in the place of fixtures is as large as they are and lies where they hang.
-            allowed = content | ({"name"} if now["replaces"] else set(SCREEN_DEFAULTS) if now["added"] else set())
+            allowed = content | ({"name"} if now["replaces"] else set(SCREEN_DEFAULTS) | {"panel", "rotation", "curve"} if now["added"] else set())
             if set(changes) - allowed:
                 raise Problem("Screens from the MVR can only be moved in the program that made the MVR." if not now["added"] and set(changes) <= set(SCREEN_DEFAULTS)
                               else "This screen is as large as the fixtures it stands in for, and lies where they hang." if now["replaces"] and set(changes) <= set(SCREEN_DEFAULTS)
                               else "Unknown screen property.")
-            wanted = dict({key: now[key] for key in (set(SCREEN_DEFAULTS) if now["added"] else {"source", "value", "nits"})}, **{key: value for key, value in changes.items() if key not in ("part", "map")})
+            wanted = dict({key: now[key] for key in (set(SCREEN_DEFAULTS) if now["added"] else {"source", "value", "nits"})}, **{key: value for key, value in changes.items() if key not in ("part", "map", "panel", "rotation", "curve")})
+            if "rotation" in changes:
+                angles = changes["rotation"]
+                if not isinstance(angles, list) or len(angles) != 3 or any(isinstance(n, bool) or not isinstance(n, (int, float)) or not -360 <= n <= 360 for n in angles):
+                    raise Problem("A screen's rotation is three angles from -360 to 360 degrees.")
+                wanted["turn"] = angles[2]
             if "source" in changes and "value" not in changes and changes["source"] != now["source"]:
                 wanted["value"] = ""    # a film's file is no picture, and neither is a stream's name
             checked = self._checked_screen(wanted, added=now["added"], wall=bool(now["replaces"]))
@@ -1777,15 +2117,46 @@ class Launcher:
                 changed["map"] = None    # an upright part in its place
             if "map" in changes:
                 changed["map"] = self._checked_map(changes["map"])
+            if "curve" in changes:
+                changed["curve"] = self._checked_curve(changes["curve"])
+            if "panel" in changes:
+                changed["panel"] = self._checked_panel(changes["panel"])
+            if "rotation" in changes:
+                changed["face"] = self._leaning_face(changed, changes["rotation"])
+            elif changed.get("face"):
+                self._face_follows(changed, now)
             self._put_screen(path, changed)
         return self.screens(name)
+
+    @staticmethod
+    def _leaning_face(screen, angles):
+        """The face of a screen rotated about X, then Y, then Z where its lower edge's middle stands, as fixtures
+        are rotated; None when it stands upright, which needs no face."""
+        if abs(angles[0]) < 1e-6 and abs(angles[1]) < 1e-6:
+            return None
+        (cx, sx), (cy, sy) = ((math.cos(math.radians(angle)), math.sin(math.radians(angle))) for angle in angles[:2])
+        # Upright and facing the house its picture's right is X, its up Z and its out -Y.
+        axes = [stage.turned(axis, angles[2]) for axis in ([cy, 0.0, -sy], [sy * cx, -sx, cy * cx], [-sy * sx, -cx, -cy * sx])]
+        middle = [screen[key] + axes[1][k] * screen["height"] / 2.0 for k, key in enumerate(("x", "y", "z"))]
+        return [round(number, 7) for axis in axes for number in axis] + [round(number, 3) for number in middle]
+
+    @staticmethod
+    def _face_follows(changed, was):
+        """A screen that lies otherwise than upright was moved, turned or sized by its numbers: its face goes with them.
+        (Until 2026-12-29 the numbers changed and the screen stayed where it was.)"""
+        if all(changed[key] == was[key] for key in ("x", "y", "z", "turn", "width", "height")):
+            return
+        axes = [stage.turned(changed["face"][start:start + 3], changed["turn"] - was["turn"]) for start in (0, 3, 6)]
+        middle = [changed[key] + axes[1][k] * changed["height"] / 2.0 for k, key in enumerate(("x", "y", "z"))]
+        changed["face"] = [round(number, 7) for axis in axes for number in axis] + [round(number, 3) for number in middle]
 
     PICTURE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".bmp": "image/bmp"}
 
     def screen_preview(self, name, ident, section=None):
         """What a screen, or one section of a split screen, shows, as a picture to draw its part on
         (the Screens tab's Custom Crop): a frame of its NDI stream at the stream's own size, received
-        by NDI's library from the engine, or its still picture. Films have none yet."""
+        by NDI's library from the engine, or of its media server's stream, or its still picture. Films
+        have none yet."""
         now = self._one_screen(name, ident)
         target = now
         if section is not None:
@@ -1805,6 +2176,22 @@ class Launcher:
             picture = PictureBytes(grabbed[0])
             picture.content_type = "image/png"
             return picture
+        if source == "citp":
+            if not value:
+                raise Problem("Choose the media server's stream first.")
+            streams = self._citp_streams
+            if not streams:
+                raise Problem("Openviz has not joined CITP: turn it on under Connections.", code="no_citp", status=404)
+            frame = streams.grab(value)
+            if not frame:
+                raise Problem(f"No picture came from {value}. Is the media server on, and on this network?", code="no_frame", status=404)
+            if frame["form"] == "RGB8":
+                plain = frame["data"]
+                picture = PictureBytes(ndi_find.png_rgba(frame["width"], frame["height"], b"".join(plain[at:at + 3] + b"\xff" for at in range(0, len(plain), 3))))
+            else:
+                picture = PictureBytes(frame["data"])
+            picture.content_type = "image/jpeg" if frame["form"] == "JPEG" else "image/png"
+            return picture
         if source == "picture":
             kind = self.PICTURE_TYPES.get(os.path.splitext(value)[1].lower())
             if not kind or not os.path.isfile(value):
@@ -1815,7 +2202,7 @@ class Launcher:
                 picture = PictureBytes(handle.read())
             picture.content_type = kind
             return picture
-        raise Problem("Only a still picture or an NDI stream can be shown here.", code="no_preview")
+        raise Problem("Only a still picture or a live stream can be shown here.", code="no_preview")
 
     def _one_screen(self, name, ident):
         """A screen of a show as it is now, with everything kept about it. Raises Problem if there is none."""
@@ -1826,6 +2213,11 @@ class Launcher:
         kept = next((row for row in self._screen_settings(path) if row["id"] == ident and row["added"] == now["added"]), None)
         now["face"] = kept["face"] if kept else None
         now["map"] = kept["map"] if kept else None
+        now["panel"] = kept["panel"] if kept else None
+        now["curve"] = kept["curve"] if kept else 0
+        if now["face"] and not now["replaces"]:    # listed where it lies: the middle of its lower edge
+            for k, key in enumerate(("x", "y", "z")):
+                now[key] = round(now["face"][9 + k] - now["face"][3 + k] * now["height"] / 2.0, 3)
         now["sections"] = [dict({key: section[key] for key in ("source", "value", "nits", "part")}, **({"map": section["map"]} if section.get("map") else {}))
                            for section in now["sections"]]
         return now
@@ -1919,7 +2311,7 @@ class Launcher:
             raise Problem("Screens have a name, size and position.")
         fields = dict(fields or {})
         face = fields.pop("face", None)    # lying as it is given, rather than upright
-        where = {key: fields.pop(key) for key in ("map", "part") if key in fields}    # which part of its picture
+        where = {key: fields.pop(key) for key in ("map", "part", "panel", "curve") if key in fields}    # which part of its picture
         if set(fields) - set(SCREEN_DEFAULTS):
             raise Problem("Unknown screen property.")
         with self._lock:
@@ -1968,6 +2360,190 @@ class Launcher:
             self._write_screens(path, kept)
         return self.screens(name)
 
+    # --------------------------------------------------------------- projectors
+
+    @staticmethod
+    def _projectors_path(mvr_path):
+        return mvr_path[:-4] + ".projectors.json"    # a show's projectors: where each stands and what it throws; LvShow reads it
+
+    @classmethod
+    def _checked_projector(cls, row, files_must_exist=True):
+        """A projector's settings, checked and tidied. Raises Problem at the first thing that is not right."""
+        def number(key, low, high, what):
+            value = row.get(key)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not low <= value <= high:
+                raise Problem(what)
+            return float(value)
+
+        out = {}
+        name = row.get("name")
+        if not isinstance(name, str) or not name.strip() or len(name) > 80 or any(ord(ch) < 32 for ch in name):
+            raise Problem("Projector names can be up to 80 characters.")
+        out["name"] = name.strip()
+        for key in ("x", "y", "z"):
+            out[key] = number(key, -500000, 500000, "A projector stands within 500 metres of the middle of the stage.")
+        out["turn"] = number("turn", -360, 360, "A projector is turned by between -360 and 360 degrees.")
+        out["tilt"] = number("tilt", -90, 90, "A projector is tilted by between -90 (straight down) and 90 degrees (straight up).")
+        out["roll"] = number("roll", -180, 180, "A projector is rolled by between -180 and 180 degrees.")
+        out["throw"] = number("throw", 0.2, 10, "A throw ratio is between 0.2 and 10 (distance over picture width).")
+        out["aspect"] = number("aspect", 0.25, 4, "A picture's width over its height is between 0.25 and 4.")
+        out["shift_x"] = number("shift_x", -1, 1, "Lens shift is between -100% and 100% of the picture.")
+        out["shift_y"] = number("shift_y", -1, 1, "Lens shift is between -100% and 100% of the picture.")
+        out["lumens"] = number("lumens", 0, 100000, "A projector gives between 0 and 100,000 lumens.")
+        source, value = row.get("source"), row.get("value", "")
+        if source not in PROJECTOR_SOURCES:
+            raise Problem("A projector's source must be a test pattern, picture, video file, NDI stream, media server stream or off.")
+        if not isinstance(value, str) or len(value) > 1000 or any(ord(ch) < 32 for ch in value):
+            raise Problem("That is not a valid file path or stream name.")
+        value = value.strip()
+        if source in ("picture", "film") and value:
+            endings = PICTURE_ENDINGS if source == "picture" else FILM_ENDINGS
+            what = "picture" if source == "picture" else "film"
+            if not os.path.isabs(value):
+                raise Problem(f"Enter the full path of the {what}.")
+            if not value.lower().endswith(endings):
+                raise Problem(f"{os.path.basename(value)} is not a supported {what} format. Supported: {', '.join(e[1:].upper() for e in endings)}.")
+            if files_must_exist and not os.path.isfile(value):
+                raise Problem(f"File not found: {value}")
+        out["source"] = source
+        out["value"] = value if source in ("picture", "film", "ndi", "citp") else ""
+        out["part"] = cls._checked_part(row.get("part", [0, 0, 1, 1]))
+        out["map"] = cls._checked_map(row.get("map"))
+        blend = row.get("blend", [0, 0, 0, 0])
+        if (not isinstance(blend, (list, tuple)) or len(blend) != 4
+                or any(isinstance(edge, bool) or not isinstance(edge, (int, float)) or not 0 <= edge <= 0.5 for edge in blend)):
+            raise Problem("Soft edges are left, right, top and bottom, each from 0% to 50% of the picture.")
+        out["blend"] = [round(float(edge), 4) for edge in blend]
+        return out
+
+    def _projector_list(self, mvr_path):
+        """A show's projectors as its file has them: the entries that are as they should be."""
+        try:
+            with open(self._projectors_path(mvr_path), encoding="utf-8") as handle:
+                listed = json.load(handle).get("projectors", [])
+        except (OSError, ValueError, AttributeError):
+            return []
+        rows = []
+        for entry in listed if isinstance(listed, list) else []:
+            if not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or not re.fullmatch(r"projector-\d{1,6}", entry["id"]):
+                continue
+            try:
+                rows.append(dict(self._checked_projector(dict(PROJECTOR_DEFAULTS, **entry), files_must_exist=False), id=entry["id"]))
+            except Problem:
+                continue
+        return rows
+
+    def _write_projectors(self, mvr_path, rows):
+        target = self._projectors_path(mvr_path)
+        if not rows:
+            if os.path.exists(target):
+                os.remove(target)
+            return
+        with open(target + ".part", "w", encoding="utf-8") as handle:
+            json.dump({"projectors": rows}, handle, indent=1)
+        os.replace(target + ".part", target)
+
+    def projectors(self, name):
+        """A show's projectors, each with what it throws and whether that is there; and the screens
+        a projector can be fitted to (aimed at its middle, its picture as wide as it)."""
+        path = self._show_path(name)
+        rows = []
+        for row in self._projector_list(path):
+            trouble = ("the file is not there" if row["source"] in ("picture", "film") and row["value"] and not os.path.isfile(row["value"]) else
+                       "nothing chosen yet" if row["source"] in ("picture", "film", "ndi", "citp") and not row["value"] else "")
+            rows.append(dict(row, trouble=trouble))
+        screens = [{"id": screen["id"], "name": screen["name"], "width": screen["width"], "height": screen["height"],
+                    "middle": [screen["x"], screen["y"], screen["z"] + screen["height"] / 2.0]}
+                   for screen in self.screens(name, want_walls=False)["screens"]]
+        return {"name": name, "projectors": rows, "screens": screens, "sources": list(PROJECTOR_SOURCES), "colour": self._projectors_in_colour(path)}
+
+    def _projectors_in_colour(self, mvr_path):
+        """Whether a show's projectors throw in colour: the visualizer is started with the engine's
+        light function atlas in colour where a show has one that is not off."""
+        return any(row["source"] != "off" for row in self._projector_list(mvr_path))
+
+    @staticmethod
+    def _aimed(row, target):
+        """Turn and tilt that point a projector's lens at `target` ([x, y, z] millimetres)."""
+        dx, dy, dz = (float(target[index]) - row[key] for index, key in enumerate(("x", "y", "z")))
+        across = math.hypot(dx, dy)
+        if across + abs(dz) < 1.0:
+            raise Problem("The projector stands there itself: aim it at something else.")
+        turn = math.degrees(math.atan2(-dx, dy)) if across >= 1e-6 else row["turn"]
+        return round(turn, 3), round(math.degrees(math.atan2(dz, across)), 3)
+
+    def add_projector(self, name, fields=None):
+        """Adds a projector to a show: ten metres into the house, three metres up, throwing the test pattern upstage."""
+        path = self._show_path(name)
+        if fields is not None and not isinstance(fields, dict):
+            raise Problem("Projectors have a name, a place and a lens.")
+        fields = dict(fields or {})
+        if set(fields) - set(PROJECTOR_DEFAULTS) - {"part", "map", "blend"}:
+            raise Problem("Unknown projector property.")
+        with self._lock:
+            rows = self._projector_list(path)
+            if len(rows) >= 32:
+                raise Problem("A show can have up to 32 projectors.")
+            taken = {row["name"] for row in rows}
+            wanted = dict(PROJECTOR_DEFAULTS, **fields)
+            if "name" not in fields:
+                wanted["name"] = next(f"Projector {number}" for number in range(1, 1000) if f"Projector {number}" not in taken)
+            numbers = [int(row["id"].split("-")[1]) for row in rows]
+            ident = f"projector-{max(numbers, default=0) + 1}"
+            rows.append(dict(self._checked_projector(wanted), id=ident))
+            self._write_projectors(path, rows)
+        return dict(self.projectors(name), added=ident)
+
+    def set_projector(self, name, ident, changes):
+        """Changes a projector: any of its settings, or "aim" ([x, y, z]: turned and tilted to point
+        there), or "fit" (a screen's id: aimed at its middle, its picture as wide as the screen there)."""
+        path = self._show_path(name)
+        if not isinstance(ident, str) or not isinstance(changes, dict) or not changes:
+            raise Problem("Specify a projector and the changes to make.")
+        if set(changes) - set(PROJECTOR_DEFAULTS) - {"part", "map", "blend", "aim", "fit"}:
+            raise Problem("Unknown projector property.")
+        with self._lock:
+            rows = self._projector_list(path)
+            now = next((row for row in rows if row["id"] == ident), None)
+            if now is None:
+                raise Problem("That projector is no longer in the show.")
+            wanted = dict(now, **{key: value for key, value in changes.items() if key not in ("aim", "fit")})
+            if "source" in changes and "value" not in changes and changes["source"] != now["source"]:
+                wanted["value"] = ""    # a film's file is no picture, and neither is a stream's name
+            if "part" in changes:
+                wanted["map"] = None    # an upright part in its place
+            if "fit" in changes:
+                screen = next((one for one in self.projectors(name)["screens"] if one["id"] == changes["fit"]), None)
+                if screen is None:
+                    raise Problem("That screen is not in the show.")
+                wanted["turn"], wanted["tilt"] = self._aimed(wanted, screen["middle"])
+                distance = math.dist([wanted["x"], wanted["y"], wanted["z"]], screen["middle"])
+                # A projector on its side throws its picture's width up the screen.
+                along = screen["height"] if abs(abs(wanted["roll"]) - 90.0) < 45.0 else screen["width"]
+                wanted["throw"] = round(min(max(distance / max(along, 1.0), 0.2), 10.0), 4)
+                wanted["shift_x"] = wanted["shift_y"] = 0.0
+            elif "aim" in changes:
+                target = changes["aim"]
+                if (not isinstance(target, list) or len(target) != 3
+                        or any(isinstance(n, bool) or not isinstance(n, (int, float)) or not math.isfinite(n) or abs(n) > 500000 for n in target)):
+                    raise Problem("Aim at a place given as x, y and z.")
+                wanted["turn"], wanted["tilt"] = self._aimed(wanted, target)
+            checked = dict(self._checked_projector(wanted), id=ident)
+            rows = [checked if row["id"] == ident else row for row in rows]
+            self._write_projectors(path, rows)
+        return self.projectors(name)
+
+    def remove_projector(self, name, ident):
+        """Takes a projector out of a show."""
+        path = self._show_path(name)
+        with self._lock:
+            rows = self._projector_list(path)
+            kept = [row for row in rows if row["id"] != ident]
+            if len(kept) == len(rows):
+                raise Problem("That projector is no longer in the show.")
+            self._write_projectors(path, kept)
+        return self.projectors(name)
+
     def ndi_sources(self):
         """The NDI streams on this computer's networks right now, by name: as NDI's own library
         finds them where Unreal brings one (as the visualizer's receiver will), and as multicast
@@ -1979,7 +2555,7 @@ class Launcher:
 
     def choose_file(self, kind):
         """Has the user pick a picture or a film in the system's own file window. Returns its path, or none if they thought better of it."""
-        if kind not in ("picture", "film", "sound", "show"):
+        if kind not in ("picture", "film", "sound", "show", "logo"):
             raise Problem("Choose a picture, a video file or a sound file.")
         command = oslayer.choose_file_command(kind)
         if command is None:
@@ -2003,10 +2579,10 @@ class Launcher:
         return mvr_path[:-4] + ".edits.xml"    # where Unreal keeps the changes made to a show (vizcore/show_edits.h)
 
     def _edited(self, mvr_path):
-        """How many fixtures of a show were changed in the Unreal Editor."""
+        """How many things of a show's rig file were changed, added or taken out: fixtures, and its own scenery."""
         try:
             with open(self._edits_path(mvr_path), encoding="utf-8", errors="replace") as handle:
-                return len(re.findall(r"<(?:Fixture|Added|Removed)\s", handle.read()))    # changed, added, taken out
+                return len(re.findall(r"<(?:Fixture|Added|Removed|Object)\s", handle.read()))    # changed, added, taken out
         except OSError:
             return 0
 
@@ -2059,6 +2635,13 @@ class Launcher:
         present = [os.path.join(self.fixtures_dir, file) for file in needed if os.path.isfile(os.path.join(self.fixtures_dir, file))]
         missing = [file for file in needed if not os.path.isfile(os.path.join(self.fixtures_dir, file))]
         media = [row["picture"] for row in self._piece_list(path) if row.get("picture") and os.path.isfile(row["picture"])]
+        logo = self._paper_edits(path)["logo"]
+        if logo and os.path.isfile(logo):
+            media.append(logo)
+        sound = self._cue_file(path)["timeline"]["sound"]
+        if sound and os.path.isfile(sound):
+            media.append(sound)
+        media += [row["value"] for row in self._projector_list(path) if row["source"] in ("picture", "film") and row["value"] and os.path.isfile(row["value"])]
         for row in self._screen_settings(path):
             for content in row.get("sections") or [row]:
                 if content.get("source") in ("picture", "film") and content.get("value") and os.path.isfile(content["value"]):
@@ -2131,6 +2714,14 @@ class Launcher:
                 self._repoint_screens(target, moved)
             if moved and os.path.exists(self._pieces_path(target)):
                 self._repoint_pieces(target, moved)
+            if moved and os.path.exists(self._paper_path(target)):
+                self._repoint_logo(target, moved)
+            if moved and os.path.exists(self._projectors_path(target)):
+                self._repoint_projectors(target, moved)
+            if moved and os.path.exists(self._cues_path(target)):
+                kept = self._cue_file(target)
+                kept["timeline"]["sound"] = moved.get(kept["timeline"]["sound"], kept["timeline"]["sound"])
+                self._write_cues(target, kept)
             package.extract(source_path, f"show/{show}", target)    # last: the show appears once all it needs is there
         return {"kind": "package", "name": os.path.basename(target), "renamed": renamed, "types_added": types_added,
                 "media": len(moved), "warnings": warnings, "made": manifest.get("made", "")}
@@ -2147,6 +2738,36 @@ class Launcher:
         for entry in kept.get("pieces", []) if isinstance(kept, dict) else []:
             if isinstance(entry, dict) and entry.get("picture") in moved:
                 entry["picture"] = moved[entry["picture"]]
+        with open(target + ".part", "w", encoding="utf-8") as handle:
+            json.dump(kept, handle, indent=1)
+        os.replace(target + ".part", target)
+
+    def _repoint_projectors(self, mvr_path, moved):
+        """Projectors that throw a picture or film from where it was on the computer a package was made on are given its new place here."""
+        target = self._projectors_path(mvr_path)
+        try:
+            with open(target, encoding="utf-8") as handle:
+                kept = json.load(handle)
+        except (OSError, ValueError):
+            return
+        for entry in kept.get("projectors", []) if isinstance(kept, dict) else []:
+            if isinstance(entry, dict) and entry.get("value") in moved:
+                entry["value"] = moved[entry["value"]]
+        with open(target + ".part", "w", encoding="utf-8") as handle:
+            json.dump(kept, handle, indent=1)
+        os.replace(target + ".part", target)
+
+    def _repoint_logo(self, mvr_path, moved):
+        """A paper's logo from where it was on the computer a package was made on is given its new place here."""
+        target = self._paper_path(mvr_path)
+        try:
+            with open(target, encoding="utf-8") as handle:
+                kept = json.load(handle)
+        except (OSError, ValueError):
+            return
+        if not isinstance(kept, dict) or kept.get("logo") not in moved:
+            return
+        kept["logo"] = moved[kept["logo"]]
         with open(target + ".part", "w", encoding="utf-8") as handle:
             json.dump(kept, handle, indent=1)
         os.replace(target + ".part", target)
@@ -2176,7 +2797,7 @@ class Launcher:
             raise Problem(f"{name} is no longer in the library.")
         return path
 
-    def show_detail(self, name):
+    def show_detail(self, name, console=True):
         """A show's patch as the visualizer will have it: every fixture, what it occupies, and what
         collides. Saved edits are laid over the MVR by the core, as Unreal does."""
         path = self._show_path(name)
@@ -2195,7 +2816,7 @@ class Launcher:
                 raise Problem(f"{name} cannot be read: {parts[1]}")
             try:
                 if parts[0] == "focuspoint" and len(parts) == 6:
-                    focus_points.append({"uuid": parts[1], "name": parts[2] or "Focus point", "place": [round(float(part), 3) for part in parts[3:6]]})
+                    focus_points.append({"uuid": parts[1], "name": parts[2] or "Focus point", "place": [round(float(part), 3) for part in parts[3:6]], "own": False})
                 elif parts[0] == "focus" and len(parts) == 3 and parts[1] in by_uuid:
                     by_uuid[parts[1]]["focus"] = parts[2]    # the focus point the rig file aims it at
                 elif parts[0] == "fixture" and len(parts) == 14:
@@ -2213,15 +2834,21 @@ class Launcher:
                                              has_pan=parts[10] == "1", has_tilt=parts[11] == "1")
                 elif parts[0] == "modes" and len(parts) >= 4 and parts[1] in by_uuid:
                     by_uuid[parts[1]]["modes"] = [{"name": parts[k], "slots": int(parts[k + 1])} for k in range(2, len(parts) - 1, 2)]
+                elif parts[0] == "barndoors" and len(parts) == 3 and parts[1] in by_uuid:
+                    # Its barn doors: the four leaves, top first (0 open to 1 across the beam), and the turn in degrees.
+                    numbers = [float(part) for part in parts[2].split()]
+                    if len(numbers) == 5:
+                        by_uuid[parts[1]]["barn_doors"] = {"top": numbers[0], "right": numbers[1], "bottom": numbers[2], "left": numbers[3], "turn": numbers[4]}
                 elif parts[0] == "pixels" and len(parts) == 7 and parts[1] in by_uuid:
                     # Its rows of pixels, and how they are ordered: its own setting (own) or its type's in the show.
                     by_uuid[parts[1]]["pixels"] = {"rows": pixel_rows(parts[2]), "swaps": pixel_names(parts[3]), "invert": pixel_names(parts[4]),
                                                    "swap": pixel_names(parts[5]), "own": parts[6] == "1"}
             except ValueError:
                 continue
-        return dict(check_patch(fixtures), name=name, edited=self._edited(path), totals=rig_totals(fixtures), focus_points=focus_points,
-                    groups=self._group_rows(path),
-                    open=bool(self._run and self._run["process"].poll() is None and self._run["name"] == name))
+        return dict(check_patch(fixtures), name=name, edited=self._edited(path), totals=rig_totals(fixtures), focus_points=focus_points + self._own_focus_points(path),
+                    groups=self._group_rows(path), console=self._citp_compare(fixtures) if console else None,
+                    open=bool(self._run and self._run["process"].poll() is None and self._run["name"] == name),
+                    watching=self._watching() == name)    # open in the visualizer, where what is selected is marked
 
     def _change_show(self, name, arguments, what):
         """Has the core change a show's edits file (adding or removing fixtures). Returns its answer lines."""
@@ -2264,7 +2891,8 @@ class Launcher:
                  "aimx": "number", "aimy": "number", "aimz": "number",
                  "universe": "universe", "address": "address", "mode": "text", "name": "text", "number": "whole", "id": "id",
                  "invertpan": "flag", "inverttilt": "flag", "type": "type", "reset": "reset",
-                 "pixelinvert": "rows", "pixelnormal": "rows", "pixelswap": "rows", "pixelunswap": "rows"}
+                 "pixelinvert": "rows", "pixelnormal": "rows", "pixelswap": "rows", "pixelunswap": "rows",
+                 "barntop": "leaf", "barnright": "leaf", "barnbottom": "leaf", "barnleft": "leaf", "barnturn": "angle"}
 
     def set_fixtures(self, name, uuids, changes):
         """Changes fixtures of a show: where they stand and how they are turned (millimetres and
@@ -2304,9 +2932,14 @@ class Launcher:
                 if not isinstance(value, bool):
                     raise Problem(f"{key} must be on or off.")
                 written = "1" if value else "0"
+            elif kind == "leaf":
+                # How far a leaf of the barn doors comes in: 0 at the beam's rim, 0.5 at its centre, 1 at the far rim.
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value or not 0 <= value <= 1:
+                    raise Problem("A barn door leaf comes in from 0 (open) to 1 (across the whole beam).")
+                written = f"{value:.4f}".rstrip("0").rstrip(".")
             elif kind == "reset":
-                if value not in ("place", "patch", "mode", "name", "invert", "type", "pixels", "all"):
-                    raise Problem("Reset applies to position, patch, mode, name, inversion, type, pixel order, or all.")
+                if value not in ("place", "patch", "mode", "name", "invert", "type", "pixels", "barndoors", "all"):
+                    raise Problem("Reset applies to position, patch, mode, name, inversion, type, pixel order, barn doors, or all.")
                 written = value
             elif kind == "rows":
                 # Rows of pixels to invert or put right (pixelinvert, pixelnormal), kinds of row to swap or not (pixelswap, pixelunswap).
@@ -2353,7 +2986,6 @@ class Launcher:
         """Takes every fixture of one type out of a show, or puts them all back: for what the
         visualizer can do without, such as dimmer channels and media server layers. They stay in the
         rig file and in an export's patch only as the edits say: taken out, they are not exported."""
-        path = self._show_path(name)
         if not isinstance(spec, str) or not spec:
             raise Problem("No fixture type was specified.")
         lines = self._change_show(name, ["--restore-type" if restore else "--remove-type", spec], "the fixtures cannot be taken out")
@@ -2421,6 +3053,56 @@ class Launcher:
             raise Problem(f"{name} cannot be read: {failed or 'the core gave no reason'}")
         return paperwork.read_plot(done.stdout)
 
+    def _wheel_data(self, name):
+        """The wheels of a show's fixture types, with their gobos' pictures, for the colours and gobos list.
+        A core that cannot say leaves the list out rather than the paperwork."""
+        path = self._show_path(name)
+        with tempfile.TemporaryDirectory() as folder:
+            try:
+                done = subprocess.run([self.inspector, "--wheel-list", path, self.fixtures_dir, folder], capture_output=True, text=True,
+                                      errors="replace", timeout=300)
+            except (OSError, subprocess.TimeoutExpired):
+                return []
+            if done.returncode != 0:
+                return []
+
+            def picture(file):
+                # Only what the core wrote into the folder given it.
+                if os.path.dirname(os.path.abspath(file)) != os.path.abspath(folder):
+                    return None
+                try:
+                    with open(file, "rb") as handle:
+                        return paperwork.read_ppm(handle.read())
+                except OSError:
+                    return None
+            return paperwork.read_wheels(done.stdout, picture)
+
+    def _logo_picture(self, path):
+        """A logo file as the paper takes it: a JPEG as it is ({"jpeg": bytes}), a PNG as the core
+        reads it ({"width", "height", "rgb"}, over white, at most LOGO_PIXELS across), or None where
+        there is none or it cannot be read: the paper is then made without it."""
+        if not path or not os.path.isfile(path) or not path.lower().endswith(paperwork.LOGO_ENDINGS):
+            return None
+        if path.lower().endswith((".jpg", ".jpeg")):
+            try:
+                with open(path, "rb") as handle:
+                    data = handle.read(LOGO_BYTES + 1)
+            except OSError:
+                return None
+            return {"jpeg": data} if len(data) <= LOGO_BYTES and pdf.jpeg_size(data) else None
+        with tempfile.TemporaryDirectory() as folder:
+            out = os.path.join(folder, "logo.ppm")
+            try:
+                done = subprocess.run([self.inspector, "--picture", path, out, str(LOGO_PIXELS)], capture_output=True, text=True,
+                                      errors="replace", timeout=60)
+                if done.returncode != 0:
+                    return None
+                with open(out, "rb") as handle:
+                    read = paperwork.read_ppm(handle.read())
+            except (OSError, subprocess.TimeoutExpired):
+                return None
+        return {"width": read[0], "height": read[1], "rgb": read[2]} if read else None
+
     def _paper_choice(self, what, paper, units):
         if what not in ("plot", "paperwork"):
             raise Problem("Choose the light plot or the paperwork.")
@@ -2437,12 +3119,17 @@ class Launcher:
         plot = self._plot_data(name)
         for screen in self.screens(name)["screens"]:
             if screen["added"]:    # the rig file's own screens are among its scenery already
-                plot["objects"].append(paperwork.standing_screen(screen["name"], screen["width"], screen["height"], screen["x"], screen["y"], screen["z"], screen["turn"]))
+                plot["objects"].append(paperwork.standing_screen(screen["name"], screen["width"], screen["height"], screen["x"], screen["y"], screen["z"], screen["turn"], screen["curve"]))
+        for projector in self._projector_list(self._show_path(name)):
+            plot["objects"].append(paperwork.projector_box(projector["name"], projector["x"], projector["y"], projector["z"], projector["turn"], projector["tilt"], projector["roll"]))
+        plot["focus_points"] = detail["focus_points"]    # the rig file's and the show's own
         edits = self._paper_edits(self._show_path(name))
+        logo = self._logo_picture(edits["logo"])
         try:
             if what == "plot":
-                return paperwork.plot_pdf(name, detail["fixtures"], plot, paper, units, edits=edits)
-            return paperwork.paperwork_pdf(name, detail, plot, paper, units, edits=edits)
+                return paperwork.plot_pdf(name, detail["fixtures"], plot, paper, units, edits=edits, logo=logo)
+            wheels = self._wheel_data(name) if edits["lists"].get("wheels") else None
+            return paperwork.paperwork_pdf(name, detail, plot, paper, units, edits=edits, wheels=wheels, logo=logo)
         except ValueError as error:
             raise Problem(f"Nothing to draw: {error}. Choose at least one sheet or list under Contents on the Paperwork tab.") from None
 
@@ -2468,8 +3155,11 @@ class Launcher:
         """What was changed about a show's plot and paperwork (title block, sheets, notes, labels,
         names in the key, what is written about each fixture), and the choices there are."""
         path = self._show_path(name)
-        return {"name": name, "edits": self._paper_edits(path), "sheets": list(paperwork.PAPER_SHEETS), "lists": list(paperwork.PAPER_LISTS),
-                "labels": list(paperwork.PAPER_LABELS), "fields": list(paperwork.FIXTURE_FIELDS), "text": list(paperwork.PAPER_TEXT)}
+        edits = self._paper_edits(path)
+        return {"name": name, "edits": edits, "logo_found": bool(edits["logo"]) and os.path.isfile(edits["logo"]),
+                "sheets": list(paperwork.PAPER_SHEETS), "lists": list(paperwork.PAPER_LISTS),
+                "labels": list(paperwork.PAPER_LABELS), "focus": list(paperwork.PAPER_FOCUS), "fields": list(paperwork.FIXTURE_FIELDS),
+                "text": list(paperwork.PAPER_TEXT)}
 
     def set_paper(self, name, changes):
         """Changes what goes on a show's paper. Text fields, "sheets" and "lists" ({key: on}),
@@ -2498,6 +3188,23 @@ class Launcher:
                     if value not in paperwork.PAPER_LABELS:
                         raise Problem("Labels must be ID and address, ID, address, purpose or none.")
                     edits["labels"] = value
+                elif key == "dimensions":
+                    if not isinstance(value, bool):
+                        raise Problem("Truss dimensions are on the plot or not.")
+                    edits["dimensions"] = value
+                elif key == "focus":
+                    if value not in paperwork.PAPER_FOCUS:
+                        raise Problem("Focus points on the plot are marked, marked with lines, or left off.")
+                    edits["focus"] = value
+                elif key == "logo":
+                    value = text(value, 1000, "a logo's file") if isinstance(value, str) else value
+                    if value and (not isinstance(value, str) or not os.path.isabs(value) or not value.lower().endswith(paperwork.LOGO_ENDINGS)):
+                        raise Problem("A logo is a PNG or JPEG picture, given by its whole path.")
+                    if value and not os.path.isfile(value):
+                        raise Problem(f"There is no picture at {value}.")
+                    if value and self._logo_picture(value) is None:
+                        raise Problem("That picture cannot be read: save it as a PNG or a JPEG (not a CMYK one) and choose it again.")
+                    edits["logo"] = value
                 elif key == "types":
                     if not isinstance(value, dict) or len(value) > 500:
                         raise Problem("No fixture types were specified.")
@@ -2531,6 +3238,12 @@ class Launcher:
                     kept[key] = edits[key]
             if edits["labels"] != usual["labels"]:
                 kept["labels"] = edits["labels"]
+            if not edits["dimensions"]:
+                kept["dimensions"] = False
+            if edits["focus"] != usual["focus"]:
+                kept["focus"] = edits["focus"]
+            if edits["logo"]:
+                kept["logo"] = edits["logo"]
             types = {type_name: entry for type_name, entry in edits["types"].items() if entry["name"] or entry["hidden"]}
             fixtures = {uuid: entry for uuid, entry in edits["fixtures"].items() if any(entry.values())}
             if types:
@@ -2640,6 +3353,9 @@ class Launcher:
             return self._unpack(name, source_path)
         if lower.endswith(MODEL_ENDINGS):
             return self._add_model(name, source_path)
+        closed = next((why for ending, why in CLOSED_MODELS.items() if lower.endswith(ending)), None)
+        if closed:
+            raise Problem(f"{os.path.basename(str(name))} is in {closed}.", code="export_needed")
         extension = next((known for known in (".mvr", ".gdtf", *NOT_READABLE) if lower.endswith(known)), "")
         if lower.endswith(".show.gz"):
             extension = ".show"
@@ -2648,8 +3364,8 @@ class Launcher:
             raise Problem(f"{os.path.basename(str(name))} is a {what}. {how}", code="export_needed")
         if extension not in (".mvr", ".gdtf"):
             raise Problem(f"{os.path.basename(str(name))} is not a supported file. Drop an MVR file (.mvr) with a rig, "
-                          "a GDTF file (.gdtf) with one fixture type, or a show packed by Openviz (.openviz). grandMA3, "
-                          "Vectorworks and Capture can all export MVR.", code="unknown_type")
+                          f"a GDTF file (.gdtf) with one fixture type, a show packed by Openviz (.openviz) or a 3D model ({MODEL_KINDS}). "
+                          "grandMA3, Vectorworks and Capture can all export MVR.", code="unknown_type")
         wanted = "GeneralSceneDescription.xml" if extension == ".mvr" else "description.xml"
         try:
             with zipfile.ZipFile(source_path) as archive:
@@ -2702,7 +3418,7 @@ class Launcher:
             kept = f"{path[:-4]}.replaced-{time.strftime('%Y%m%d-%H%M%S')}.mvr.was"
             os.replace(path, kept)
             os.replace(newer_path, path)
-            for extra in (".edits.xml", ".views.txt", ".hidden.json", ".screens.json", ".types.xml", ".pieces.json", ".paper.json", ".groups.json"):    # anything done to the newer copy on its own
+            for extra in (".edits.xml", ".views.txt", ".hidden.json", ".screens.json", ".types.xml", ".pieces.json", ".paper.json", ".groups.json", ".focus.json", ".projectors.json", ".cues.json", ".levels.json", ".control.json", ".present.json"):    # anything done to the newer copy on its own
                 stray = newer_path[:-4] + extra
                 if os.path.exists(stray):
                     os.replace(stray, stray + ".was")
@@ -2736,6 +3452,9 @@ class Launcher:
                 os.replace(source, target)
 
     def _refuse_if_open(self, name):
+        run = self._cue_run
+        if run and run["show"] == name and run["player"].is_alive():
+            raise Problem("Release the show's cues first: they are running.", code="running")
         if self._run and self._run["process"].poll() is None and self._run["name"] == name:
             raise Problem("Close Unreal first: it has this show open.", code="running")
 
@@ -3102,16 +3821,20 @@ class Launcher:
             command += ["-LvProtocol=artnet", f"-LvDmxAddress={settings['dmx_address']}"]
         if settings["psn"] and self.relay_enabled and self.relay_possible(settings):
             command.append(f"-LvPsnPort={self.psn_to_port}")    # what Openviz's receiver passes on of the trackers
+        command.append(f"-LvPicturesPort={self.pictures_port}")    # where Openviz passes on media servers' pictures (CITP), if a screen shows one
         command += [f"-LvExposure={settings['exposure']:g}", f"-LvHaze={settings['haze']:g}",
                     f"-LvAmbient={settings['house_lights']:g}", f"-LvBeams={settings['beams']}", f"-LvBeamRes={settings['beam_detail']}", f"-LvBeamShadows={int(settings['beam_shadows'])}", f"-LvAdaptBeams={int(settings['adapt_beams'])}", f"-LvHazeDrift={settings['haze_drift']:g}", f"-LvHazers={int(settings['rig_haze'])}",
-                    f"-LvFloor={settings['floor']:g}", f"-LvFloorShade={settings['floor_shade']:g}", f"-LvBloom={settings['bloom']:g}", f"-LvMotionBlur={int(settings['motion_blur'])}",
+                    f"-LvFloor={settings['floor']:g}", f"-LvFloorShade={settings['floor_shade']:g}", f"-LvWet={settings['wet']:g}", f"-LvRain={int(settings['rain'])}", f"-LvFloorBeams={int(settings['floor_beams'])}", f"-LvBloom={settings['bloom']:g}", f"-LvMotionBlur={int(settings['motion_blur'])}",
                     # The engine keeps what a gobo lets through as brightness only unless told at start to keep colour.
-                    *(["-ini:Engine:[/Script/Engine.RendererSettings]:r.LightFunctionAtlas.Format=1"] if settings["surface_colour"] else []),
+                    # And so for a show's projectors and lasers, which throw their pictures through the same atlas.
+                    *(["-ini:Engine:[/Script/Engine.RendererSettings]:r.LightFunctionAtlas.Format=1"]
+                      if settings["surface_colour"] or (kind == "show" and (self._projectors_in_colour(path) or self._has_show_laser(path))) else []),
                     f"-LvMouseLook={settings['mouse_look']}", f"-LvLookSpeed={settings['look_speed']:g}",
                     f"-LvMoveSpeed={settings['move_speed'] * 100:g}", f"-LvInvertY={int(settings['invert_y'])}",
                     f"-LvShadows={int(settings['shadows'])}", f"-LvMegaLights={int(settings['megalights'])}",
                     f"-LvIdleLook={0 if render else int(settings['idle_look'])}", f"-LvPictures={self.pictures_dir}", f"-LvVideos={self.videos_dir}",
-                    f"-LvFixtureLibrary={self.fixtures_dir}", f"-LvPicture={self._picture_path}", f"-LvCommands={self._commands_path}"]
+                    f"-LvFixtureLibrary={self.fixtures_dir}", f"-LvPicture={self._picture_path}", f"-LvCommands={self._commands_path}",
+                    f"-LvSelection={self._selection_path}"]
         if render:
             # What the recording does not drive is dark, as on the night: no fixture shows its idle look.
             command += [f"-LvRender={render['recording']}", f"-LvRenderOut={render['out']}", f"-LvRenderRate={render['rate']}", f"-LvRenderView={render['view']}"]
@@ -3150,6 +3873,8 @@ class Launcher:
                 raise Problem(f"Unreal could not be started: {error}") from None
             self._run = {"process": process, "kind": kind, "name": name, "editor": bool(editor), "log": log,
                          "started": time.time(), "render": render}
+        self._selection_written = None
+        self._write_selection()    # what is selected now, for the visualizer to mark from its first frame
         if not editor:
             # The movies it saves are made into H.264 as they come, whether this page is looked at or not.
             threading.Thread(target=self._watch_videos, args=(self._run,), daemon=True).start()
@@ -3178,7 +3903,8 @@ class Launcher:
         universes = 0
         if settings["protocol"] == "sacn":
             rows = self.shows()
-            universes = min(2000, max([64] + [row.get("universes", 0) + 1 for row in rows] + [self._pixel_universes(row["name"]) + 1 for row in rows]))
+            universes = min(2000, max([64] + [row.get("universes", 0) + 1 for row in rows] + [self._pixel_universes(row["name"]) + 1 for row in rows]
+                                      + [when["universe"] + 1 for row in rows for when in (rule["when"] for rule in self._control_file(os.path.join(self.shows_dir, row["name"]))["rules"]) if "universe" in when]))
         return settings["protocol"], settings["dmx_address"], universes, (settings["psn_group"], settings["psn_port"]) if settings["psn"] else None
 
     def _pixel_universes(self, name):
@@ -3242,6 +3968,7 @@ class Launcher:
                 return False
             self._relay = {"process": process, "config": wanted, "started": time.time()}
             self._relay_error = ""
+            self._settle_hold()    # a relay started anew has no orders yet
             return True
 
     def _stop_relay(self):
@@ -3295,24 +4022,42 @@ class Launcher:
             return None
         return seen if isinstance(seen, dict) and time.time() - seen.get("written", 0) < 5 else None
 
-    def dmx_monitor(self, universe=None):
-        """What is arriving right now, for the live view; with `universe`, that one's levels too."""
+    def dmx_monitor(self, universe=None, slots=None):
+        """What is arriving right now, for the live view; with `universe`, that one's levels too, and
+        with `slots` (from 1, at most eight) a trace of those slots' levels over the last 30 seconds."""
         if isinstance(universe, int) and not isinstance(universe, bool) and 0 < universe <= 32767:
-            self._order(watch=universe)
-        elif universe is None and "watch" in self._control:
-            self._order(watch=None)
+            traced = sorted({slot for slot in slots or [] if isinstance(slot, int) and not isinstance(slot, bool) and 1 <= slot <= 512})[:8]
+            self._order(watch=universe, trace=traced or None)
+        elif universe is None and ("watch" in self._control or "trace" in self._control):
+            self._order(watch=None, trace=None)
         return {"relay": self.relay_state(), "monitor": self._monitor(), "record": self.record_state()}
 
     def close(self, force=False):
         """For when Openviz ends. The relay is left running if the visualizer still is, so that
         its DMX does not stop; it ends by itself when the visualizer does."""
+        self._schedule_stop.set()
         self.play_stop()
+        self._stop_cues()
         station, self._station = self._station, None
         if station:
             station.stop()
+        self._logic_stop.set()
+        listener, self._midi = self._midi, None
+        if listener:
+            listener.stop()
+        ear, self._logic_ear = self._logic_ear, None
+        if ear:
+            ear.close()
+        panel, self._remote = self._remote, None
+        if panel:
+            panel.stop()
         listener, self._osc = self._osc, None
         if listener:
             listener.stop()
+        feedback, self._osc_out = self._osc_out, None
+        if feedback:
+            feedback.stop()
+        self._citp_stop()
         recorder = self._recorder
         if recorder:
             recorder.stop()
@@ -3320,56 +4065,87 @@ class Launcher:
         if force or not (run and run["process"].poll() is None):
             self._stop_relay()
 
+    def _read_log(self, run):
+        """What a run's log has said so far, as the page and the followers of videos and pictures
+        need it. The log is read on from where the last reading ended, never again from its start:
+        it grows for as long as a show is watched, and it is asked about several times a second."""
+        with self._lock:
+            log = run.setdefault("_log", {"at": 0, "tail": b"", "lines": collections.deque(maxlen=400), "videos": [], "panoramas": [],
+                                           "filming": False, "progress": None, "metering": False, "orthographic": False, "lock": threading.Lock()})
+        with log["lock"]:
+            try:
+                with open(run["log"], "rb") as handle:
+                    if os.fstat(handle.fileno()).st_size < log["at"]:    # written anew: from its start again
+                        log.update(at=0, tail=b"")
+                    handle.seek(log["at"])
+                    data = log["tail"] + handle.read()
+                    log["at"] = handle.tell()
+            except OSError:
+                return log
+            parts = data.split(b"\n")
+            log["tail"] = parts.pop()
+            for raw in parts:
+                line = raw.decode("utf-8", errors="replace")
+                if "LvShow: " not in line:
+                    continue
+                found = re.search(r"LvShow: video: saved (.+\.mov): \d+ frames", line)
+                if found:
+                    log["videos"].append(found.group(1))
+                found = re.search(r"LvShow: panorama: views saved: (.+) \((\d+) wide\)", line)
+                if found:
+                    log["panoramas"].append((found.group(1), int(found.group(2))))
+                found = re.search(r"LogLvShow: (\w+): LvShow: (.*)", line)
+                if not found:
+                    continue
+                text = found.group(2).strip()
+                if text.startswith("screenshot requested"):
+                    continue
+                note = text.startswith("note:") or found.group(1) != "Display"
+                text = text[5:].strip() if text.startswith("note:") else text
+                log["lines"].append({"text": text, "note": note})
+                # Light levels shown over the stage run from "light levels on" to "light levels off", the
+                # camera from "camera: orthographic" to "camera: perspective", a live recording from
+                # "video: recording" to "video: saved" or "not saved"; a render says how far it has got.
+                if text.startswith("light levels on"):
+                    log["metering"] = True
+                elif text.startswith("light levels off"):
+                    log["metering"] = False
+                elif text.startswith("camera: orthographic"):
+                    log["orthographic"] = True
+                elif text.startswith("camera: perspective"):
+                    log["orthographic"] = False
+                if text.startswith("video: recording to "):
+                    log["filming"] = True
+                elif text.startswith("video: saved ") or text.startswith("video: not "):
+                    log["filming"] = False
+                found = re.match(r"render: frame (\d+) of (\d+)", text)
+                if found:
+                    log["progress"] = [int(found.group(1)), int(found.group(2))]
+            return log
+
     def run_state(self):
         run = self._run
         building = self.build_state()
         if not run or (building and building["running"]):
             return {"running": False, **({"building": building} if building else {})}
         code = run["process"].poll()
-        lines = []
-        try:
-            with open(run["log"], encoding="utf-8", errors="replace") as handle:
-                for line in handle:
-                    found = re.search(r"LogLvShow: (\w+): LvShow: (.*)", line)
-                    if found:
-                        text = found.group(2).strip()
-                        if text.startswith("screenshot requested"):
-                            continue
-                        lines.append({"text": text[5:].strip() if text.startswith("note:") else text,
-                                      "note": text.startswith("note:") or found.group(1) != "Display"})
-        except OSError:
-            pass
-        # A live recording runs from "video: recording" to "video: saved" or "not saved"; a render says how far it has got.
-        filming = None
-        progress = None
-        metering = False    # light levels shown over the stage: from "light levels on" to "light levels off"
-        orthographic = False    # the camera, from "camera: orthographic" to "camera: perspective"
-        for line in lines:
-            text = line["text"]
-            if text.startswith("light levels on"):
-                metering = True
-            elif text.startswith("light levels off"):
-                metering = False
-            elif text.startswith("camera: orthographic"):
-                orthographic = True
-            elif text.startswith("camera: perspective"):
-                orthographic = False
-            if text.startswith("video: recording to "):
-                filming = time.time()
-            elif text.startswith("video: saved ") or text.startswith("video: not "):
-                filming = None
-            found = re.match(r"render: frame (\d+) of (\d+)", text)
-            if found:
-                progress = [int(found.group(1)), int(found.group(2))]
         self._follow_videos(run)
         self._follow_panoramas(run)
+        log = self._read_log(run)
+        lines = list(log["lines"])
+        filming, progress, metering, orthographic = log["filming"], log["progress"], log["metering"], log["orthographic"]
         render = run.get("render")
-        crash = self._crash(run) if code not in (None, 0) and not run.get("stopped") else None
+        crash = None
+        if code not in (None, 0) and not run.get("stopped"):
+            if "_crash" not in run:
+                run["_crash"] = self._crash(run)    # read once: the log of a run that has ended says no more
+            crash = run["_crash"]
         return {"crash": crash, "running": code is None, "exit_code": code, "kind": run["kind"], "name": run["name"],
                 "editor": run["editor"], "started": int(run["started"]), "lines": lines[-60:],
                 "stopped": bool(run.get("stopped")), "views": self.stored_views(run["name"]) if run["kind"] == "show" else [],
-                "filming": filming is not None and code is None, "metering": metering and code is None, "orthographic": orthographic and code is None,
+                "filming": filming and code is None, "metering": metering and code is None, "orthographic": orthographic and code is None,
                 "rendering": os.path.basename(render["recording"]) if render else "",
+                "cues": self._bar_cues(run["name"]) if code is None and run["kind"] == "show" and not run["editor"] and not render else None,
                 "progress": progress, "videos": [dict(entry, made=path) for path, entry in self._videos.items() if entry.get("run") == run["started"]],
                 "panoramas": [dict(entry) for entry in self._panoramas.values() if entry.get("run") == run["started"]]}
 
@@ -3796,12 +4572,7 @@ class Launcher:
 
     def _follow_videos(self, run):
         """Finds the movies the visualizer has said it saved, and has each made into H.264 once."""
-        try:
-            with open(run["log"], encoding="utf-8", errors="replace") as handle:
-                saved = [found.group(1) for found in (re.search(r"LvShow: video: saved (.+\.mov): \d+ frames", line) for line in handle) if found]
-        except OSError:
-            return
-        for path in saved:
+        for path in list(self._read_log(run)["videos"]):
             with self._lock:
                 if path in self._videos:
                     continue
@@ -3810,17 +4581,12 @@ class Launcher:
 
     def _follow_panoramas(self, run):
         """Finds the six views the visualizer has said it took for a 360-degree picture, and has each set stitched once."""
-        try:
-            with open(run["log"], encoding="utf-8", errors="replace") as handle:
-                saved = [found.groups() for found in (re.search(r"LvShow: panorama: views saved: (.+) \((\d+) wide\)", line) for line in handle) if found]
-        except OSError:
-            return
-        for prefix, width in saved:
+        for prefix, width in list(self._read_log(run)["panoramas"]):
             with self._lock:
                 if prefix in self._panoramas:
                     continue
                 self._panoramas[prefix] = {"state": "stitching", "file": "", "error": "", "run": run["started"]}
-            threading.Thread(target=self._stitch_panorama, args=(prefix, int(width)), daemon=True).start()
+            threading.Thread(target=self._stitch_panorama, args=(prefix, width), daemon=True).start()
 
     def _stitch_panorama(self, prefix, width):
         """The six views made into one 360-degree picture by the core; where the system can, a JPEG
@@ -3965,6 +4731,11 @@ class Launcher:
         ("/openviz/record", "a toggle: 1 starts recording a video, 0 stops it"),
         ("/openviz/meter", "a toggle: 1 shows the light levels on stage in lux, 0 hides them"),
         ("/openviz/ortho", "a toggle: 1 makes the camera orthographic, 0 perspective"),
+        ("/openviz/cue/go", "a button: the next cue of the show being watched, or whose cues are running"),
+        ("/openviz/cue/back", "a button: the cue before"), ("/openviz/cue/release", "a button: let the cues go, and the console's DMX through again"),
+        ("/openviz/cue", "a cue's number: that cue"),
+        ("/openviz/timeline/play", "a button: the timeline of the show being watched plays on from where it stands"),
+        ("/openviz/timeline/pause", "a button: it stands"), ("/openviz/timeline/stop", "a button: it ends, and the console's DMX comes through again"),
         ("/openviz/exposure", "stops, -16 to 8"),
         ("/openviz/haze", "0 to 1 as a fader, or 2 to 250 as the percentage the Visualizer page shows"),
         ("/openviz/drift", "0 (even) to 1 (heavy)"),
@@ -3973,11 +4744,22 @@ class Launcher:
         ("/openviz/beamdetail", "50, 75 or 100 percent (the nearest of them is taken)"),
     ]
 
-    def osc_apply(self):
-        """Starts or stops listening for OSC to match the settings."""
+    # What feedback sends, for the page.
+    OSC_FEEDBACK = [
+        {"address": "/openviz/exposure, /openviz/haze, /openviz/drift, /openviz/houselights", "says": "the picture settings, as the same addresses take them (haze and house lights 0 to 1)"},
+        {"address": "/openviz/beams, /openviz/beamdetail", "says": "1 for shafts, 0 for glow; 50, 75 or 100"},
+        {"address": "/openviz/watching, /openviz/show", "says": "1 while a show is watched, and its name"},
+        {"address": "/openviz/record, /openviz/meter, /openviz/ortho", "says": "1 while a video is recorded, the light levels are shown, the camera is orthographic"},
+    ]
+
+    def osc_apply(self, allow=None):
+        """Starts or stops listening for OSC, and sending feedback, to match the settings. Only a
+        launcher allowed on the network does either (`allow` says so for this call: the tests' way
+        to send feedback to a socket of their own)."""
+        allowed = self._osc_allowed if allow is None else allow
         with self._lock:
             settings = self.settings()
-            wanted = self._osc_allowed and settings["osc"]
+            wanted = allowed and settings["osc"]
             listener = self._osc
             if listener and (not wanted or listener.port != settings["osc_port"]):
                 listener.stop()
@@ -3990,7 +4772,258 @@ class Launcher:
                     self._osc = listener
                 except OSError as error:
                     self._osc_trouble = f"Port {settings['osc_port']} cannot be listened on ({error.strerror or error}): something else has it. Choose another."
+            # Feedback: what Openviz is set to, sent where the settings say, whether or not OSC is received.
+            target = settings["osc_feedback"] if allowed else ""
+            feedback = self._osc_out
+            if feedback and feedback.written != target:
+                feedback.stop()
+                self._osc_out = feedback = None
+            self._osc_out_trouble = ""
+            if target and not feedback:
+                host, _, port = target.rpartition(":")
+                try:
+                    address = socket.gethostbyname(host)
+                except OSError:
+                    self._osc_out_trouble = f"{host} cannot be found on the network, so feedback is not sent."
+                else:
+                    feedback = osc.Feedback((address, int(port)), self.osc_feedback_values)
+                    feedback.written = target
+                    feedback.start()
+                    self._osc_out = feedback
         return self.osc_state()
+
+    def osc_feedback_values(self):
+        """What feedback tells a surface: Openviz's picture settings as the same addresses take them
+        (faders 0 to 1 where those are), and what the visualizer is doing."""
+        settings = self.settings()
+        name = self._watching()
+        run = self.run_state() if name else {}
+        watching = bool(name)
+        return {"/openviz/exposure": float(settings["exposure"]), "/openviz/haze": round(min(1.0, settings["haze"] / 0.2), 4),
+                "/openviz/drift": float(settings["haze_drift"]), "/openviz/houselights": float(settings["house_lights"]),
+                "/openviz/beams": 1 if settings["beams"] == "cone" else 0, "/openviz/beamdetail": int(settings["beam_detail"]),
+                "/openviz/watching": 1 if watching else 0, "/openviz/show": name[:-4] if watching else "",
+                "/openviz/record": 1 if watching and run.get("filming") else 0, "/openviz/meter": 1 if watching and run.get("metering") else 0,
+                "/openviz/ortho": 1 if watching and run.get("orthographic") else 0}
+
+    # ----------------------------------------------------------- what is selected, marked
+    #
+    # A visualizer that is open draws a box round the fixtures selected in the page's Patch tab and
+    # those selected on a console connected over CITP. It reads them from a file (-LvSelection),
+    # written here whenever either changes.
+
+    def _watching(self):
+        """The show a visualizer that is open is showing, or None."""
+        run = self._run
+        return run["name"] if run and run["process"].poll() is None and run.get("kind") == "show" and not run.get("editor") and not run.get("render") else None
+
+    def _fixture_numbers(self, name):
+        """{fixture number: uuid} of a show, as a console's selection names its fixtures."""
+        path = self._show_path(name)
+        stamp = tuple(os.path.getmtime(file) if os.path.exists(file) else 0 for file in (path, path[:-4] + ".edits.xml", path[:-4] + ".types.xml"))
+        kept = self._numbers_of
+        if kept and kept[0] == name and kept[1] == stamp:
+            return kept[2]
+        numbers = {}
+        for row in self.show_detail(name, console=False)["fixtures"]:
+            number = self._citp_number(row)
+            if number and row["uuid"] and "removed" not in row["notes"] and "notype" not in row["notes"]:
+                numbers.setdefault(number, row["uuid"])
+        self._numbers_of = (name, stamp, numbers)
+        return numbers
+
+    def _write_selection(self):
+        """Writes what a visualizer that is open is to mark. Nothing is written while none is open."""
+        name = self._watching()
+        if not name:
+            return
+        with self._selection_lock:
+            chosen = list(self._marked.get(name, []))
+            peer = self._citp
+            numbers = peer.state()["selection"] if peer else []
+            if numbers:
+                try:
+                    known = self._fixture_numbers(name)
+                except Problem:
+                    known = {}
+                chosen += [known[number] for number in numbers if number in known]
+            chosen = list(dict.fromkeys(chosen))
+            if chosen == self._selection_written:
+                return
+            os.makedirs(self.logs_dir, exist_ok=True)
+            with open(self._selection_path + ".part", "w", encoding="utf-8") as handle:
+                json.dump({"fixtures": chosen}, handle)
+            os.replace(self._selection_path + ".part", self._selection_path)
+            self._selection_written = chosen
+
+    def mark_fixtures(self, name, uuids):
+        """Takes what is selected in the page's Patch tab of a show; a visualizer showing that show marks it."""
+        self._show_path(name)
+        if not isinstance(uuids, list) or len(uuids) > 10000 or any(not isinstance(uuid, str) or not re.fullmatch(r"[0-9A-Fa-f-]{1,64}", uuid) for uuid in uuids):
+            raise Problem("The selection is a list of fixtures.")
+        self._marked = {name: list(dict.fromkeys(uuids))}    # one show's at a time: the one whose patch is looked at
+        self._write_selection()
+        return {"name": name, "marked": len(self._marked[name]), "watching": self._watching() == name}
+
+    # --------------------------------------------------------------------------- CITP
+    #
+    # Openviz as a visualizer on the CITP network (citp.py): consoles and media servers that
+    # announce themselves are listed, and a console that connects tells its patch and what is
+    # selected on it. The patch is compared with a show's by fixture number (the show's fixture
+    # ID), and can be taken over; the selection is offered in the Patch tab's Select menu.
+
+    def _citp_name(self):
+        return self.settings()["citp_name"] or f"Openviz on {socket.gethostname().split('.')[0]}"
+
+    def citp_apply(self, announce=True):
+        """Starts or stops CITP to match the settings. `announce` False keeps it on this computer
+        (the tests' way in: only a process that was allowed goes on the network)."""
+        with self._lock:
+            settings = self.settings()
+            wanted = settings["citp"] and (self._citp_allowed or not announce)
+            peer = self._citp
+            if peer and (not wanted or peer.name != self._citp_name()):
+                self._citp_stop()
+                peer = None
+            if wanted and not peer:
+                # The media servers it hears are connected to, and the streams the open show uses asked for.
+                peer = citp.Peer(self._citp_name(), addresses=[address for address in local_addresses() if not address.startswith("127.")],
+                                 announce=announce and self._citp_allowed, patch=self._citp_rows, on_change=self._write_selection, on_media=self._citp_media)
+                self._citp_streams = citp_video.Streams(lambda peer=peer: peer.state()["peers"], self._citp_wanted, self._pass_picture, name=self._citp_name())
+                self._citp = peer.start()
+                self._citp_streams.start()
+        return self.citp_state()
+
+    def _citp_stop(self):
+        streams, self._citp_streams = self._citp_streams, None
+        peer, self._citp = self._citp, None
+        for one in (streams, peer):
+            if one:
+                one.stop()
+        out, self._pictures_out = self._pictures_out, None
+        if out:
+            out.close()
+
+    def _citp_media(self, said, address):
+        streams = self._citp_streams
+        if streams:
+            streams.take(said, address)
+
+    def _citp_wanted(self):
+        """The media server streams that the show Unreal has open puts on its screens and projectors."""
+        run = self._run
+        name = run.get("name") if run and run["process"].poll() is None and run.get("kind") == "show" else None
+        if not name:
+            return set()
+        path = self._show_path(name)
+        stamp = tuple(os.path.getmtime(file) if os.path.exists(file) else 0 for file in (path[:-4] + ".screens.json", self._projectors_path(path)))
+        kept = self._citp_uses
+        if not kept or kept[:2] != (name, stamp):
+            shown = [content for row in self._screen_settings(path) for content in (row.get("sections") or [row])] + self._projector_list(path)
+            kept = self._citp_uses = (name, stamp, {row["value"] for row in shown if row["source"] == "citp" and row["value"]})
+        return kept[2]
+
+    def _pass_picture(self, name, number, form, width, height, data):
+        """Hands a frame of a media server's stream to the visualizer, on this computer."""
+        if name not in self._citp_wanted():
+            return    # one asked for by the crop window alone
+        if not self._pictures_out:
+            self._pictures_out = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        out = self._pictures_out
+        for packet in citp_video.packets(name, number, form, width, height, data):
+            try:
+                out.sendto(packet, ("127.0.0.1", self.pictures_port))
+            except OSError:
+                return    # nobody listens yet, or the buffer is full: the next frame is on its way
+
+    def citp_state(self):
+        settings = self.settings()
+        peer = self._citp
+        state = {"on": settings["citp"], "name": settings["citp_name"], "default_name": f"Openviz on {socket.gethostname().split('.')[0]}",
+                 "running": False, "port": 0, "trouble": "", "peers": [], "connected": [], "fixtures": 0, "selection": [], "servers": [], "streams": []}
+        streams = self._citp_streams
+        if streams:
+            state.update(streams.state())
+        if peer:
+            told = peer.state()
+            state.update({key: told[key] for key in ("running", "port", "trouble", "peers", "connected", "selection")}, fixtures=len(told["patch"]))
+        return state
+
+    @staticmethod
+    def _citp_number(row):
+        """The number CITP knows a fixture of a show by: its fixture ID, where that is a whole number from 1 to 65535."""
+        text = str(row.get("id", "")).strip()
+        return int(text) if text.isdigit() and 1 <= int(text) <= 65535 else 0
+
+    def _citp_rows(self):
+        """Openviz's own patch, for a console that asks: that of the show being watched or edited."""
+        run = self._run
+        if not run or run["process"].poll() is not None or not run.get("name"):
+            return []
+        try:
+            fixtures = self.show_detail(run["name"], console=False)["fixtures"]
+        except Problem:
+            return []
+        rows = []
+        for row in fixtures:
+            number = self._citp_number(row)
+            if number and "removed" not in row["notes"] and "notype" not in row["notes"]:
+                make, _, rest = row["type"].partition("@")
+                rows.append((number, row["universe"], row["address"], max(row["slots"], 1), make if rest else "", (rest.split("@")[0] if rest else make) or row["name"]))
+        return rows
+
+    def _citp_compare(self, fixtures):
+        """A show's fixtures against what a connected console says it has patched, or None when no
+        console has told a patch: {"consoles", "fixtures", "differ": [{"uuid", "id", "name", "show",
+        "console"}], "only_console": [{"id", "name", "console"}], "only_show": how many of the
+        show's numbered fixtures the console did not name, "selected": the uuids of what is
+        selected on the console}."""
+        peer = self._citp
+        told = peer.state() if peer else None
+        if not told or not (told["patch"] or told["connected"]):
+            return None
+        by_number = {}
+        for row in fixtures:
+            number = self._citp_number(row)
+            if number and "removed" not in row["notes"] and "notype" not in row["notes"]:
+                by_number.setdefault(number, row)    # two fixtures of one ID: the first listed is the one meant
+        where = lambda universe, address: f"{universe}.{address:03d}" if universe > 0 else "no address"
+        differ, only_console = [], []
+        for number, theirs in told["patch"].items():
+            mine = by_number.get(number)
+            if mine is None:
+                only_console.append({"id": number, "name": theirs["name"], "console": where(theirs["universe"], theirs["address"])})
+            elif (mine["universe"], mine["address"]) != (theirs["universe"], theirs["address"]):
+                differ.append({"uuid": mine["uuid"], "id": number, "name": mine["name"], "show": where(mine["universe"], mine["address"]),
+                               "console": where(theirs["universe"], theirs["address"]), "universe": theirs["universe"], "address": theirs["address"]})
+        return {"consoles": [link["name"] or link["address"] for link in told["connected"]], "fixtures": len(told["patch"]), "differ": differ,
+                "only_console": only_console, "only_show": sum(1 for number in by_number if number not in told["patch"]) if told["patch"] else 0,
+                "selected": [by_number[number]["uuid"] for number in told["selection"] if number in by_number]}
+
+    def citp_take_patch(self, name):
+        """Gives every fixture of a show whose address differs from the console's the console's."""
+        compared = self.show_detail(name).get("console")
+        if not compared or not compared["fixtures"]:
+            raise Problem("No console has told Openviz its patch over CITP.")
+        if not compared["differ"]:
+            raise Problem("The show's addresses are the console's already.")
+        for entry in compared["differ"]:
+            self.set_fixtures(name, [entry["uuid"]], {"universe": entry["universe"], "address": entry["address"]})
+        return {"name": name, "changed": len(compared["differ"])}
+
+    def citp_select(self, name, uuids):
+        """Tells the connected consoles which fixtures are selected in Openviz: these and no others."""
+        peer = self._citp
+        if not peer or not peer.state()["connected"]:
+            raise Problem("No console is connected over CITP.")
+        if not isinstance(uuids, list) or any(not isinstance(uuid, str) for uuid in uuids) or len(uuids) > 10000:
+            raise Problem("Select the fixtures first.")
+        wanted = {uuid.upper() for uuid in uuids}
+        numbers = [self._citp_number(row) for row in self.show_detail(name, console=False)["fixtures"] if row["uuid"].upper() in wanted]
+        numbers = [number for number in numbers if number]
+        if uuids and not numbers:
+            raise Problem("None of those fixtures has a fixture ID a console could know it by (a whole number from 1 to 65535).")
+        return {"name": name, "selected": len(numbers), "consoles": peer.tell_selection(numbers)}
 
     def psn_state(self):
         """PosiStageNet: whether it is heard, where, and the trackers and systems heard just now."""
@@ -4007,7 +5040,10 @@ class Launcher:
     def osc_state(self):
         settings = self.settings()
         listener = self._osc
+        feedback = self._osc_out
         return {"on": settings["osc"], "port": settings["osc_port"], "running": bool(listener and listener.running), "trouble": self._osc_trouble,
+                "feedback": settings["osc_feedback"], "feedback_running": bool(feedback and feedback.running), "feedback_sent": feedback.sent if feedback else 0,
+                "feedback_trouble": self._osc_out_trouble or (feedback.trouble if feedback else ""), "feedback_addresses": self.OSC_FEEDBACK,
                 "addresses": [{"address": address, "takes": takes} for address, takes, *_ in self.OSC_ADDRESSES], "heard": list(self._osc_heard[-12:]),
                 "local": [address for address in local_addresses() if not address.startswith("127.")]}
 
@@ -4039,9 +5075,10 @@ class Launcher:
         word = first_word()
         try:
             if not path.startswith("/openviz/"):
-                result = "not for Openviz: its addresses begin /openviz/"
+                result = "a rule of the show" if self._rules_hear(address, arguments) else "not for Openviz: its addresses begin /openviz/"
             elif number == 0.0 and arguments and len(arguments) == 1 and not isinstance(arguments[0], str) and path in (
-                    "/openviz/view/top", "/openviz/view/front", "/openviz/view/side", "/openviz/picture", "/openviz/panorama"):
+                    "/openviz/view/top", "/openviz/view/front", "/openviz/view/side", "/openviz/picture", "/openviz/panorama",
+                    "/openviz/cue/go", "/openviz/cue/back", "/openviz/cue/release", "/openviz/timeline/play", "/openviz/timeline/pause", "/openviz/timeline/stop"):
                 result = "a button let go: nothing to do"
             elif path in ("/openviz/view/top", "/openviz/view/front", "/openviz/view/side"):
                 self.visualizer("view", path.rsplit("/", 1)[1])
@@ -4095,6 +5132,19 @@ class Launcher:
                     raise Problem("Send 1 for an orthographic camera and 0 for perspective.")
                 self.visualizer("projection", value)
                 result = f"camera {value}"
+            elif path in ("/openviz/cue/go", "/openviz/cue/back", "/openviz/cue/release"):
+                self.run_cues(self._cue_show(), path.rsplit("/", 1)[1])
+                result = f"cues: {path.rsplit('/', 1)[1]}"
+            elif path in ("/openviz/timeline/play", "/openviz/timeline/pause", "/openviz/timeline/stop"):
+                self.run_timeline(self._cue_show(), path.rsplit("/", 1)[1])
+                result = f"timeline: {path.rsplit('/', 1)[1]}"
+            elif path == "/openviz/cue":
+                show = self._cue_show()
+                cue = next((cue for cue in self._cue_file(self._show_path(show))["cues"] if number is not None and abs(cue["number"] - number) < 0.0005), None)
+                if cue is None:
+                    raise Problem("The show has no cue of that number.")
+                self.run_cues(show, "start", cue["id"])
+                result = f"cue {cue['number']:g}"
             elif path == "/openviz/panorama":
                 width = "4096" if number == 4.0 or word == "4096" else "8192"
                 self.visualizer("panorama", width)
@@ -4127,6 +5177,8 @@ class Launcher:
                     raise Problem("Beams must be volumetric or fog.")
                 self.update_settings({"beams": value})
                 result = f"beams as {'shafts' if value == 'cone' else 'glow'}"
+            elif self._rules_hear(address, arguments):
+                result = "a rule of the show"
             else:
                 result = "an address Openviz does not have"
         except Problem as problem:
@@ -4135,6 +5187,546 @@ class Launcher:
         self._osc_heard.append({"address": address, "arguments": shown, "from": sender[0] if sender else "", "at": time.strftime("%H:%M:%S"), "result": result})
         del self._osc_heard[:-50]
         return result
+
+    # ------------------------------------------------------------------- control panel and rules
+    #
+    # A show's own buttons and faders, and what happens by itself (control.py says how both are kept
+    # and works out what a rule does). What each action does is here, in `_perform`, for the panel, for
+    # the rules and for the page phones and tablets see (remote.py) alike.
+
+    @staticmethod
+    def _panel_path(mvr_path):
+        return mvr_path[:-4] + ".control.json"
+
+    def _control_file(self, mvr_path):
+        try:
+            with open(self._panel_path(mvr_path), encoding="utf-8") as handle:
+                return control.read(json.load(handle))
+        except (OSError, ValueError):
+            return control.read(None)
+
+    def _write_control(self, mvr_path, kept):
+        target = self._panel_path(mvr_path)
+        if not kept["controls"] and not kept["rules"]:
+            if os.path.exists(target):
+                os.remove(target)
+            return
+        with open(target + ".part", "w", encoding="utf-8") as handle:
+            json.dump(kept, handle, indent=1)
+        os.replace(target + ".part", target)
+
+    def control(self, name):
+        """A show's control panel and rules, with what each can be set to do and what they last did."""
+        path = self._show_path(name)
+        kept = self._control_file(path)
+        cues = self._cue_file(path)
+        screens = []
+        for screen in self.screens(name, want_walls=False)["screens"]:
+            screens.append({"id": screen["id"], "section": None, "name": screen["name"]})
+            screens += [{"id": screen["id"], "section": index, "name": f"{screen['name']}, section {index + 1}"} for index in range(len(screen["sections"]))]
+        summary = self._summary(path)
+        scenes = {scene["id"]: scene["name"] for scene in cues["scenes"]}
+        relay = self.relay_state()
+        return dict(kept, name=name, actions=[{"key": key, "label": label, "kind": kind, "names": names, "group": group} for key, (label, kind, names, group) in control.ACTIONS.items()],
+                    choices={"cue": [{"value": cue["id"], "label": f"{cue['number']:g} {cue['name'] or scenes.get(cue['scene'], '')}".strip()} for cue in cues["cues"]],
+                             "group": [{"value": row["id"], "label": row["name"]} for row in self._group_list(path)],
+                             "layer": [{"value": row["name"], "label": row["name"]} for row in summary.get("layer_list", [])],
+                             "screen": screens, "view": self.stored_views(name)},
+                    colours=list(control.COLOURS), hears_dmx=relay["running"], hears_osc=self.settings()["osc"], hears_trackers=self.settings()["psn"], hears_midi=self.settings()["midi"], watching=self._watching() == name,
+                    state=self.control_state(name), log=list(self._logic_log)[-12:][::-1])
+
+    def _change_control(self, name, change):
+        path = self._show_path(name)
+        with self._lock:
+            kept = self._control_file(path)
+            try:
+                made = change(kept)
+            except control.ControlError as error:
+                raise Problem(str(error)) from None
+            self._write_control(path, kept)
+        if self.relay_enabled and self.settings()["protocol"] == "sacn":
+            self.ensure_relay()    # a rule may look at a universe nothing else asked for
+        return dict(self.control(name), **({"made": made} if made else {}))
+
+    def add_control(self, name, fields):
+        def change(kept):
+            if len(kept["controls"]) >= control.MOST_CONTROLS:
+                raise control.ControlError(f"A panel can have up to {control.MOST_CONTROLS} controls.")
+            row = control.check_control(fields if isinstance(fields, dict) else {})
+            row["id"] = control.new_id(kept["controls"], "control")
+            kept["controls"].append(row)
+            return row["id"]
+        return self._change_control(name, change)
+
+    def add_rule(self, name, fields):
+        def change(kept):
+            if len(kept["rules"]) >= control.MOST_RULES:
+                raise control.ControlError(f"A show can have up to {control.MOST_RULES} rules.")
+            row = control.check_rule(fields if isinstance(fields, dict) else {})
+            row["id"] = control.new_id(kept["rules"], "rule")
+            kept["rules"].append(row)
+            return row["id"]
+        return self._change_control(name, change)
+
+    def set_control(self, name, kind, ident, changes):
+        """Changes a control ("controls") or a rule ("rules"): `changes` over what it has."""
+        if not isinstance(changes, dict):
+            raise Problem("Specify the changes to make.")
+
+        def change(kept):
+            row = self._entry(kept[kind], ident, "control" if kind == "controls" else "rule")
+            wanted = dict(row, **changes)
+            if kind == "controls" and "action" in changes and changes["action"] != row["action"] and "value" not in changes:
+                wanted["value"] = ""    # a cue is no group
+            row.update((control.check_control if kind == "controls" else control.check_rule)(wanted))
+        return self._change_control(name, change)
+
+    def remove_control(self, name, kind, ident):
+        def change(kept):
+            kept[kind].remove(self._entry(kept[kind], ident, "control" if kind == "controls" else "rule"))
+        return self._change_control(name, change)
+
+    def move_control(self, name, ident, by):
+        """Moves a control on the panel by so many places, earlier or later."""
+        def change(kept):
+            row = self._entry(kept["controls"], ident, "control")
+            at = kept["controls"].index(row)
+            to = max(0, min(len(kept["controls"]) - 1, at + (by if isinstance(by, int) and not isinstance(by, bool) else 0)))
+            kept["controls"].insert(to, kept["controls"].pop(at))
+        return self._change_control(name, change)
+
+    def _switched(self, name, action, value):
+        """Whether something that is on or off is on now."""
+        if action in ("record", "meter", "projection"):
+            run = self.run_state() if self._watching() == name else {}
+            return bool(run.get({"record": "filming", "meter": "metering", "projection": "orthographic"}[action]))
+        path = self._show_path(name)
+        if action == "group":
+            return not next((row["hidden"] for row in self._group_list(path) if row["id"] == value), False)
+        if action == "layer":
+            return value not in self._hidden(path)["layers"]
+        return False
+
+    def control_state(self, name):
+        """How each control of a panel stands: {id: true, false, or a level}."""
+        settings = self.settings()
+        run = self.cue_state()
+        out = {}
+        for row in self._control_file(self._show_path(name))["controls"]:
+            action, kind = row["action"], control.ACTIONS[row["action"]][1]
+            if action in ("exposure", "haze", "drift", "work_light"):
+                level = control.level_of(action, settings[{"exposure": "exposure", "haze": "haze", "drift": "haze_drift", "work_light": "house_lights"}[action]])
+                out[row["id"]] = level if row["kind"] == "fader" else abs(level - row["level"]) < 0.005
+            elif kind == "switch":
+                out[row["id"]] = self._switched(name, action, row["value"])
+            elif action == "cue":
+                out[row["id"]] = run.get("show") == name and run.get("cue") == row["value"]
+            elif action == "timeline_play":
+                out[row["id"]] = bool(run.get("show") == name and (run.get("timeline") or {}).get("playing"))
+            elif action == "osc":
+                out[row["id"]] = self._logic_seen.get(("osc", row["id"]), 0.0 if row["kind"] == "fader" else False)
+        return {"watching": self._watching() == name, "controls": out}
+
+    def press(self, name, ident, level=None):
+        """What happens when a hand is on a control: a button pressed, a switch turned (`level` true or
+        false, or none to turn it over), a fader moved (0 to 1)."""
+        row = self._entry(self._control_file(self._show_path(name))["controls"], ident, "control")
+        kind = control.ACTIONS[row["action"]][1]
+        if level is not None and not isinstance(level, bool) and (not isinstance(level, (int, float)) or level != level):
+            raise Problem("A level is a number from 0 to 1.")
+        if row["kind"] == "fader":
+            level = max(0.0, min(1.0, float(level if level is not None else 0.0)))
+        elif kind == "switch" or (row["kind"] == "switch" and row["action"] == "osc"):
+            if not isinstance(level, bool):
+                level = not (self._logic_seen.get(("osc", ident), False) if row["action"] == "osc" else self._switched(name, row["action"], row["value"]))
+        else:
+            level = row["level"]
+        self._perform(name, row["action"], row["value"], level)
+        if row["action"] == "osc" and row["kind"] != "button":
+            self._logic_seen[("osc", ident)] = level
+        return self.control_state(name)
+
+    def _perform(self, name, action, value, level):
+        """Does one action for a show. Raises Problem where it cannot be done."""
+        if action == "view":
+            self.visualizer("view", value)
+        elif action == "projection":
+            self.visualizer("projection", "orthographic" if level else "perspective")
+        elif action == "picture":
+            self.visualizer("picture", value)
+        elif action == "panorama":
+            self.visualizer("panorama", "8192")
+        elif action == "record":
+            self.visualizer("record", "start" if level else "stop")
+        elif action == "meter":
+            self.visualizer("meter", "on" if level else "off")
+        elif action in ("cue_go", "cue_back", "cue_release"):
+            self.run_cues(name, action[4:])
+        elif action == "cue":
+            if not value:
+                raise Problem("Choose a cue for it first.")
+            self.run_cues(name, "start", value)
+        elif action in ("timeline_play", "timeline_pause", "timeline_stop"):
+            self.run_timeline(name, action[9:])
+        elif action in ("exposure", "haze", "drift", "work_light"):
+            self.update_settings({{"exposure": "exposure", "haze": "haze", "drift": "haze_drift", "work_light": "house_lights"}[action]: control.scaled(action, float(level))})
+        elif action == "group":
+            if not value:
+                raise Problem("Choose a group for it first.")
+            self.set_group(name, value, {"hidden": not level})
+        elif action == "layer":
+            hidden = self._hidden(self._show_path(name))
+            self.set_hidden(name, sorted(set(hidden["layers"]) - {value} | (set() if level else {value})), hidden["classes"])
+        elif action == "screen":
+            if not value["screen"]:
+                raise Problem("Choose a screen for it first.")
+            content = {"source": value["source"], "value": value["value"]}
+            if value["section"] is None:
+                self.set_screen(name, value["screen"], content)
+            else:
+                self.set_section(name, value["screen"], value["section"], content)
+        elif action == "osc":
+            if not value["to"] or not value["address"]:
+                raise Problem("Enter where its OSC goes, and to which address.")
+            host, _, port = value["to"].rpartition(":")
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as out:
+                    out.sendto(osc.message(value["address"], float(level)), (host, int(port)))
+            except (OSError, OverflowError) as error:
+                raise Problem(f"The OSC message could not be sent to {value['to']} ({error}).") from None
+
+    # The rules at work: `logic_step` is one look at everything they wait for, taken twenty times a
+    # second by `start_rules` and one at a time by the tests.
+
+    def start_rules(self):
+        def work():
+            while not self._logic_stop.wait(0.05):
+                try:
+                    self.logic_step(time.monotonic())
+                except Exception:    # one bad moment must not end the rules for the evening
+                    print(f"rules hit a bug:\n{traceback.format_exc()}", file=sys.stderr, flush=True)
+                    self._logic_stop.wait(2.0)
+        if self._rules_allowed:
+            threading.Thread(target=work, daemon=True).start()
+
+    def _rules_show(self):
+        """The show whose rules are at work: the one whose cues run, else the one being watched."""
+        try:
+            return self._cue_show()
+        except Problem:
+            return None
+
+    def logic_step(self, now):
+        show = self._rules_show()
+        path = os.path.join(self.shows_dir, show) if show else None
+        try:
+            stamp = os.stat(self._panel_path(path)).st_mtime_ns if path else None
+        except OSError:
+            stamp = None
+        if self._logic_of != (show, stamp):
+            if not self._logic_of or self._logic_of[0] != show:
+                self._logic = control.Logic()    # another show: nothing of the last one's waits goes on
+                self._logic_seen = {}
+            self._logic_of = (show, stamp)
+            self._logic.set_rules(self._control_file(path)["rules"] if stamp else [])
+        logic = self._logic
+        slots = [list(entry) for entry in logic.slots()]
+        asked = self._learned
+        learning = bool(asked and asked["until"] > now and not asked.get("midi"))
+        followed = self._followed(path)
+        timed = bool(followed and followed["follow"]) or time.monotonic() - self._timecode_asked < 5
+        if self._relay_running() and (slots or learning or timed or self._logic_told):
+            if not self._logic_ear:
+                self._logic_ear = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                self._logic_ear.bind(("127.0.0.1", 0))
+                self._logic_ear.setblocking(False)
+            told = {"port": self._logic_ear.getsockname()[1], "slots": slots, **({"learn": True} if learning else {}), **({"timecode": True} if timed else {})} if slots or learning or timed else None
+            if told != self._logic_told or (told and self._control.get("tell") != told):
+                self._logic_told = told
+                self._order(tell=told)
+        deeds = []
+        if self._logic_ear:
+            for _ in range(500):
+                try:
+                    said = json.loads(self._logic_ear.recv(65536))
+                except (BlockingIOError, ConnectionError):
+                    break
+                except (OSError, ValueError):
+                    continue
+                if "timecode" in said:
+                    self._hear_timecode(said["timecode"], "Art-Net", time.monotonic())
+                for universe, slot, level in said.get("dmx", []):
+                    deeds += logic.dmx(universe, slot, level, now)
+                asked = self._learned
+                if "learned" in said and learning and asked and not asked.get("slot"):
+                    asked["slot"] = said["learned"]
+        while self._midi_queue:
+            event = self._midi_queue.popleft()
+            self._learn_midi(event)
+            deeds += logic.midi(event, now)
+        self._follow_timecode(show, followed)
+        if logic.rules:
+            cue = self.cue_state()
+            cue = cue.get("cue") if cue.get("show") == show else None
+            if cue != self._logic_seen.get("cue"):
+                self._logic_seen["cue"] = cue
+                if cue:
+                    deeds += logic.cue(cue, now)
+            run = self._run
+            if self._watching() == show and self._logic_seen.get("opened") != run["started"] and any("beams are on stage" in line["text"] for line in self._read_log(run)["lines"]):
+                self._logic_seen["opened"] = run["started"]
+                deeds += logic.opened(now)
+            if any(rule["when"]["kind"] == "tracker" for rule in logic.rules) and now >= self._logic_seen.get("trackers", 0):
+                self._logic_seen["trackers"] = now + 0.25
+                for tracker in ((self._monitor() or {}).get("psn") or {}).get("trackers", []):
+                    # As the visualizer places them: a system's x runs to the house's right, which is stage left, its z upstage (vizcore/psn.h).
+                    deeds += logic.tracker(tracker["id"], tracker["position"][0], tracker["position"][2], now)
+        deeds += logic.due(now)
+        self._do_deeds(show, deeds, now)
+
+    def _do_deeds(self, show, deeds, now):
+        """Does what rules say. A fader's level is done a few times a second, the latest; and a rule that
+        sets itself off again and again is stopped short."""
+        for deed in deeds:
+            if control.ACTIONS[deed["action"]][1] == "level" and deed["action"] != "osc":
+                self._logic_levels[(deed["action"], json.dumps(deed["value"]), deed["rule"])] = deed
+                continue
+            self._do_deed(show, deed, now)
+        if self._logic_levels and now >= self._logic_seen.get("levels", 0):
+            self._logic_seen["levels"] = now + 0.1
+            waiting, self._logic_levels = self._logic_levels, {}
+            for deed in waiting.values():
+                self._do_deed(show, deed, now)
+
+    def _do_deed(self, show, deed, now):
+        label = control.ACTIONS[deed["action"]][0]
+        if not show:
+            return
+        while self._logic_done and now - self._logic_done[0] > 1.0:
+            self._logic_done.popleft()
+        if len(self._logic_done) >= control.MOST_A_SECOND:
+            said = f"not done: more than {control.MOST_A_SECOND} actions a second, which looks like a rule that sets itself off"
+            if self._logic_log and self._logic_log[-1]["result"] == said:
+                return
+        else:
+            self._logic_done.append(now)
+            try:
+                self._perform(show, deed["action"], deed["value"], deed["level"])
+                said = "done"
+            except Problem as problem:
+                said = f"not done: {problem}"
+        level = control.ACTIONS[deed["action"]][1] == "level"
+        entry = {"at": time.strftime("%H:%M:%S"), "rule": deed["rule"], "action": label + (f" {round(deed['level'] * 100)}%" if level else ""), "result": said}
+        if level and self._logic_log and self._logic_log[-1]["rule"] == entry["rule"] and self._logic_log[-1]["action"].startswith(label):
+            self._logic_log[-1] = entry    # a fader on its way: one line, not a hundred
+        else:
+            self._logic_log.append(entry)
+
+    def _rules_hear(self, address, arguments):
+        """Gives an OSC message to the show's rules. Whether one waits for it."""
+        show = self._rules_show()
+        deeds = self._logic.osc(address, arguments, time.monotonic()) if show and self._logic_of and self._logic_of[0] == show else None
+        if deeds is None:
+            return False
+        self._do_deeds(show, deeds, time.monotonic())
+        return True
+
+    # MIDI and timecode. What comes in is taken by the rules at their next step; timecode is heard at once.
+
+    def midi_apply(self, make=None):
+        """Starts, stops or restarts listening to match the settings (`make`: tests give an input of their own)."""
+        with self._lock:
+            settings = self.settings()
+            wanted = settings["midi"] and (self._midi_allowed or make is not None)
+            listener = self._midi
+            if listener and (not wanted or listener.only != settings["midi_input"] or not listener.is_alive()):
+                self._midi = None
+                listener.stop()
+            if wanted and not self._midi:
+                self._quarters = {}
+                self._midi = midi.Listener(self._hear_midi, settings["midi_input"], make)
+                self._midi.start()
+        return self.midi_state()
+
+    def midi_state(self):
+        self._timecode_asked = time.monotonic()
+        settings, listener = self.settings(), self._midi
+        return {"on": settings["midi"], "input": settings["midi_input"], "running": bool(listener and listener.is_alive()), "inputs": list(listener.names) if listener else [],
+                "listening": list(listener.listening) if listener else [], "trouble": listener.trouble if listener else "", "heard": list(self._midi_heard)[::-1],
+                "timecode": self._timecode.state(time.monotonic())}
+
+    def _hear_midi(self, name, event, now):
+        """Called from the system's own thread: quick."""
+        if event[0] == "quarter":
+            made = self._quarters.setdefault(name, timecode.Quarters()).heard(event[1])
+            if made:
+                self._timecode.heard(timecode.seconds(*made) + timecode.LATER / timecode.RATES[made[4]], made[4], f"MIDI, {name}", now)
+        elif event[0] == "timecode":
+            place = timecode.seconds(*event[1:])
+            if place is not None:
+                self._timecode.stands(place, event[5], f"MIDI, {name}", now)
+        else:
+            self._midi_queue.append(event)
+            line = {"at": time.strftime("%H:%M:%S"), "input": name, "text": midi.told(event), "of": (name, *event[:2], event[2] if event[0] != "bend" else 0)}
+            last = self._midi_heard[-1] if self._midi_heard else None
+            if last and last["of"] == line["of"] and event[0] in ("cc", "bend"):
+                self._midi_heard[-1] = line    # a fader on its way: one line
+            else:
+                self._midi_heard.append(line)
+
+    def _hear_timecode(self, said, source, now):
+        place = timecode.seconds(*said) if isinstance(said, list) and len(said) == 5 and all(isinstance(part, int) for part in said) else None
+        if place is not None:
+            self._timecode.heard(place, said[4], source, now)
+
+    def _learn_midi(self, event):
+        """A button pressed, or a fader moved some way, for whoever waits to learn which it is."""
+        asked = self._learned
+        if not asked or not asked.get("midi") or asked.get("slot"):
+            return
+        message, number, value = event[0], event[2] if event[0] != "bend" else 0, event[-1]
+        if asked["midi"] == "midi":
+            found = message == "program" or message in ("note", "cc") and value >= (1 if message == "note" else 64)
+        else:
+            first = asked["first"].setdefault(event[:-1], value)
+            found = message in ("cc", "bend") and abs(value - first) >= (1000 if message == "bend" else 8)
+        if found:
+            asked["slot"] = {"message": message, "channel": event[1], "number": number}
+
+    def _followed(self, path):
+        """What is kept of a show's timeline for following timecode, read again only when its file has changed."""
+        try:
+            stamp = os.stat(self._cues_path(path)).st_mtime_ns if path else None
+        except OSError:
+            stamp = None
+        if stamp is None:
+            self._follow = None
+        elif not self._follow or self._follow["of"] != (path, stamp):
+            kept = self._cue_file(path)
+            self._follow = {"of": (path, stamp), "follow": kept["timeline"]["follow"], "from": timecode.parse(kept["timeline"]["follow_from"]), "length": None}
+        return self._follow
+
+    def _follow_timecode(self, show, followed):
+        """Has the timeline of the show that is open keep to the timecode: it plays while that runs, from
+        the place that belongs to it, and pauses when it stops. Its sound is left to whoever sends the
+        timecode. Stopped by hand, it waits until the timecode has stopped and starts again."""
+        if self._timecode.at(time.monotonic()) is None:
+            self._follow_held = False
+        if not show or not followed or not followed["follow"]:
+            return
+        with self._cue_lock:
+            run = self._cue_run
+            mine = run if run and run["show"] == show and run["timeline"] and run["player"].is_alive() else None
+            now = time.monotonic()
+            place = self._timecode.at(now)
+            if place is None or self._follow_held:
+                if mine and mine.get("following"):
+                    mine["following"] = False
+                    if place is None:
+                        mine["player"].ask("pause")
+                return
+            start = timecode.seconds(*followed["from"], self._timecode.rate)
+            at = place - (start if start is not None else timecode.seconds(*followed["from"][:3], 0, self._timecode.rate))
+            if mine is None:
+                path = self._show_path(show)
+                if followed["length"] is None:
+                    followed["length"] = self._timeline_facts(self._cue_file(path))["length"]
+                if not 0 <= at < followed["length"]:
+                    return
+                self.play_stop()
+                self._stop_cues()
+                kept = self._cue_file(path)
+                tape = timeline.Timeline(self._rig_slots(path), kept["cues"], self._scene_levels(path, kept), kept["timeline"]["marks"], followed["length"])
+                at += time.monotonic() - now    # reading the rig took a moment
+                tape.play(min(at, followed["length"]), time.monotonic())
+                self._start_player(show, tape, plays_timeline=True)["following"] = True
+                return
+            state = mine["player"].state()
+            here = state["timeline"]
+            at += time.monotonic() - now
+            if not 0 <= at < here["length"]:
+                if at < 0 and here["playing"]:
+                    mine["player"].ask("pause")
+                return
+            if not mine.get("following"):
+                self._hush(mine)
+                mine["following"] = True
+            if not here["playing"]:
+                mine["player"].ask("play", at)
+            elif abs(here["at"] - at) > 0.5:
+                mine["player"].ask("seek", at)
+            elif abs(here["at"] - at) > 0.03:
+                mine["player"].ask("nudge", at)
+
+    def learn_midi(self, kind, seconds=10.0):
+        """Waits until a button of a MIDI controller is pressed ("midi") or a fader moved ("midi_fader"), and says which."""
+        if not self._midi:
+            raise Problem("Receive MIDI is off. See Connections.")
+        self._midi_queue.clear()
+        return self._learn({"until": time.monotonic() + seconds, "midi": kind, "first": {}}, seconds)
+
+    def learn_slot(self, seconds=10.0):
+        """Waits until a slot of the console's DMX moves far, and says which: for setting up a rule by
+        moving its fader. {"universe", "slot"}, or None if none did."""
+        if not self._relay_running():
+            raise Problem("Openviz is not receiving the console's DMX. See DMX Input.")
+        found = self._learn({"until": time.monotonic() + seconds}, seconds)
+        return {"universe": found[0], "slot": found[1]} if found else None
+
+    def _learn(self, asked, seconds):
+        self._learned = asked
+        end = time.monotonic() + seconds
+        try:
+            while time.monotonic() < end:
+                if not self._rules_allowed:
+                    self.logic_step(time.monotonic())    # nobody else takes the steps
+                if asked.get("slot"):
+                    return asked["slot"]
+                time.sleep(0.05)
+        finally:
+            self._learned = None
+        return None
+
+    # What phones and tablets see (remote.py): the panel of the show that is open, and nothing else.
+
+    def remote_apply(self, new_code=False):
+        """Starts, stops or restarts the panel's page to match the settings; makes its passcode when there is none."""
+        with self._lock:
+            settings = self.settings()
+            if settings["remote"] and (new_code or not settings["remote_code"]):
+                settings = self.update_settings({"remote_code": f"{secrets.randbelow(1000000):06d}"})
+            wanted = settings["remote"] and self._remote_allowed
+            panel = self._remote
+            if panel and (not wanted or panel.port != settings["remote_port"] or panel.code != settings["remote_code"]):
+                panel.stop()
+                self._remote = panel = None
+            if wanted and not panel:
+                self._remote = remote.RemotePanel(self, settings["remote_port"], settings["remote_code"]).start()
+        return self.remote_state()
+
+    def remote_state(self):
+        settings = self.settings()
+        panel = self._remote
+        return {"on": settings["remote"], "port": settings["remote_port"], "code": settings["remote_code"] if settings["remote"] else "", "running": bool(panel and panel.running),
+                "trouble": panel.trouble if panel else "", "addresses": [f"http://{address}:{settings['remote_port']}" for address in local_addresses() if not address.startswith("127.")],
+                "devices": panel.devices() if panel else []}
+
+    def remote_panel(self):
+        """The panel as a phone gets it: the show that is open, its controls and how they stand."""
+        show = self._rules_show()
+        if not show:
+            return {"show": None, "controls": []}
+        state = self.control_state(show)
+        return {"show": show[:-4], "watching": state["watching"],
+                "controls": [{"id": row["id"], "kind": row["kind"], "label": row["label"] or control.ACTIONS[row["action"]][0], "colour": row["colour"], "state": state["controls"].get(row["id"])}
+                             for row in self._control_file(self._show_path(show))["controls"]]}
+
+    def remote_press(self, ident, level=None):
+        show = self._rules_show()
+        if not show:
+            raise Problem("No show is open.", code="not_running")
+        self.press(show, ident, level)
+        return self.remote_panel()
 
     def stored_views(self, name):
         """Which of 1 to 9 a show has a view stored under (the visualizer keeps them beside the show)."""
@@ -4348,6 +5940,32 @@ class Launcher:
             raise Problem(f"The part could not be kept: {error}") from None
         return dict(facts, name=os.path.basename(target))
 
+    def combine_recordings(self, first, second, offset=0.0):
+        """Two recordings played together, as a recording of its own: `second` starting `offset`
+        seconds after `first`, the higher level winning where both drive a slot. For a console's
+        recording and a media server's pixels, say, recorded apart. Both are left as they are."""
+        paths = []
+        for name in (first, second):
+            if not isinstance(name, str) or os.path.basename(name) != name or not name.endswith(".dmxrec"):
+                raise Problem("That recording is not in the library.")
+            path = os.path.join(self.recordings_dir, name)
+            if not os.path.isfile(path):
+                raise Problem(f"{name} is no longer in the library.")
+            paths.append(path)
+        if first == second:
+            raise Problem("Choose another recording to play with this one.")
+        if isinstance(offset, bool) or not isinstance(offset, (int, float)) or offset != offset or abs(offset) > dmx_record.LONGEST:
+            raise Problem("The offset is a number of seconds.")
+        stem = f"{first[:-len('.dmxrec')]} + {second[:-len('.dmxrec')]}"[:150]
+        target, number = os.path.join(self.recordings_dir, stem + ".dmxrec"), 2
+        while os.path.exists(target):
+            target, number = os.path.join(self.recordings_dir, f"{stem} {number}.dmxrec"), number + 1
+        try:
+            facts = dmx_record.combine(paths[0], paths[1], target, float(offset))
+        except (OSError, ValueError) as error:
+            raise Problem(f"The recordings could not be combined: {error}") from None
+        return dict(facts, name=os.path.basename(target))
+
     def play_start(self, name, loop=True, to=None):
         """Plays a recording to the visualizer, as Art-Net, the way a console would send it."""
         if not isinstance(name, str) or os.path.basename(name) != name or not name.endswith(".dmxrec"):
@@ -4356,10 +5974,8 @@ class Launcher:
         if not os.path.isfile(path):
             raise Problem(f"{name} is no longer in the library.")
         self.play_stop()
-        settings = self.settings()
-        # Behind Openviz's relay the visualizer listens on this computer only.
-        behind = settings["protocol"] == "sacn" or (self.relay_enabled and self.relay_possible(settings))
-        to = to or ("127.0.0.1" if behind else settings["dmx_address"], verify_capture.ARTNET_PORT)
+        self._stop_cues()
+        to = to or self._visualizer_address()
         try:
             player = dmx_record.Player(path, to, loop=bool(loop))
         except (OSError, ValueError) as error:
@@ -4369,15 +5985,670 @@ class Launcher:
         with self._lock:
             self._player = player
             self._playing = name
+        self._settle_hold()
         player.start()
         return self.record_state()
+
+    def _visualizer_address(self):
+        """Where the visualizer listens for Art-Net: behind Openviz's relay, on this computer only."""
+        settings = self.settings()
+        behind = settings["protocol"] == "sacn" or (self.relay_enabled and self.relay_possible(settings))
+        return "127.0.0.1" if behind else settings["dmx_address"], verify_capture.ARTNET_PORT
+
+    def _settle_hold(self):
+        """While Openviz itself plays to the visualizer (cues, or a recording), the console's DMX is
+        held back at the relay, or the two would take turns on every universe; then it goes through again."""
+        if not self._relay_running():
+            return
+        player, cues = self._player, self._cue_run
+        playing = bool(player and not player._halt.is_set()) or bool(cues and not cues["player"]._halt.is_set() and not cues.get("over"))
+        self._order(hold_back=os.getpid() if playing else None)
 
     def play_stop(self):
         with self._lock:
             player, self._player, self._playing = self._player, None, ""
         if player and player.is_alive():
             player.stop()
+        self._settle_hold()
         return self.record_state()
+
+    # ---------------------------------------------------------------------------- scenes and cues
+
+    @staticmethod
+    def _cues_path(mvr_path):
+        return mvr_path[:-4] + ".cues.json"    # a show's scenes, cues and schedule (show_control.py)
+
+    @staticmethod
+    def _levels_path(mvr_path):
+        return mvr_path[:-4] + ".levels.json"    # and the levels its scenes speak of
+
+    def _cue_file(self, mvr_path):
+        try:
+            with open(self._cues_path(mvr_path), encoding="utf-8") as handle:
+                said = json.load(handle)
+        except (OSError, ValueError):
+            said = None
+        kept = show_control.read_file(said)
+        kept["timeline"] = timeline.read(said.get("timeline") if isinstance(said, dict) else None, {cue["id"] for cue in kept["cues"]})
+        return kept
+
+    def _write_cues(self, mvr_path, kept):
+        """Keeps the list, and has cues that are running go on by it as it now is."""
+        kept["cues"].sort(key=lambda cue: cue["number"])
+        target = self._cues_path(mvr_path)
+        kept["timeline"]["marks"].sort(key=lambda mark: mark["at"])
+        if kept["scenes"] or kept["cues"] or kept["schedule"] or kept["loop"] or kept["timeline"] != timeline.empty():
+            with open(target + ".part", "w", encoding="utf-8") as handle:
+                json.dump(kept, handle, indent=1)
+            os.replace(target + ".part", target)
+        elif os.path.exists(target):
+            os.remove(target)
+        run = self._cue_run
+        if run and run["show"] == os.path.basename(mvr_path) and run["player"].is_alive():
+            if run["timeline"]:
+                run["player"].ask("set_timeline", kept["cues"], self._scene_levels(mvr_path, kept), kept["timeline"]["marks"], self._timeline_facts(kept)["length"])
+            else:
+                run["player"].ask("set_cues", kept["cues"], self._scene_levels(mvr_path, kept), kept["loop"])
+
+    def _scene_levels(self, mvr_path, kept):
+        """{scene id: {universe: levels}} for the scenes the cues use."""
+        store = show_control.read_store(self._levels_path(mvr_path))
+        used = {cue["scene"] for cue in kept["cues"]}
+        return {scene["id"]: show_control.unpack_levels(store.get(scene["levels"], {})) for scene in kept["scenes"] if scene["id"] in used}
+
+    def _rig_slots(self, mvr_path):
+        """What the core says of the slots of a show's rig: which fade, and what they hold at rest."""
+        try:
+            done = subprocess.run([self.inspector, "--channels", mvr_path, self.fixtures_dir], capture_output=True, text=True, errors="replace", timeout=120)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise Problem(f"The show's fixtures could not be read: {error}") from None
+        if done.returncode != 0:
+            raise Problem("The show's fixtures could not be read.")
+        return show_control.Rig(done.stdout)
+
+    def _live_levels(self):
+        """The levels that are arriving at this moment, {universe: levels}, from the relay."""
+        if not self._relay_running():
+            raise Problem("Openviz is not receiving the console's DMX: see DMX Input.")
+        os.makedirs(self.logs_dir, exist_ok=True)
+        path = os.path.join(self.logs_dir, f"capture-{secrets.token_hex(6)}.dmxrec")
+        self._order(capture=path)
+        deadline = time.monotonic() + 3.0
+        while not os.path.exists(path) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self._order(capture=None)
+        try:
+            return {universe: levels for _, universe, levels in dmx_record.read(path)}
+        except (OSError, ValueError):
+            raise Problem("The levels could not be captured: Openviz's DMX receiver did not answer.") from None
+        finally:
+            if os.path.exists(path):
+                os.remove(path)
+
+    def _look(self, mvr_path, fields):
+        """The levels a scene is made of, and where they are from, in words: "live" (what the
+        console sends now), "recording" (one of the library's at a time), "full" (every fixture at
+        its defaults with its dimmers full) or "dark" (at its defaults)."""
+        kind = fields.get("kind")
+        if kind == "live":
+            levels = self._live_levels()
+            if not levels:
+                raise Problem("Nothing is arriving from the console at the moment.")
+            return levels, f"Console, {time.strftime('%Y-%m-%d %H:%M')}"
+        if kind == "recording":
+            name, seconds = fields.get("recording"), fields.get("seconds", 0)
+            if not isinstance(name, str) or os.path.basename(name) != name or not name.endswith(".dmxrec") or not os.path.isfile(os.path.join(self.recordings_dir, name)):
+                raise Problem("Choose one of the recordings.")
+            if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 0 <= seconds <= dmx_record.LONGEST:
+                raise Problem("The time in the recording is a number of seconds.")
+            levels = {}
+            try:
+                for at, universe, data in dmx_record.read(os.path.join(self.recordings_dir, name)):
+                    if at > seconds and levels:
+                        break
+                    levels[universe] = data
+            except (OSError, ValueError) as error:
+                raise Problem(f"The recording cannot be read: {error}") from None
+            if not levels:
+                raise Problem("That recording is empty.")
+            return levels, f"{name[:-len('.dmxrec')]}, {seconds:g} s"[:80]
+        if kind in ("full", "dark"):
+            rig = self._rig_slots(mvr_path)
+            levels = rig.full if kind == "full" else rig.home
+            if not levels:
+                raise Problem("No fixture of this show has a type and an address yet.")
+            return levels, "Every dimmer full" if kind == "full" else "Every fixture at rest"
+        if kind == "levels":    # built on the Stage tab, fixture by fixture
+            levels = {universe: data.ljust(512, b"\0") for universe, data in self.levels_from(fields.get("levels")).items() if data}
+            if not levels:
+                raise Problem("There is nothing in this look yet.")
+            return levels, f"Built on the Stage, {time.strftime('%Y-%m-%d %H:%M')}"
+        raise Problem("A scene comes from the console, a recording, or the rig at full or dark.")
+
+    def cues(self, name):
+        """A show's scenes, cues and schedule, and how its cues are doing."""
+        path = self._show_path(name)
+        kept = self._cue_file(path)
+        store = show_control.read_store(self._levels_path(path))
+        scenes = []
+        for scene in kept["scenes"]:
+            packed = store.get(scene["levels"], {})
+            scenes.append({"id": scene["id"], "name": scene["name"], "from": scene["from"], "universes": len(packed),
+                           "trouble": "" if packed else "its levels are missing", "used": [cue["number"] for cue in kept["cues"] if cue["scene"] == scene["id"]]})
+        recordings = [{"name": row["name"], "seconds": row["seconds"]} for row in self.recordings() if not row.get("error") and row.get("frames")]
+        return {"name": name, "scenes": scenes, "cues": kept["cues"], "loop": kept["loop"], "schedule": kept["schedule"], "recordings": recordings,
+                "timeline": dict(kept["timeline"], **self._timeline_facts(kept)), "views": self.stored_views(name),
+                "run": self.cue_state(), "live": self._relay_running(), "scheduled": self._schedule_said, "sun": self._sun_today()}
+
+    def _bar_cues(self, name):
+        """For the status bar while a show is watched: what its cues are at and what Go brings, or None if it has none."""
+        path = os.path.join(self.shows_dir, name)
+        if not os.path.exists(self._cues_path(path)):
+            return None
+        kept = self._cue_file(path)
+        if not kept["cues"]:
+            return None
+        names = {scene["id"]: scene["name"] for scene in kept["scenes"]}
+        said = {cue["id"]: f"{cue['number']:g} {cue['name'] or names[cue['scene']]}" for cue in kept["cues"]}
+        state = self.cue_state()
+        if state["show"] != name:
+            return {"running": False, "now": "", "next": said[kept["cues"][0]["id"]]}
+        if "timeline" in state:
+            return {"running": True, "now": "releasing" if state["releasing"] else said.get(state["cue"], ""), "next": "", "timeline": state["timeline"]}
+        return {"running": True, "now": "releasing" if state["releasing"] else said.get(state["cue"], ""), "next": said.get(state["next"], "")}
+
+    def cue_state(self):
+        """The cues that are running, for the page: {"show", "cue", "next", "faded", ...}, or {"show": None}."""
+        run = self._cue_run
+        if not run or not run["player"].is_alive():
+            return {"show": None}
+        return dict(run["player"].state(), show=run["show"])
+
+    def _change_cues(self, name, change):
+        """Runs `change` on what is kept of a show's cues and keeps it again; what is wrong is said in the page's words."""
+        path = self._show_path(name)
+        with self._lock:
+            kept = self._cue_file(path)
+            try:
+                made = change(path, kept)
+            except show_control.CueError as error:
+                raise Problem(str(error)) from None
+            self._write_cues(path, kept)
+        return dict(self.cues(name), **({"made": made} if made else {}))
+
+    @staticmethod
+    def _entry(rows, ident, what):
+        found = next((row for row in rows if row["id"] == ident), None)
+        if found is None:
+            raise Problem(f"That {what} is no longer in the show.")
+        return found
+
+    def add_scene(self, name, fields):
+        """Keeps a look as a scene of the show (see _look). Its levels are taken before anything is locked: capturing takes a moment."""
+        path = self._show_path(name)
+        if not isinstance(fields, dict) or set(fields) - {"kind", "name", "recording", "seconds", "levels"}:
+            raise Problem("A scene has a name and a source.")
+        levels, said = self._look(path, fields)
+
+        def change(path, kept):
+            if len(kept["scenes"]) >= show_control.MOST_SCENES:
+                raise Problem(f"A show can have up to {show_control.MOST_SCENES} scenes.")
+            ident = show_control.next_id(kept["scenes"], "scene")
+            called = fields.get("name") or {"full": "All On", "dark": "Dark"}.get(fields["kind"]) or f"Scene {ident.split('-')[1]}"
+            key = show_control.keep_levels(self._levels_path(path), levels, [scene["levels"] for scene in kept["scenes"]])
+            kept["scenes"].append({"id": ident, "name": show_control._name(called, "Scene names"), "from": said, "levels": key})
+            return ident
+        return self._change_cues(name, change)
+
+    def set_scene(self, name, ident, changes):
+        """Renames a scene, or with a "kind" gives it other levels: the console's as they are now, say."""
+        path = self._show_path(name)
+        if not isinstance(changes, dict) or not changes or set(changes) - {"kind", "name", "recording", "seconds", "levels"}:
+            raise Problem("A scene has a name and a source.")
+        self._entry(self._cue_file(path)["scenes"], ident, "scene")
+        look = self._look(path, changes) if "kind" in changes else None
+
+        def change(path, kept):
+            scene = self._entry(kept["scenes"], ident, "scene")
+            if "name" in changes:
+                scene["name"] = show_control._name(changes["name"], "Scene names")
+            if look:
+                scene["levels"] = show_control.keep_levels(self._levels_path(path), look[0], [row["levels"] for row in kept["scenes"]])
+                scene["from"] = look[1]
+        return self._change_cues(name, change)
+
+    def remove_scene(self, name, ident):
+        def change(path, kept):
+            scene = self._entry(kept["scenes"], ident, "scene")
+            used = [f"{cue['number']:g}" for cue in kept["cues"] if cue["scene"] == ident]
+            if used:
+                raise Problem(f"{scene['name']} is used by cue{'' if len(used) == 1 else 's'} {', '.join(used)}: remove {'it' if len(used) == 1 else 'them'} or choose another scene there first.")
+            kept["scenes"].remove(scene)
+        return self._change_cues(name, change)
+
+    def add_cue(self, name, fields):
+        """Adds a cue for a scene, after the last one unless it has a number of its own."""
+        def change(path, kept):
+            if not isinstance(fields, dict) or set(fields) - {"scene", "number", "name", "fade", "follow"}:
+                raise Problem("A cue has a number, a name, a scene, a fade and what it waits for.")
+            if len(kept["cues"]) >= show_control.MOST_CUES:
+                raise Problem(f"A show can have up to {show_control.MOST_CUES} cues.")
+            last = max((cue["number"] for cue in kept["cues"]), default=0)
+            cue = show_control.check_cue(dict({"number": math.floor(last) + 1, "name": "", "fade": 3.0, "follow": None}, **fields), {scene["id"] for scene in kept["scenes"]})
+            self._number_is_free(kept, cue["number"])
+            ident = show_control.next_id(kept["cues"], "cue")
+            kept["cues"].append(dict(cue, id=ident))
+            return ident
+        return self._change_cues(name, change)
+
+    @staticmethod
+    def _number_is_free(kept, number, but=None):
+        if any(cue["number"] == number and cue["id"] != but for cue in kept["cues"]):
+            raise Problem(f"There is a cue {number:g} already.")
+
+    def set_cue(self, name, ident, changes):
+        def change(path, kept):
+            cue = self._entry(kept["cues"], ident, "cue")
+            if not isinstance(changes, dict) or not changes or set(changes) - {"scene", "number", "name", "fade", "follow"}:
+                raise Problem("A cue has a number, a name, a scene, a fade and what it waits for.")
+            now = show_control.check_cue(dict(cue, **changes), {scene["id"] for scene in kept["scenes"]})
+            self._number_is_free(kept, now["number"], ident)
+            cue.update(now)
+        return self._change_cues(name, change)
+
+    def remove_cue(self, name, ident):
+        def change(path, kept):
+            kept["cues"].remove(self._entry(kept["cues"], ident, "cue"))
+            kept["timeline"]["marks"] = [mark for mark in kept["timeline"]["marks"] if mark.get("cue") != ident]
+            for event in kept["schedule"]:
+                if event["cue"] == ident:
+                    event["cue"] = ""    # from the first, then
+        return self._change_cues(name, change)
+
+    def set_cue_list(self, name, changes):
+        def change(path, kept):
+            if not isinstance(changes, dict) or set(changes) != {"loop"} or not isinstance(changes["loop"], bool):
+                raise Problem("The list starts over after its last cue, or not.")
+            kept["loop"] = changes["loop"]
+        return self._change_cues(name, change)
+
+    EVENT_KEYS = {"time", "sun", "offset", "from", "to", "days", "action", "cue", "on"}
+
+    def add_event(self, name, fields):
+        """A time of day at which the show's cues start, or are released, by themselves."""
+        def change(path, kept):
+            if not isinstance(fields, dict) or set(fields) - self.EVENT_KEYS:
+                raise Problem("A scheduled time has a time of day, days and what happens.")
+            if len(kept["schedule"]) >= show_control.MOST_EVENTS:
+                raise Problem(f"A show can have up to {show_control.MOST_EVENTS} scheduled times.")
+            ident = show_control.next_id(kept["schedule"], "event")
+            kept["schedule"].append(dict(show_control.check_event(fields, {cue["id"] for cue in kept["cues"]}), id=ident))
+            return ident
+        return self._change_cues(name, change)
+
+    def set_event(self, name, ident, changes):
+        def change(path, kept):
+            event = self._entry(kept["schedule"], ident, "scheduled time")
+            if not isinstance(changes, dict) or not changes or set(changes) - self.EVENT_KEYS:
+                raise Problem("A scheduled time has a time of day, days and what happens.")
+            event.update(show_control.check_event(dict(event, **changes), {cue["id"] for cue in kept["cues"]}))
+        return self._change_cues(name, change)
+
+    def remove_event(self, name, ident):
+        return self._change_cues(name, lambda path, kept: kept["schedule"].remove(self._entry(kept["schedule"], ident, "scheduled time")))
+
+    def _cue_show(self):
+        """Whose cues a control surface means: the show whose cues are running, else the one being watched."""
+        run = self._cue_run
+        name = run["show"] if run and run["player"].is_alive() else self._watching()
+        if not name:
+            raise Problem("Open a show with Watch Live first, or start its cues in Openviz.", code="not_running")
+        return name
+
+    def _stop_cues(self):
+        """Ends cues at once, wherever they are."""
+        with self._cue_lock:
+            run, self._cue_run = self._cue_run, None
+            if run:
+                self._hush(run)
+                run["player"].stop()
+        self._settle_hold()
+
+    def run_cues(self, name, what, ident=None):
+        """Go, back, a cue of its own ("start" with its id) or release, for a show's cues. The first
+        of these takes the visualizer over from the console and from a recording that is playing."""
+        path = self._show_path(name)
+        if what not in ("go", "back", "start", "release"):
+            raise Problem("Cues go, go back, start at one of them, or are released.")
+        with self._cue_lock:
+            self._follow_held = True    # by hand from here on, until timecode starts anew
+            return self._run_cues(path, name, what, ident)
+
+    def _run_cues(self, path, name, what, ident):
+        run = self._cue_run
+        if run and (run["show"] != name or not run["player"].is_alive() or (run["timeline"] and what != "release")):
+            self._stop_cues()
+            run = None
+        if what == "release":
+            if run:
+                self._hush(run)
+                run["player"].ask("release")
+            return self.cue_state()
+        kept = self._cue_file(path)
+        if not kept["cues"]:
+            raise Problem("The show has no cues yet.")
+        if what == "start":
+            self._entry(kept["cues"], ident, "cue")
+        if run is None:
+            self.play_stop()
+            engine = show_control.Engine(self._rig_slots(path), kept["cues"], self._scene_levels(path, kept), kept["loop"])
+            engine.start(ident, time.monotonic()) if what == "start" else engine.go(time.monotonic())
+            self._start_player(name, engine)
+        elif what == "start":
+            run["player"].ask("start", ident)
+        elif run["player"].ask(what) is None:
+            raise Problem("That was the last cue." if what == "go" else "There is no cue before this one.")
+        return self.cue_state()
+
+    def _start_player(self, name, engine, plays_timeline=False):
+        """Has an engine play to the visualizer in the console's place, until it is released."""
+        run = {"show": name, "over": False, "timeline": plays_timeline, "sound": None}
+
+        def ended():
+            run["over"] = True    # released: the console's DMX goes through again
+            if not self._schedule_stop.is_set():
+                self._settle_hold()
+
+        def tell(view):
+            if self._watching() == name:
+                try:
+                    self.visualizer("view", str(view))
+                except Problem:
+                    pass    # it is closing
+        run["player"] = show_control.Player(engine, self._visualizer_address(), ended, tell)
+        self._cue_run = run
+        self._settle_hold()
+        run["player"].start()
+        return run
+
+    # --------------------------------------------------------------------------------- the timeline
+
+    SOUNDS_KEPT = 8    # converted sounds kept in library/sounds/, the longest unused let go first
+
+    def _sound_wav(self, source):
+        """A timeline's sound as a 16-bit WAV, converted once and kept in library/sounds/."""
+        if not os.path.isfile(source):
+            raise Problem(f"{os.path.basename(source)} is no longer there.")
+        facts = os.stat(source)
+        folder = os.path.join(self.library, "sounds")
+        kept = os.path.join(folder, hashlib.sha256(f"{source}\n{facts.st_size}\n{facts.st_mtime_ns}".encode("utf-8")).hexdigest()[:20] + ".wav")
+        with self._sound_lock:
+            if not os.path.exists(kept):
+                os.makedirs(folder, exist_ok=True)
+                making = kept[:-4] + ".part.wav"
+                made = self._sound_for_video(source, making)
+                if made != making:
+                    shutil.copyfile(made, making)    # a WAV, where the system has no converter
+                try:
+                    timeline.sound_length(making)
+                except show_control.CueError as error:
+                    os.remove(making)
+                    raise Problem(str(error)) from None
+                os.replace(making, kept)
+                others = sorted((os.path.join(folder, file) for file in os.listdir(folder) if re.fullmatch(r"[0-9a-f]{20}\.wav", file)), key=os.path.getmtime)
+                for old in others[:-self.SOUNDS_KEPT]:
+                    if old != kept:
+                        os.remove(old)
+            else:
+                os.utime(kept)
+        return kept
+
+    def _timeline_facts(self, kept):
+        """What goes with a show's timeline: how long it is, its sound's name and length, and what is wrong with the sound."""
+        said = {"length": 0.0, "set_length": kept["timeline"]["length"], "sound_name": os.path.basename(kept["timeline"]["sound"]), "sound_seconds": 0.0, "trouble": ""}
+        if kept["timeline"]["sound"]:
+            try:
+                said["sound_seconds"] = timeline.sound_length(self._sound_wav(kept["timeline"]["sound"]))
+            except (Problem, show_control.CueError) as error:
+                said["trouble"] = str(error)
+        said["length"] = timeline.length_of(kept["timeline"], kept["cues"], said["sound_seconds"])
+        return said
+
+    def timeline_peaks(self, name):
+        """How loud a timeline's sound is along its length, for drawing it."""
+        kept = self._cue_file(self._show_path(name))
+        if not kept["timeline"]["sound"]:
+            return {"peaks": [], "seconds": 0.0}
+        path = self._sound_wav(kept["timeline"]["sound"])
+        try:
+            return {"peaks": timeline.peaks(path), "seconds": timeline.sound_length(path)}
+        except show_control.CueError as error:
+            raise Problem(str(error)) from None
+
+    def set_timeline(self, name, changes):
+        """The sound ("" for none), where in it the timeline starts, and how long the timeline is (0: as long as what is on it)."""
+        def change(path, kept):
+            if not isinstance(changes, dict) or not changes or set(changes) - {"sound", "sound_start", "length", "follow", "follow_from"}:
+                raise Problem("A timeline has a sound, where the sound starts, a length, and the timecode it follows.")
+            if "follow" in changes:
+                if not isinstance(changes["follow"], bool):
+                    raise Problem("Following timecode is on or off.")
+                kept["timeline"]["follow"] = changes["follow"]
+            if "follow_from" in changes:
+                parts = timecode.parse(changes["follow_from"])
+                if not parts:
+                    raise Problem("A timecode is hours, minutes, seconds and frames, such as 01:00:00:00.")
+                kept["timeline"]["follow_from"] = ":".join(f"{part:02d}" for part in parts)
+            if "sound" in changes:
+                sound = changes["sound"]
+                if sound != "":
+                    if not isinstance(sound, str) or not os.path.isabs(sound) or not sound.lower().endswith(self.SOUND_ENDINGS):
+                        raise Problem("Choose a sound file (WAV, MP3, AAC, AIFF or FLAC).")
+                    self._sound_wav(sound)    # says what is wrong with it now, not when it is to play
+                kept["timeline"]["sound"] = sound
+            if "sound_start" in changes:
+                kept["timeline"]["sound_start"] = round(show_control._number(changes["sound_start"], -timeline.LONGEST, timeline.LONGEST, "Where the sound starts is a number of seconds."), 3)
+            if "length" in changes:
+                kept["timeline"]["length"] = round(show_control._number(changes["length"], 0, timeline.LONGEST, "A timeline is at most four hours long."), 3)
+        return self._change_cues(name, change)
+
+    def add_mark(self, name, fields):
+        """Puts a cue ({"at", "cue"}) or a stored view ({"at", "view"}) on the timeline."""
+        def change(path, kept):
+            if not isinstance(fields, dict) or set(fields) - {"at", "cue", "view"}:
+                raise Problem("A mark has a time and brings in a cue or a view.")
+            if len(kept["timeline"]["marks"]) >= timeline.MOST_MARKS:
+                raise Problem(f"A timeline can have up to {timeline.MOST_MARKS} marks.")
+            ident = show_control.next_id(kept["timeline"]["marks"], "mark")
+            kept["timeline"]["marks"].append(dict(timeline.check_mark(fields, {cue["id"] for cue in kept["cues"]}), id=ident))
+            return ident
+        return self._change_cues(name, change)
+
+    def set_mark(self, name, ident, changes):
+        def change(path, kept):
+            mark = self._entry(kept["timeline"]["marks"], ident, "mark")
+            if not isinstance(changes, dict) or not changes or set(changes) - {"at", "cue", "view"}:
+                raise Problem("A mark has a time and brings in a cue or a view.")
+            now = dict({"at": mark["at"]} if {"cue", "view"} & set(changes) else mark, **changes)
+            now = timeline.check_mark(now, {cue["id"] for cue in kept["cues"]})
+            mark.clear()
+            mark.update(now, id=ident)
+        return self._change_cues(name, change)
+
+    def remove_mark(self, name, ident):
+        return self._change_cues(name, lambda path, kept: kept["timeline"]["marks"].remove(self._entry(kept["timeline"]["marks"], ident, "mark")))
+
+    def run_timeline(self, name, what, at=None):
+        """Plays a show's timeline from `at` seconds (None: from where it stands), pauses it, goes to
+        a place on it ("seek"), or stops it: its cues are released, and the console's DMX comes through again."""
+        path = self._show_path(name)
+        if what not in ("play", "pause", "seek", "stop"):
+            raise Problem("A timeline plays, pauses, goes to a place, or stops.")
+        if at is not None:
+            try:
+                at = show_control._number(at, 0, timeline.LONGEST, "A place on the timeline is a number of seconds.")
+            except show_control.CueError as error:
+                raise Problem(str(error)) from None
+        if what == "stop":
+            return self.run_cues(name, "release")
+        with self._cue_lock:
+            self._follow_held = what != "play" or not self._followed(path) or not self._followed(path)["follow"]    # Play takes the timecode up again
+            if what == "play" and not self._follow_held and self._timecode.at(time.monotonic()) is not None:
+                self._follow_timecode(name, self._followed(path))
+                return self.cue_state()
+            run = self._cue_run
+            if run and (run["show"] != name or not run["player"].is_alive() or not run["timeline"]):
+                if what == "pause":
+                    return self.cue_state()
+                self._stop_cues()
+                run = None
+            if run is None and what != "play":
+                return self.cue_state()    # nothing plays: a place is the page's own business until it does
+            if run is None:
+                kept = self._cue_file(path)
+                facts = self._timeline_facts(kept)
+                if not any("cue" in mark for mark in kept["timeline"]["marks"]) and not facts["sound_seconds"]:
+                    raise Problem("Add a cue or a sound to the timeline first.")
+                self.play_stop()
+                tape = timeline.Timeline(self._rig_slots(path), kept["cues"], self._scene_levels(path, kept), kept["timeline"]["marks"], facts["length"])
+                tape.seek(at or 0.0, 0.0)
+                run, at = self._start_player(name, tape, plays_timeline=True), None    # it stands there already
+            player = run["player"]
+            self._hush(run)
+            if what == "pause":
+                player.ask("pause")
+            else:
+                if at is not None:
+                    player.ask("seek", at)
+                before = player.state()["timeline"]
+                if what == "play" or before["playing"]:
+                    here = before["at"] if before["at"] < before["length"] else 0.0
+                    wait = oslayer.SOUND_LEAD if self._sound_from(run, path, here, before["length"]) else 0.0    # until the sound is heard
+                    player.ask("play", here if at is not None or here != before["at"] or before["playing"] else None, wait)
+            return self.cue_state()
+
+    def _sound_from(self, run, mvr_path, at, length):
+        """Has a timeline's sound heard from a place on to the end. Whether there is one there."""
+        kept = self._cue_file(mvr_path)["timeline"]
+        if not kept["sound"] or not self._sound_allowed:
+            return False
+        playing = os.path.join(self.library, "sounds", "playing.wav")
+        command = oslayer.play_sound_command(playing)
+        try:
+            source = self._sound_wav(kept["sound"])
+            if command is None or at + kept["sound_start"] >= timeline.sound_length(source):
+                return False
+            timeline.cut(source, at + kept["sound_start"], playing, length - at)
+            run["sound"] = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True
+        except (OSError, Problem, show_control.CueError) as error:
+            print(f"The timeline's sound could not be played: {error}", flush=True)
+            return False
+
+    @staticmethod
+    def _hush(run):
+        sound, run["sound"] = run.get("sound"), None
+        if sound and sound.poll() is None:
+            sound.terminate()
+            try:
+                sound.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                sound.kill()
+
+    def export_timeline(self, name):
+        """A show's timeline as a recording among the others."""
+        path = self._show_path(name)
+        kept = self._cue_file(path)
+        length = self._timeline_facts(kept)["length"]
+        return self._as_recording(f"{name[:-4]} timeline", lambda target: timeline.export(
+            self._rig_slots(path), kept["cues"], self._scene_levels(path, kept), kept["timeline"]["marks"], length, target))
+
+    def render_timeline(self, name, rate=30):
+        """Renders a show's timeline to video, with its sound and its views."""
+        kept = self._cue_file(self._show_path(name))["timeline"]
+        made = self.export_timeline(name)
+        return self.render(name, made["name"], rate, 0, timeline.camera_keys(kept["marks"]), kept["sound"], kept["sound_start"])
+
+    def _as_recording(self, stem, make):
+        """Has `make` write a recording among the others, under a name that is free."""
+        os.makedirs(self.recordings_dir, exist_ok=True)
+        target, number = os.path.join(self.recordings_dir, stem + ".dmxrec"), 2
+        while os.path.exists(target):
+            target, number = os.path.join(self.recordings_dir, f"{stem} {number}.dmxrec"), number + 1
+        try:
+            facts = make(target)
+        except show_control.CueError as error:
+            raise Problem(str(error)) from None
+        except OSError as error:
+            raise Problem(f"The recording could not be written: {error}") from None
+        return dict(facts, name=os.path.basename(target))
+
+    def export_cues(self, name, hold=5):
+        """A show's cues, first to last, as a recording among the others, to play back or render to
+        video. A cue that waits for a Go is held `hold` seconds once it is in."""
+        path = self._show_path(name)
+        if isinstance(hold, bool) or not isinstance(hold, (int, float)) or not 0 <= hold <= 3600:
+            raise Problem("A cue is held for 0 to 3600 seconds.")
+        kept = self._cue_file(path)
+        return self._as_recording(f"{name[:-4]} cues", lambda target: show_control.export(
+            self._rig_slots(path), kept["cues"], self._scene_levels(path, kept), target, float(hold)))
+
+    def watch_schedules(self):
+        """Has shows' cues start and stop at their times for as long as Openviz is open."""
+        def watch():
+            before = time.localtime()
+            while not self._schedule_stop.wait(1.0):
+                now = time.localtime()
+                self.schedule_step(before, now)
+                before = now
+        if self._scheduled:
+            threading.Thread(target=watch, daemon=True).start()
+
+    def _place(self):
+        """Where the shows are, for the sun: (latitude, longitude), or None if not said."""
+        settings = self.settings()
+        return (settings["latitude"], settings["longitude"]) if settings["latitude"] is not None and settings["longitude"] is not None else None
+
+    def _sun_today(self):
+        """Today's sunrise and sunset as "HH:MM", or empty."""
+        place = self._place()
+        found = sun.times(time.localtime(), *place) if place else None
+        return {"place": list(place) if place else None, "sunrise": time.strftime("%H:%M", time.localtime(found[0])) if found else "", "sunset": time.strftime("%H:%M", time.localtime(found[1])) if found else ""}
+
+    def schedule_step(self, before, now):
+        """Does what shows' schedules have between two moments. What fell due while the computer
+        slept is left alone after ten minutes: a pre-show look is not wanted in the middle of the night."""
+        if time.mktime(now) - time.mktime(before) > 600:
+            before = time.localtime(time.mktime(now) - 600)
+        try:
+            shows = sorted(file[:-len(".cues.json")] + ".mvr" for file in os.listdir(self.shows_dir) if file.endswith(".cues.json"))
+        except OSError:
+            return
+        for show in shows:
+            path = os.path.join(self.shows_dir, show)
+            if not os.path.isfile(path):
+                continue
+            for event in show_control.due(self._cue_file(path)["schedule"], before, now, self._place()):
+                try:
+                    if event["action"] == "release":
+                        self.run_cues(show, "release")
+                        said = "released"
+                    else:
+                        if self._watching() != show:
+                            self.launch("show", show)
+                        if event["action"] == "play":
+                            self.run_timeline(show, "play", 0)
+                            self._schedule_said = {"show": show, "time": event["time"], "said": "timeline started", "trouble": False}
+                            continue
+                        run = self._cue_run
+                        first = event["cue"] or self._cue_file(path)["cues"][0]["id"]
+                        if run and run["show"] == show and run["player"].is_alive() and not run["timeline"] and run["player"].state()["cue"] == first:
+                            continue    # as it already is
+                        self.run_cues(show, "start", first)
+                        said = "started"
+                    self._schedule_said = {"show": show, "time": event["time"], "said": said, "trouble": False}
+                except (Problem, IndexError) as error:
+                    self._schedule_said = {"show": show, "time": event["time"], "said": str(error) if isinstance(error, Problem) else "the show has no cues", "trouble": True}
 
     # ---------------------------------------------------------------------------------- parity
 
@@ -4498,7 +6769,7 @@ def likeness(wanted, offered):
 
 # What a screen can show, and the files the visualizer can put on one: pictures through the
 # engine's image readers, films through the system's own player (H.264, HEVC and ProRes on a Mac).
-SCREEN_SOURCES = ("pattern", "picture", "film", "ndi", "pixels", "off")
+SCREEN_SOURCES = ("pattern", "picture", "film", "ndi", "citp", "pixels", "off")
 PIXEL_WIRINGS = ("rows", "snake", "columns", "snake-columns")
 MAX_SPLIT = 16    # a screen is split into at most this many sections each way
 
@@ -4537,10 +6808,19 @@ def pixel_map(text):
             "text": f"{universe}.{address} {across}x{down} {order} {wiring}"}
 
 PICTURE_ENDINGS = (".png", ".jpg", ".jpeg", ".bmp", ".tga")
+LOGO_PIXELS = 600            # a PNG logo is read at most this many pixels across (the paper draws it a few centimetres wide)
+LOGO_BYTES = 8 * 1024 * 1024    # and a JPEG one is taken as it is up to this size
 FILM_ENDINGS = (".mp4", ".mov", ".m4v") + ((".avi", ".wmv") if sys.platform == "win32" else ())
 # A screen as it is added: 16 to 9, four metres wide, its foot a metre up, three metres upstage, facing the house.
 SCREEN_DEFAULTS = {"name": "Screen", "width": 4000.0, "height": 2250.0, "x": 0.0, "y": 3000.0, "z": 1000.0, "turn": 0.0,
                    "source": "pattern", "value": "", "nits": 1000.0}
+# What a projector throws, and one as it is added: ten metres into the house and three up, throwing
+# 16 by 9 upstage at 1.5 : 1 with 10,000 lumens. Its place is its lens's, in the rig file's
+# millimetres; turned anticlockwise as seen from above (as a screen is), tilted up, and rolled about
+# the lens clockwise as seen from behind it (90 for a picture standing upright).
+PROJECTOR_SOURCES = ("pattern", "picture", "film", "ndi", "citp", "off")
+PROJECTOR_DEFAULTS = {"name": "Projector", "x": 0.0, "y": -10000.0, "z": 3000.0, "turn": 0.0, "tilt": 0.0, "roll": 0.0, "throw": 1.5, "aspect": round(16 / 9, 6),
+                      "shift_x": 0.0, "shift_y": 0.0, "lumens": 10000.0, "source": "pattern", "value": ""}
 
 # Where lengths are in feet and inches, and where paper is Letter and Tabloid rather than A4 and A3.
 INCH_REGIONS = {"US", "LR", "MM"}
@@ -4624,6 +6904,7 @@ def _same_file(a, b):
 # -------------------------------------------------------------------------------------------- HTTP
 
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+          "/stage3d.js": ("stage3d.js", "text/javascript; charset=utf-8"), "/stage.js": ("stage.js", "text/javascript; charset=utf-8"),
           "/style.css": ("style.css", "text/css; charset=utf-8"), "/icon.png": ("icon.png", "image/png")}
 
 
@@ -4633,9 +6914,20 @@ UNDOABLE = {
     "/api/types/remove": "Remove Fixture Type", "/api/types/set": "Replace Fixture Type", "/api/types/clear": "Revert Fixture Type",
     "/api/types/moves": "Fixture Type Movement", "/api/types/curve": "Dimmer Curve", "/api/types/pixels": "Pixel Order", "/api/types/share": "Replace Fixture Type", "/api/types/all": "Auto-Match Fixture Types",
     "/api/builder/build": "Build Fixture Type",
+    "/api/control/add": "Add Control", "/api/control/set": "Edit Control", "/api/control/remove": "Remove Control", "/api/control/move": "Move Control",
+    "/api/rule/add": "Add Rule", "/api/rule/set": "Edit Rule", "/api/rule/remove": "Remove Rule",
     "/api/screen/stream": "Rename NDI Stream", "/api/group/add": "Add Group", "/api/group/set": "Change Group", "/api/group/remove": "Remove Group",
+    "/api/focus/add": "Add Focus Point", "/api/focus/set": "Edit Focus Point", "/api/focus/remove": "Remove Focus Point",
+    "/api/citp/patch": "Apply Console Patch",
+    "/api/presentation/set": "Presentation Settings",
+    "/api/stage/move": "Move", "/api/stage/copy": "Duplicate", "/api/stage/object": "Edit Scenery",
     "/api/piece/add": "Add Set Piece", "/api/piece/set": "Edit Set Piece", "/api/piece/remove": "Remove Set Piece",
     "/api/screen/set": "Edit Screen", "/api/screen/add": "Add Screen", "/api/screen/remove": "Remove Screen",
+    "/api/projector/add": "Add Projector", "/api/projector/set": "Edit Projector", "/api/projector/remove": "Remove Projector",
+    "/api/scene/add": "Add Scene", "/api/scene/set": "Edit Scene", "/api/scene/remove": "Remove Scene",
+    "/api/cue/add": "Add Cue", "/api/cue/set": "Edit Cue", "/api/cue/remove": "Remove Cue", "/api/cues/set": "Edit Cue List",
+    "/api/timeline/set": "Edit Timeline", "/api/mark/add": "Add Mark", "/api/mark/set": "Edit Mark", "/api/mark/remove": "Remove Mark",
+    "/api/schedule/add": "Add Scheduled Time", "/api/schedule/set": "Edit Scheduled Time", "/api/schedule/remove": "Remove Scheduled Time",
     "/api/screen/split": "Split Screen", "/api/screen/section": "Edit Screen Section", "/api/screen/wall": "Convert LED Wall to Screen",
     "/api/show/hidden": "Layer Visibility", "/api/paper/set": "Paperwork Settings",
 }
@@ -4645,6 +6937,8 @@ def undo_label(path, body):
     """What a request is called in the show's history, or None if it changes no show."""
     if path == "/api/show/remove":
         return "Restore Fixtures" if body.get("restore") else "Remove Fixtures"
+    if path == "/api/stage/remove":
+        return "Restore from MVR" if body.get("restore") else "Remove from Stage"
     if path == "/api/types/remove":
         return "Restore Fixture Type" if body.get("restore") else "Remove Fixture Type"
     if path == "/api/piece/remove":
@@ -4656,9 +6950,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "OpenvizLauncher"
 
+    # What the page asks over and over while it is open. Logged, an Openviz left open for two weeks
+    # had written 47 MB of these lines (2026-11-10): they are left out unless they fail.
+    ROUTINE = ("/api/run", "/api/control/state", "/api/remote", "/api/cues/state", "/api/xchange", "/api/here", "/api/dmx/monitor", "/api/setup", "/api/psn", "/api/osc", "/api/recordings", "/api/citp", "/api/midi")
+
+    def log_request(self, code="-", size="-"):
+        status = getattr(code, "value", code)
+        if isinstance(status, int) and status < 400 and self.command == "GET" and urllib.parse.urlsplit(self.path).path in self.ROUTINE:
+            return
+        if isinstance(status, int) and status < 400 and self.command == "POST" and urllib.parse.urlsplit(self.path).path == "/api/show/mark":
+            return    # every click in a patch list while its show is watched
+        super().log_request(code, size)
+
     def log_message(self, *args):
         if self.server.verbose:
             super().log_message(*args)
+
+    def _length(self):
+        """The request body's length as the header gives it; anything that is not a count is none."""
+        try:
+            return max(int(self.headers.get("Content-Length") or 0), 0)
+        except ValueError:
+            return 0
 
     def _send(self, status, body, content_type="application/json"):
         if not isinstance(body, bytes):
@@ -4666,7 +6979,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # A request whose body was not read (refused before it was, or never needed) leaves that body on
         # the connection, where it would be taken for the start of the next request (2026-11-02: a page
         # left with an old token after a restart got "Bad request" for its reload). Such a connection ends here.
-        unread = int(self.headers.get("Content-Length") or 0) > 0 and not getattr(self, "_body_read", False)
+        unread = self._length() > 0 and not getattr(self, "_body_read", False)
         if unread:
             self.close_connection = True
         self.send_response(status)
@@ -4696,7 +7009,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return hmac.compare_digest(self.headers.get("X-Launcher-Token", ""), self.server.token)
 
     def _json_body(self):
-        length = int(self.headers.get("Content-Length") or 0)
+        length = self._length()
         if length > 1 << 20:
             raise Problem("That request is too large.")
         self._body_read = True
@@ -4709,7 +7022,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return body
 
     def _upload(self, launcher, name):
-        length = int(self.headers.get("Content-Length") or 0)
+        length = self._length()
         if length <= 0:
             raise Problem("The file is empty.")
         if length > MAX_UPLOAD:
@@ -4749,13 +7062,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return launcher.run_state()
             if path == "/api/dmx/monitor":
                 watched = query.get("universe", [""])[0]
-                return launcher.dmx_monitor(int(watched) if watched.isdigit() else None)
+                traced = [int(part) for part in query.get("slots", [""])[0].split(",") if part.strip().isdigit()][:8]
+                return launcher.dmx_monitor(int(watched) if watched.isdigit() else None, traced)
             if path == "/api/recordings":
                 return {"recordings": launcher.recordings(), "state": launcher.record_state(), "videos": launcher.videos(), "shows": launcher.show_names()}
             if path == "/api/show/screens":
                 return launcher.screens(query.get("name", [""])[0])
+            if path == "/api/show/projectors":
+                return launcher.projectors(query.get("name", [""])[0])
+            if path == "/api/show/cues":
+                return launcher.cues(query.get("name", [""])[0])
+            if path == "/api/cues/state":
+                return dict(launcher.cue_state(), timecode=launcher.midi_state()["timecode"])
+            if path == "/api/midi":
+                return launcher.midi_state()
+            if path == "/api/timeline/peaks":
+                return launcher.timeline_peaks(query.get("name", [""])[0])
             if path == "/api/osc":
                 return launcher.osc_state()
+            if path == "/api/citp":
+                return launcher.citp_state()
             if path == "/api/screen/preview":
                 section = query.get("section", [""])[0]
                 return launcher.screen_preview(query.get("name", [""])[0], query.get("id", [""])[0], int(section) if section.isdigit() else None)
@@ -4767,6 +7093,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return launcher.preview_paper(query.get("name", [""])[0], query.get("what", [""])[0], query.get("paper", [""])[0], query.get("units", [""])[0])
             if path == "/api/show/groups":
                 return launcher.groups(query.get("name", [""])[0])
+            if path == "/api/presentation":
+                return launcher.presentation(query.get("name", [""])[0])
+            if path == "/api/stage/light":
+                return launcher.stage_light(query.get("name", [""])[0], query.get("look", [""])[0])
+            if path == "/api/stage":
+                return launcher.stage(query.get("name", [""])[0])
             if path == "/api/show/pieces":
                 return launcher.pieces(query.get("name", [""])[0])
             if path == "/api/show/types":
@@ -4777,6 +7109,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return launcher.builder(query.get("name", [""])[0], query.get("type", [""])[0], query.get("file", [""])[0])
             if path == "/api/types/find":
                 return launcher.share_for_type(query.get("name", [""])[0], query.get("type", [""])[0])
+            if path == "/api/show/control":
+                return launcher.control(query.get("name", [""])[0])
+            if path == "/api/control/state":
+                name = query.get("name", [""])[0]
+                return dict(launcher.control_state(name), log=list(launcher._logic_log)[-12:][::-1])
+            if path == "/api/remote":
+                return launcher.remote_state()
             if path == "/api/ndi":
                 return launcher.ndi_sources()
             if path == "/api/xchange":
@@ -4824,6 +7163,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return launcher.record_stop()
         if path == "/api/recording/trim":
             return launcher.trim_recording(body.get("name"), body.get("start"), body.get("end"))
+        if path == "/api/recording/combine":
+            return launcher.combine_recordings(body.get("name"), body.get("with"), body.get("offset", 0))
         if path == "/api/play/start":
             return launcher.play_start(body.get("name"), bool(body.get("loop", True)))
         if path == "/api/play/stop":
@@ -4881,6 +7222,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return launcher.update_fixture(body.get("file"))
         if path == "/api/builder/template":
             return launcher.builder_template(body.get("template"), body.get("spec"), body.get("keep_modes"))
+        if path in ("/api/control/add", "/api/rule/add"):
+            return (launcher.add_control if path == "/api/control/add" else launcher.add_rule)(body.get("name"), body.get("control" if path == "/api/control/add" else "rule"))
+        if path in ("/api/control/set", "/api/rule/set"):
+            return launcher.set_control(body.get("name"), "controls" if path == "/api/control/set" else "rules", body.get("id"), body.get("changes"))
+        if path in ("/api/control/remove", "/api/rule/remove"):
+            return launcher.remove_control(body.get("name"), "controls" if path == "/api/control/remove" else "rules", body.get("id"))
+        if path == "/api/control/move":
+            return launcher.move_control(body.get("name"), body.get("id"), body.get("by"))
+        if path == "/api/control/press":
+            return launcher.press(body.get("name"), body.get("id"), body.get("level"))
+        if path == "/api/rule/learn":
+            return {"learned": launcher.learn_midi(body["kind"]) if body.get("kind") in control.MIDI else launcher.learn_slot()}
+        if path == "/api/remote":
+            launcher.update_settings({key: body[key] for key in ("remote", "remote_port") if key in body})
+            return launcher.remote_apply(new_code=body.get("new_code") is True)
+        if path == "/api/builder/laser":
+            return launcher.add_show_laser(body.get("watts"), body.get("scan"))
         if path == "/api/builder/build":
             return launcher.build_fixture(body.get("spec"), body.get("name") or "", body.get("type") or "")
         if path == "/api/types/set":
@@ -4894,9 +7252,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/api/types/moves":
             return launcher.set_type_moves(body.get("name"), body.get("type"), body.get("invert_pan", False), body.get("invert_tilt", False),
                                            body.get("pan_offset", 0.0), body.get("tilt_offset", 0.0))
+        if path == "/api/midi":
+            launcher.update_settings({key: body[key] for key in ("midi", "midi_input") if key in body})
+            return launcher.midi_apply()
         if path == "/api/osc":
-            launcher.update_settings({key: body[key] for key in ("osc", "osc_port") if key in body})
+            launcher.update_settings({key: body[key] for key in ("osc", "osc_port", "osc_feedback") if key in body})
             return launcher.osc_apply()
+        if path == "/api/citp":
+            launcher.update_settings({key: body[key] for key in ("citp", "citp_name") if key in body})
+            return launcher.citp_apply()
+        if path == "/api/show/mark":
+            return launcher.mark_fixtures(body.get("name"), body.get("uuids"))
+        if path == "/api/citp/patch":
+            return launcher.citp_take_patch(body.get("name"))
+        if path == "/api/citp/select":
+            return launcher.citp_select(body.get("name"), body.get("uuids"))
         if path == "/api/psn":
             launcher.update_settings({key: body[key] for key in ("psn", "psn_group", "psn_port") if key in body})
             return launcher.psn_state()
@@ -4912,6 +7282,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return launcher.set_group(body.get("name"), body.get("id"), body.get("changes"))
         if path == "/api/group/remove":
             return launcher.remove_group(body.get("name"), body.get("id"))
+        if path == "/api/focus/add":
+            return launcher.add_focus_point(body.get("name"), body.get("point"), body.get("place"))
+        if path == "/api/focus/set":
+            return launcher.set_focus_point(body.get("name"), body.get("id"), body.get("changes"))
+        if path == "/api/focus/remove":
+            return launcher.remove_focus_point(body.get("name"), body.get("id"))
+        if path == "/api/presentation/set":
+            return launcher.set_presentation(body.get("name"), body.get("changes"))
+        if path == "/api/presentation/export":
+            return launcher.export_presentation(body.get("name"))
+        if path == "/api/presentation/render":
+            return launcher.render_presentation(body.get("name"))
+        if path == "/api/stage/program":
+            return launcher.stage_program(body.get("name"), body.get("levels"), body.get("asked"), body.get("start"), bool(body.get("bare")))
+        if path == "/api/stage/shapes":
+            return launcher.stage_shapes(body.get("name"), body.get("keys"))
+        if path == "/api/stage/move":
+            return launcher.stage_move(body.get("name"), body.get("moves"))
+        if path == "/api/stage/remove":
+            return launcher.stage_remove(body.get("name"), body.get("items"), bool(body.get("restore")))
+        if path == "/api/stage/copy":
+            return launcher.stage_copy(body.get("name"), body.get("items"), body.get("by"), bool(body.get("mirror")))
+        if path == "/api/stage/object":
+            return launcher.stage_object(body.get("name"), body.get("ids"), body.get("changes"))
         if path == "/api/piece/add":
             return launcher.add_piece(body.get("name"), body.get("kind"), body.get("changes"))
         if path == "/api/piece/set":
@@ -4940,8 +7334,54 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return launcher.add_screen(body.get("name"), body.get("screen"))
         if path == "/api/screen/remove":
             return launcher.remove_screen(body.get("name"), body.get("id"))
+        if path == "/api/scene/add":
+            return launcher.add_scene(body.get("name"), body.get("scene"))
+        if path == "/api/scene/set":
+            return launcher.set_scene(body.get("name"), body.get("id"), body.get("changes"))
+        if path == "/api/scene/remove":
+            return launcher.remove_scene(body.get("name"), body.get("id"))
+        if path == "/api/cue/add":
+            return launcher.add_cue(body.get("name"), body.get("cue"))
+        if path == "/api/cue/set":
+            return launcher.set_cue(body.get("name"), body.get("id"), body.get("changes"))
+        if path == "/api/cue/remove":
+            return launcher.remove_cue(body.get("name"), body.get("id"))
+        if path == "/api/cues/set":
+            return launcher.set_cue_list(body.get("name"), body.get("changes"))
+        if path == "/api/cues/run":
+            return launcher.run_cues(body.get("name"), body.get("what"), body.get("cue"))
+        if path == "/api/cues/export":
+            return launcher.export_cues(body.get("name"), body.get("hold", 5))
+        if path == "/api/timeline/set":
+            return launcher.set_timeline(body.get("name"), body.get("changes"))
+        if path == "/api/timeline/run":
+            return launcher.run_timeline(body.get("name"), body.get("what"), body.get("at"))
+        if path == "/api/timeline/export":
+            return launcher.export_timeline(body.get("name"))
+        if path == "/api/timeline/render":
+            return launcher.render_timeline(body.get("name"), body.get("rate", 30))
+        if path == "/api/mark/add":
+            return launcher.add_mark(body.get("name"), body.get("mark"))
+        if path == "/api/mark/set":
+            return launcher.set_mark(body.get("name"), body.get("id"), body.get("changes"))
+        if path == "/api/mark/remove":
+            return launcher.remove_mark(body.get("name"), body.get("id"))
+        if path == "/api/schedule/add":
+            return launcher.add_event(body.get("name"), body.get("event"))
+        if path == "/api/schedule/set":
+            return launcher.set_event(body.get("name"), body.get("id"), body.get("changes"))
+        if path == "/api/schedule/remove":
+            return launcher.remove_event(body.get("name"), body.get("id"))
+        if path == "/api/projector/add":
+            return launcher.add_projector(body.get("name"), body.get("projector"))
+        if path == "/api/projector/set":
+            return launcher.set_projector(body.get("name"), body.get("id"), body.get("changes"))
+        if path == "/api/projector/remove":
+            return launcher.remove_projector(body.get("name"), body.get("id"))
         if path == "/api/sound/choose":
             return launcher.choose_file("sound")
+        if path == "/api/logo/choose":
+            return launcher.choose_file("logo")
         if path == "/api/screen/choose":
             return launcher.choose_file(body.get("kind"))
         if path == "/api/model/choose":
@@ -4991,7 +7431,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except Problem as problem:
             self._send(problem.status, {"error": str(problem), "code": problem.code})
         except Exception as error:    # a bug: say so on the page instead of dropping the connection
-            self._send(500, {"error": f"the launcher hit a bug: {type(error).__name__}: {error}", "code": "bug"})
+            # And keep where it happened: the app's log (stderr) is all there is to find it by afterwards.
+            print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {method} {parts.path} hit a bug:\n{traceback.format_exc()}", file=sys.stderr, flush=True)
+            self._send(500, {"error": f"Openviz hit a bug: {type(error).__name__}: {error}", "code": "bug"})
 
     def do_GET(self):
         self._handle("GET")
@@ -5105,6 +7547,7 @@ def main(argv=None):
     p.add_argument("--share-url", default=gdtf_share.DEFAULT_URL, help=argparse.SUPPRESS)    # for the tests
     p.add_argument("--verbose", action="store_true", help="log every request")
     p.add_argument("--no-relay", action="store_true", help="do not receive DMX here: Unreal listens itself (no live monitor)")
+    p.add_argument("--no-sound", action="store_true", help="play timelines without their sound (for checks)")
     p.add_argument("--window", action="store_true", help="show the page in a window of its own and quit when it is closed (Windows: an Edge app window)")
     args = p.parse_args(argv)
     if sys.stdout is None or sys.stderr is None:
@@ -5121,12 +7564,17 @@ def main(argv=None):
             _open_window(url, args.library)
             return 0
 
-    launcher = Launcher(args.library, share_url=args.share_url, relay=not args.no_relay, xchange=True, osc_allowed=True, build_when_stale=True)
+    launcher = Launcher(args.library, share_url=args.share_url, relay=not args.no_relay, xchange=True, osc_allowed=True, build_when_stale=True, citp_allowed=True, scheduled=True, sound_allowed=not args.no_sound, rules_allowed=True, remote_allowed=True, midi_allowed=True)
     try:
         launcher.xchange_apply()    # if it was on when Openviz was last open
     except Problem as error:
         print(f"MVR-xchange: {error}", file=sys.stderr)
     launcher.osc_apply()    # likewise
+    launcher.midi_apply()
+    launcher.watch_schedules()
+    launcher.citp_apply()
+    launcher.start_rules()
+    launcher.remote_apply()
     try:
         server = Server(launcher, args.port, args.token, args.verbose)
     except OSError as error:

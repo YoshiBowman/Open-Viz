@@ -1,4 +1,6 @@
 #include "LvScreenActor.h"
+#include "LvModelMesh.h"
+#include "vizcore/screens.h"
 
 #include "Components/SceneComponent.h"
 #include "Components/StaticMeshComponent.h"
@@ -36,14 +38,14 @@ struct ALvScreenActor::FPixels
 
 ALvScreenActor::ALvScreenActor()
 {
-	// Only a screen lit pixel by pixel has something to do each frame.
+	// Only a screen lit pixel by pixel, or showing a media server's stream, has something to do each frame.
 	PrimaryActorTick.bCanEverTick = true;
 	PrimaryActorTick.bStartWithTickEnabled = false;
 	RootComponent = CreateDefaultSubobject<USceneComponent>(TEXT("Root"));
 	RootComponent->SetMobility(EComponentMobility::Movable);
 }
 
-void ALvScreenActor::Build(double WidthCm, double HeightCm, bool bStopsBeams)
+void ALvScreenActor::Build(double WidthCm, double HeightCm, bool bStopsBeams, double Curve)
 {
 	Size = FVector2D(WidthCm, HeightCm);
 	bStops = bStopsBeams;
@@ -62,7 +64,19 @@ void ALvScreenActor::Build(double WidthCm, double HeightCm, bool bStopsBeams)
 	Surface->SetupAttachment(RootComponent);
 	// The engine's plane is a metre square, lying in its own X and Y. A hair out from the screen's
 	// face, so that the cabinet the rig file draws does not show through.
-	Surface->SetRelativeScale3D(FVector(WidthCm / 100.0, HeightCm / 100.0, 1.0));
+	if (FMath::Abs(Curve) >= 0.01)
+	{
+		// A curved wall: a surface of its own, as large as it is. The core gives it with y up the
+		// picture; this actor's Y runs down it, and meshes are mirrored in Y on their way in.
+		if (UStaticMesh* Bent = LvBuildStaticMesh(viz::curved_face(WidthCm / 100.0, HeightCm / 100.0, Curve), this, Base, bStopsBeams))
+		{
+			Surface->SetStaticMesh(Bent);
+		}
+	}
+	else
+	{
+		Surface->SetRelativeScale3D(FVector(WidthCm / 100.0, HeightCm / 100.0, 1.0));
+	}
 	Surface->SetRelativeLocation(FVector(0.0, 0.0, 0.3));
 	Surface->RegisterComponent();
 	AddInstanceComponent(Surface);
@@ -157,11 +171,11 @@ void ALvScreenActor::GiveFeedBack()
 
 void ALvScreenActor::Show(const FString& Kind, const FString& Value, float InNits)
 {
-	if (Kind == Source && Value == SourceValue && Trouble.IsEmpty() && Picture && Material && Kind != TEXT("off"))
+	if (Kind == Source && Value == SourceValue && Trouble.IsEmpty() && (Picture || Kind == TEXT("citp")) && Material && Kind != TEXT("off"))
 	{
 		// The same picture, perhaps brighter or dimmer: a film is not started again for that.
 		Nits = FMath::Clamp(InNits, 0.0f, 20000.0f);
-		Material->SetScalarParameterValue(TEXT("Nits"), Nits);
+		Material->SetScalarParameterValue(TEXT("Nits"), Picture ? Nits : 0.0f);
 		return;
 	}
 	Source = Kind;
@@ -219,6 +233,21 @@ void ALvScreenActor::Show(const FString& Kind, const FString& Value, float InNit
 		}
 		Trouble = Kind == TEXT("ndi") ? FString::Printf(TEXT("the NDI stream %s cannot be opened"), *Value)
 			: FString::Printf(TEXT("the film %s cannot be opened"), *FPaths::GetCleanFilename(Value));
+	}
+	else if (Kind == TEXT("citp"))
+	{
+		// A media server's stream, its pictures passed on by Openviz: dark until one comes (Tick).
+		ULvScreenFeeds* Feeds = GetWorld() ? GetWorld()->GetSubsystem<ULvScreenFeeds>() : nullptr;
+		if (Feeds && Feeds->TakeStream(Value))
+		{
+			HeldKind = Kind;
+			HeldValue = Value;
+			UTexture2D* Now = Feeds->StreamPicture(Value);    // another screen may show it already
+			SetPicture(Now, Now ? Nits : 0.0f);
+			SetActorTickEnabled(true);
+			return;
+		}
+		Trouble = FString::Printf(TEXT("the media server stream %s cannot be received"), *Value);
 	}
 	else if (Kind == TEXT("pixels"))
 	{
@@ -286,6 +315,16 @@ FIntPoint ALvScreenActor::GetPixelCount() const
 void ALvScreenActor::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
+	if (Source == TEXT("citp"))
+	{
+		const ULvScreenFeeds* Feeds = GetWorld() ? GetWorld()->GetSubsystem<ULvScreenFeeds>() : nullptr;
+		UTexture2D* Now = Feeds ? Feeds->StreamPicture(SourceValue) : nullptr;
+		if (Now != Picture)
+		{
+			SetPicture(Now, Nits);
+		}
+		return;
+	}
 	if (!Pixels || !PixelTexture)
 	{
 		return;
@@ -316,6 +355,10 @@ void ALvScreenActor::Tick(float DeltaSeconds)
 
 bool ALvScreenActor::IsSettled() const
 {
+	if (Source == TEXT("citp") && Trouble.IsEmpty())
+	{
+		return Picture != nullptr;
+	}
 	if (!Trouble.IsEmpty() || !Player || (Source != TEXT("film") && Source != TEXT("ndi")))
 	{
 		return true;
@@ -363,6 +406,11 @@ FString ALvScreenActor::Describe() const
 		const FString Heard = Pixels->Arriving == 0 ? TEXT("nothing is arriving there yet")
 			: Pixels->Arriving == Universes ? TEXT("DMX is arriving") : FString::Printf(TEXT("DMX is arriving on %d of them"), Pixels->Arriving);
 		return FString::Printf(TEXT("lit pixel by pixel, %d x %d, from %s: %s"), Map.across, Map.down, *Patched, *Heard);
+	}
+	if (Source == TEXT("citp"))
+	{
+		return Picture ? FString::Printf(TEXT("playing the media server stream %s, %d x %d"), *SourceValue, FMath::RoundToInt32(Picture->GetSurfaceWidth()), FMath::RoundToInt32(Picture->GetSurfaceHeight()))
+			: FString::Printf(TEXT("waiting for the media server stream %s: nothing is arriving yet"), *SourceValue);
 	}
 	const FString What = Source == TEXT("ndi") ? FString::Printf(TEXT("the NDI stream %s"), *SourceValue) : FPaths::GetCleanFilename(SourceValue);
 	if (!Player)

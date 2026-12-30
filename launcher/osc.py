@@ -1,5 +1,5 @@
-"""OSC coming in: Open Sound Control 1.0 messages and bundles over UDP, as a console, a control
-surface or a show controller sends them. Only reading: Openviz sends no OSC.
+"""OSC: Open Sound Control 1.0 messages and bundles over UDP, as a console, a control surface or a
+show controller sends them (`Listener`), and what Openviz is set to sent back to one (`Feedback`).
 
 grandMA3 sends what a macro tells it to, for example
     SendOSC 1 "/openviz/view,i,3"
@@ -108,6 +108,73 @@ def bundle(*contents):
     return out
 
 
+class Feedback:
+    """Tells a console or a control surface what Openviz is set to, so that its faders and buttons
+    follow: every `interval` seconds `values()` is asked for {address: value} and what changed is
+    sent to `target` (host, port) as OSC messages in one bundle; everything is sent again every
+    `refresh` seconds, for a surface that has only just started listening."""
+
+    def __init__(self, target, values, interval=0.5, refresh=10.0):
+        self.target = target
+        self.values = values
+        self.interval = interval
+        self.refresh = refresh
+        self.sent = 0
+        self.trouble = ""
+        self._last = {}
+        self._last_all = 0.0
+        self._socket = None
+        self._thread = None
+        self._stop = threading.Event()
+
+    def start(self):
+        self._socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._socket.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="osc-feedback", daemon=True)
+        self._thread.start()
+
+    def step(self, now):
+        """Sends what changed since the last step (or everything, when due). Returns how many messages went."""
+        try:
+            values = self.values()
+        except Exception:    # noqa: BLE001 - whatever went wrong there, the next step tries again
+            return 0
+        everything = now - self._last_all >= self.refresh
+        changed = {address: value for address, value in values.items() if everything or self._last.get(address, object()) != value}
+        if not changed:
+            return 0
+        try:
+            self._socket.sendto(bundle(*(message(address, value) for address, value in sorted(changed.items()))), self.target)
+            self.trouble = ""
+        except OSError as error:
+            self.trouble = f"Feedback cannot be sent to {self.target[0]}:{self.target[1]}: {error.strerror or error}"
+            return 0
+        self._last.update(changed)
+        if everything:
+            self._last_all = now
+        self.sent += len(changed)
+        return len(changed)
+
+    def _run(self):
+        while not self._stop.is_set():
+            self.step(time.monotonic())
+            self._stop.wait(self.interval)
+
+    def stop(self):
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=2)
+        if self._socket:
+            self._socket.close()
+        self._socket = None
+        self._thread = None
+
+    @property
+    def running(self):
+        return self._thread is not None and self._thread.is_alive()
+
+
 class Listener:
     """Listens for OSC on a UDP port, on every address of this computer, and hands each message to
     `handle(address, arguments, sender)` on its own thread."""
@@ -162,6 +229,3 @@ class Listener:
     def running(self):
         return self._thread is not None and self._thread.is_alive()
 
-
-def _now():
-    return time.time()

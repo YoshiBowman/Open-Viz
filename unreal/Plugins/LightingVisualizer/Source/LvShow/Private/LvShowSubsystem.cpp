@@ -22,10 +22,13 @@
 #include "LvDmxSubsystem.h"
 #include "LvFixtureActor.h"
 #include "LvFixtureLibrary.h"
+#include "LvLasers.h"
+#include "LvMirrors.h"
 #include "Dom/JsonObject.h"
 #include "LvRig.h"
 #include "LvSceneryActor.h"
 #include "LvScreenActor.h"
+#include "LvProjectorActor.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "LvStage.h"
@@ -43,6 +46,7 @@
 #include "Sockets.h"
 #include "SocketSubsystem.h"
 #include "LvVideo.h"
+#include "DrawDebugHelpers.h"
 #include "HAL/FileManager.h"
 #include "Misc/App.h"
 #include "Misc/CommandLine.h"
@@ -97,6 +101,14 @@ namespace
 			(*Object)->TryGetNumberField(TEXT("width"), Setting.Width);
 			(*Object)->TryGetNumberField(TEXT("depth"), Setting.Depth);
 			(*Object)->TryGetNumberField(TEXT("height"), Setting.Height);
+			Setting.Fullness = Usual.fullness;
+			(*Object)->TryGetNumberField(TEXT("fullness"), Setting.Fullness);
+			(*Object)->TryGetBoolField(TEXT("legs"), Setting.bLegs);
+			(*Object)->TryGetStringField(TEXT("finish"), Setting.Finish);
+			Setting.Tilt = Usual.tilt;
+			Setting.Spin = Usual.spin;
+			(*Object)->TryGetNumberField(TEXT("tilt"), Setting.Tilt);
+			(*Object)->TryGetNumberField(TEXT("spin"), Setting.Spin);
 			const TArray<TSharedPtr<FJsonValue>>* Colour = nullptr;
 			if ((*Object)->TryGetArrayField(TEXT("colour"), Colour) && Colour->Num() == 3)
 			{
@@ -197,12 +209,15 @@ void ULvShowSubsystem::Start(UWorld& InWorld)
 	LvStage::Build(InWorld, ExposureNow);
 	FParse::Value(CommandLine, TEXT("LvFloor="), FloorRoughness);
 	FParse::Value(CommandLine, TEXT("LvFloorShade="), FloorShade);
+	FParse::Value(CommandLine, TEXT("LvWet="), Wet);
+	FParse::Bool(CommandLine, TEXT("LvRain="), bRain);
 	FParse::Value(CommandLine, TEXT("LvBloom="), BloomNow);
 	bMotionBlur = IntOption(TEXT("LvMotionBlur="), 1) != 0;
 	FloorRoughness = FMath::Clamp(FloorRoughness, 0.0f, 1.0f);
 	FloorShade = FMath::Clamp(FloorShade, 0.0f, 1.0f);
 	BloomNow = FMath::Clamp(BloomNow, 0.0f, 4.0f);
 	LvStage::SetFloor(InWorld, FloorShade, FloorRoughness);
+	LvStage::SetWeather(InWorld, Wet, bRain);
 	LvStage::SetLook(InWorld, BloomNow, bMotionBlur);
 	// Openviz's picture settings, for what is changed there while the show is open. What they
 	// say when the show starts is what the command line says: only later changes count.
@@ -210,6 +225,7 @@ void ULvShowSubsystem::Start(UWorld& InWorld)
 	PictureStamp = PictureFile.IsEmpty() ? FDateTime::MinValue() : IFileManager::Get().GetTimeStamp(*PictureFile);
 	// And its word to this window while it is open: what is in the file now was said to an earlier one.
 	FParse::Value(CommandLine, TEXT("LvCommands="), CommandsFile, false);
+	FParse::Value(CommandLine, TEXT("LvSelection="), SelectionFile, false);
 	CommandsStamp = CommandsFile.IsEmpty() ? FDateTime::MinValue() : IFileManager::Get().GetTimeStamp(*CommandsFile);
 
 	float Haze = 0.06f;
@@ -265,6 +281,7 @@ void ULvShowSubsystem::Start(UWorld& InWorld)
 	bConeBeams = bCones;
 	// What stands in a beam cuts the part of it behind: on unless switched off.
 	bBeamShadowsOn = IntOption(TEXT("LvBeamShadows="), 1) != 0;
+	bFloorBeams = IntOption(TEXT("LvFloorBeams="), 1) != 0;
 	// Haze hangs in drifts that wander through the room: how much the beams show of that.
 	HazeDriftSetting = 0.4f;
 	FParse::Value(CommandLine, TEXT("LvHazeDrift="), HazeDriftSetting);
@@ -454,7 +471,7 @@ void ULvShowSubsystem::Start(UWorld& InWorld)
 
 		// From here on, whatever differs from this is a change to save.
 		int32 Edited = 0;
-		LastSavedEdits = LvRig::DescribeEdits(LiveFixtures(), RemovedUuids, Edited);
+		LastSavedEdits = LvRig::DescribeEdits(LiveFixtures(), RemovedUuids, Edited, ObjectEdits, LiveScenery());
 		UE_LOG(LogLvShow, Display, TEXT("LvShow: ready to edit: move fixtures in the viewport, set universe, address and mode in Details; changes save themselves"));
 #if WITH_EDITOR
 		// A fixture deleted in the editor is taken out of the show. Heard from the editor itself,
@@ -506,6 +523,67 @@ void ULvShowSubsystem::SpawnAmbient(UWorld& World, float Level)
 	}
 }
 
+TArray<ALvSceneryActor*> ULvShowSubsystem::LiveScenery() const
+{
+	TArray<ALvSceneryActor*> Live;
+	for (const TWeakObjectPtr<ALvSceneryActor>& Piece : Pieces)
+	{
+		if (Piece.IsValid())
+		{
+			Live.Add(Piece.Get());
+		}
+	}
+	return Live;
+}
+
+void ULvShowSubsystem::FollowScenery(UWorld& World)
+{
+	// The rig file's own truss, decks and screens, changed in Openviz's Stage editor.
+	if (IntOption(TEXT("LvScenery="), 1) == 0)
+	{
+		return;
+	}
+	TArray<ALvSceneryActor*> Standing = LiveScenery();
+	FLvSceneryReport Report;
+	int32 Changed = 0;
+	bReconciling = true;
+	const bool bRead = LvRig::ReconcileScenery(World, ShowPath, Standing, Report, Changed);
+	bReconciling = false;
+	if (!bRead)
+	{
+		return;
+	}
+	Pieces.Reset();
+	for (ALvSceneryActor* Piece : Standing)
+	{
+		Pieces.Add(Piece);
+		if (IsHiddenByChoice(Piece->Layer, Piece->Class))
+		{
+			HideByLayerAndClass(*Piece);
+		}
+	}
+	// A video screen's picture lies on its model: the screens are set up again where the file has any of its own.
+	const bool bRigScreens = Screens.ContainsByPredicate([](const TWeakObjectPtr<ALvScreenActor>& Screen) { return Screen.IsValid() && !Screen->Layer.IsEmpty(); });
+	if (bRigScreens || Standing.ContainsByPredicate([](const ALvSceneryActor* Piece) { return Piece->Kind == TEXT("VideoScreen"); }))
+	{
+		for (const TWeakObjectPtr<ALvScreenActor>& Screen : Screens)
+		{
+			if (Screen.IsValid())
+			{
+				Screen->Destroy();
+			}
+		}
+		Screens.Reset();
+		ScreensSaid.Reset();
+		SpawnScreens(World, ShowPath);
+	}
+	if (Meter.IsValid() && Meter->IsOn())
+	{
+		SetMeter(TEXT("on"));    // the surfaces have changed
+	}
+	UE_LOG(LogLvShow, Display, TEXT("LvShow: scenery changed in Openviz: %d piece%s of the rig file"), Changed, Changed == 1 ? TEXT("") : TEXT("s"));
+}
+
 TArray<ALvFixtureActor*> ULvShowSubsystem::LiveFixtures() const
 {
 	TArray<ALvFixtureActor*> Live;
@@ -537,7 +615,7 @@ void ULvShowSubsystem::SaveEdits()
 		}
 	}
 	int32 Edited = 0;
-	const FString Text = LvRig::DescribeEdits(LiveFixtures(), RemovedUuids, Edited);
+	const FString Text = LvRig::DescribeEdits(LiveFixtures(), RemovedUuids, Edited, ObjectEdits, LiveScenery());
 	if (Text == LastSavedEdits)
 	{
 		return;
@@ -578,6 +656,22 @@ void ULvShowSubsystem::OnActorDeleted(AActor* Actor)
 {
 	const ALvFixtureActor* Fixture = Cast<ALvFixtureActor>(Actor);
 	UWorld* World = GetWorld();
+	if (const ALvSceneryActor* Piece = Cast<ALvSceneryActor>(Actor))
+	{
+		// Something of the rig file's scenery: out of the show, and to be put back in Openviz.
+		if (bEditing && !bReconciling && World && !World->bIsTearingDown && !IsEngineExitRequested() && Piece->GetWorld() == World && !Piece->SourceUuid.IsEmpty() && Pieces.Contains(Piece))
+		{
+			FLvObjectEdit* Known = ObjectEdits.FindByPredicate([Piece](const FLvObjectEdit& Edit) { return Edit.Uuid.Equals(Piece->SourceUuid, ESearchCase::IgnoreCase); });
+			if (!Known)
+			{
+				Known = &ObjectEdits.AddDefaulted_GetRef();
+				Known->Uuid = Piece->SourceUuid;
+			}
+			Known->bRemoved = true;
+			UE_LOG(LogLvShow, Display, TEXT("LvShow: '%s' was deleted and is out of the show"), *Piece->SceneryName);
+		}
+		return;
+	}
 	if (!Fixture || !bEditing || bReconciling || !World || World->bIsTearingDown || IsEngineExitRequested() || Fixture->GetWorld() != World ||
 		Fixture->SourceUuid.IsEmpty() || !Fixtures.Contains(Fixture))
 	{
@@ -664,6 +758,18 @@ void ULvShowSubsystem::StepSelfTest()
 				break;
 			}
 		}
+		// And a projector: a metre toward stage left, turned, tilted down and rolled onto its side.
+		if (ALvProjectorActor* Projector = Projectors.Num() > 0 ? Projectors[0].Get() : nullptr)
+		{
+			Projector->SetActorLocationAndRotation(Projector->GetActorLocation() + FVector(100.0, 0.0, 0.0), FRotator(-20.0, -120.0, 90.0));
+			UE_LOG(LogLvShow, Display, TEXT("LvShow: self-test: moved projector '%s'"), *Projector->ProjectorName);
+		}
+		// And a piece of the rig file's own scenery: half a metre up.
+		if (ALvSceneryActor* Piece = Pieces.Num() > 0 ? Pieces[0].Get() : nullptr)
+		{
+			Piece->SetActorLocation(Piece->GetActorLocation() + FVector(0.0, 0.0, 50.0));
+			UE_LOG(LogLvShow, Display, TEXT("LvShow: self-test: moved scenery '%s'"), *Piece->SceneryName);
+		}
 		SelfTestStage = 1;
 		SelfTestAt = Elapsed + 2.0;    // time for the save to happen by itself
 	}
@@ -694,6 +800,7 @@ void ULvShowSubsystem::SpawnRig(UWorld& World, const FString& MvrPath)
 		Fixtures.Add(Fixture);
 	}
 	RemovedUuids = Report.RemovedUuids;
+	ObjectEdits = Report.Objects;
 	if (Report.Unplaced > 0)
 	{
 		UE_LOG(LogLvShow, Display, TEXT("LvShow: %d fixture%s no place in the rig file: %s"), Report.Unplaced,
@@ -763,6 +870,13 @@ void ULvShowSubsystem::SpawnRig(UWorld& World, const FString& MvrPath)
 	ReadHidden();
 	// The pictures on the show's screens. After the scenery: a screen's picture lies on the model the file draws it with.
 	const TArray<ALvScreenActor*> Pictures = SpawnScreens(World, MvrPath);
+	// And its projectors.
+	ProjectorsFile.Reset();
+	if (!FParse::Value(FCommandLine::Get(), TEXT("LvProjectors="), ProjectorsFile, false))
+	{
+		ProjectorsFile = FPaths::ChangeExtension(MvrPath, TEXT("projectors.json"));
+	}
+	SpawnProjectors(World);
 
 	if (HiddenLayers.Num() > 0 || HiddenClasses.Num() > 0 || HiddenFixtureIds.Num() > 0)
 	{
@@ -1142,6 +1256,7 @@ void ULvShowSubsystem::DressFixture(ALvFixtureActor& Fixture)
 	const double Density = HazeApplied >= 0.0 ? HazeApplied : static_cast<double>(HazeSetting);
 	Fixture.SetBeamStyle(bConeBeams, static_cast<float>(Density) * 0.006f);
 	Fixture.SetBeamShadows(bBeamShadowsOn);
+	Fixture.SetFloorImages(bFloorBeams && LvStage::MirrorsBeams(FloorRoughness, Wet));
 	Fixture.SetHazeDrift(HazeDriftSetting);
 }
 
@@ -1235,6 +1350,7 @@ void ULvShowSubsystem::FollowShowFiles(UWorld& World)
 	EditsSeen = Edits;
 	TypesSeen = Types;
 	Fixtures.Reset();
+	SelectionStamp = FDateTime::MinValue();    // fixtures may have been built anew: what is selected is found among them again
 	Hazers = 0;
 	int32 LastUniverse = 1;
 	for (ALvFixtureActor* Fixture : Standing)
@@ -1244,6 +1360,11 @@ void ULvShowSubsystem::FollowShowFiles(UWorld& World)
 		LastUniverse = FMath::Max(LastUniverse, Fixture->GetUniverse() + (Fixture->GetAddress() + Fixture->GetFootprint() - 2) / 512);
 	}
 	RemovedUuids = Report.RemovedUuids;
+	if (Report.Objects != ObjectEdits)
+	{
+		ObjectEdits = Report.Objects;
+		FollowScenery(World);
+	}
 	for (ALvFixtureActor* Fixture : Changes.New)
 	{
 		DressFixture(*Fixture);
@@ -1267,7 +1388,7 @@ void ULvShowSubsystem::FollowShowFiles(UWorld& World)
 			Fixture->Tick(0.0f);
 		}
 		int32 Edited = 0;
-		LastSavedEdits = LvRig::DescribeEdits(LiveFixtures(), RemovedUuids, Edited);
+		LastSavedEdits = LvRig::DescribeEdits(LiveFixtures(), RemovedUuids, Edited, ObjectEdits, LiveScenery());
 	}
 	for (int32 Index = 0; Index < Report.Messages.Num() && Index < 10; ++Index)
 	{
@@ -1341,6 +1462,18 @@ void ULvShowSubsystem::WatchFrameRate(float DeltaTime)
 		}
 		UE_LOG(LogLvShow, Display, TEXT("LvShow: picture: %.0f frames a second (slowest frame %.0f ms); %d beams lit in haze, %d of them with something standing in them; beams at %.0f%% detail"),
 			Rate, Slowest * 1000.0, Lit, Shaded, BeamDetailNow);
+		const ULvLaserSubsystem* Lasers = GetWorld() ? GetWorld()->GetSubsystem<ULvLaserSubsystem>() : nullptr;
+		if (Lasers && Lasers->GetLaserCount() > 0)
+		{
+			UE_LOG(LogLvShow, Display, TEXT("LvShow: lasers: %d lit, %d standing beams and %d pieces of sheets (%.1f ms a frame)"), Lasers->GetLaserCount(), Lasers->GetRayCount(),
+				Lasers->GetSheetCount(), Lasers->GetCost());
+		}
+		const ULvMirrorSubsystem* Mirrors = GetWorld() ? GetWorld()->GetSubsystem<ULvMirrorSubsystem>() : nullptr;
+		if (Mirrors && Mirrors->GetBeamCount() + Mirrors->GetRayCount() > 0)
+		{
+			UE_LOG(LogLvShow, Display, TEXT("LvShow: mirrors: %d beams thrown back by flat mirrors, %d small ones by mirror balls (%.1f ms a frame)"), Mirrors->GetBeamCount(),
+				Mirrors->GetRayCount(), Mirrors->GetCost());
+		}
 	}
 }
 
@@ -1443,6 +1576,18 @@ void ULvShowSubsystem::FollowPictureFile(UWorld& World)
 			Changed.Add(FString::Printf(TEXT("floor roughness %g"), FloorRoughness));
 			bFloor = true;
 		}
+		bool bFalls = bRain;
+		Picture->TryGetBoolField(TEXT("rain"), bFalls);
+		if ((Picture->TryGetNumberField(TEXT("wet"), Number) && !FMath::IsNearlyEqual(static_cast<float>(Number), Wet, 1e-3f)) || bFalls != bRain)
+		{
+			if (Picture->TryGetNumberField(TEXT("wet"), Number))
+			{
+				Wet = FMath::Clamp(static_cast<float>(Number), 0.0f, 1.0f);
+			}
+			bRain = bFalls;
+			LvStage::SetWeather(World, Wet, bRain);
+			Changed.Add(FString::Printf(TEXT("water %g%s"), Wet, bRain ? TEXT(", rain") : TEXT("")));
+		}
 		if (Picture->TryGetNumberField(TEXT("floor_shade"), Number) && !FMath::IsNearlyEqual(static_cast<float>(Number), FloorShade, 1e-3f))
 		{
 			FloorShade = FMath::Clamp(static_cast<float>(Number), 0.0f, 1.0f);
@@ -1489,6 +1634,11 @@ void ULvShowSubsystem::FollowPictureFile(UWorld& World)
 		ApplyHaze();
 		Changed.Add(bConeBeams ? TEXT("beams as shafts") : TEXT("beams as glow"));
 	}
+	if (Picture->TryGetBoolField(TEXT("floor_beams"), bFlag) && bFlag != bFloorBeams)
+	{
+		bFloorBeams = bFlag;
+		Changed.Add(bFloorBeams ? TEXT("beams in the floor on") : TEXT("beams in the floor off"));
+	}
 	if (Picture->TryGetBoolField(TEXT("beam_shadows"), bFlag) && bFlag != bBeamShadowsOn)
 	{
 		bBeamShadowsOn = bFlag;
@@ -1507,6 +1657,7 @@ void ULvShowSubsystem::FollowPictureFile(UWorld& World)
 			{
 				Fixture->SetCastShadows(bSurfaceShadows);
 				Fixture->SetBeamShadows(bBeamShadowsOn);
+				Fixture->SetFloorImages(bFloorBeams && LvStage::MirrorsBeams(FloorRoughness, Wet));
 				Fixture->SetHazeDrift(HazeDriftSetting);
 			}
 		}
@@ -1632,6 +1783,63 @@ namespace
 		}
 	}
 
+	// What Openviz keeps of a show's projectors: {"projectors": [{"id", "name", "x", "y", "z", "turn",
+	// "tilt", "throw", "aspect", "shift_x", "shift_y", "lumens", "source", "value", "part", "map", "blend"}]}.
+	TArray<FLvProjectorSetting> ReadProjectorSettings(const FString& Path)
+	{
+		TArray<FLvProjectorSetting> Settings;
+		FString Text;
+		TSharedPtr<FJsonObject> Root;
+		const TArray<TSharedPtr<FJsonValue>>* Listed = nullptr;
+		if (Path.IsEmpty() || !FFileHelper::LoadFileToString(Text, *Path) || !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text), Root) ||
+			!Root.IsValid() || !Root->TryGetArrayField(TEXT("projectors"), Listed))
+		{
+			return Settings;
+		}
+		for (const TSharedPtr<FJsonValue>& Entry : *Listed)
+		{
+			const TSharedPtr<FJsonObject>* Written = nullptr;
+			if (!Entry.IsValid() || !Entry->TryGetObject(Written) || !Written->IsValid())
+			{
+				continue;
+			}
+			const FJsonObject& Object = **Written;
+			FLvProjectorSetting Setting;
+			if (!Object.TryGetStringField(TEXT("id"), Setting.Id) || Setting.Id.IsEmpty())
+			{
+				continue;
+			}
+			Object.TryGetStringField(TEXT("name"), Setting.Name);
+			Object.TryGetNumberField(TEXT("x"), Setting.X);
+			Object.TryGetNumberField(TEXT("y"), Setting.Y);
+			Object.TryGetNumberField(TEXT("z"), Setting.Z);
+			Object.TryGetNumberField(TEXT("turn"), Setting.Turn);
+			Object.TryGetNumberField(TEXT("tilt"), Setting.Tilt);
+			Object.TryGetNumberField(TEXT("roll"), Setting.Roll);
+			Object.TryGetNumberField(TEXT("throw"), Setting.Throw);
+			Object.TryGetNumberField(TEXT("aspect"), Setting.Aspect);
+			Object.TryGetNumberField(TEXT("shift_x"), Setting.ShiftX);
+			Object.TryGetNumberField(TEXT("shift_y"), Setting.ShiftY);
+			Object.TryGetNumberField(TEXT("lumens"), Setting.Lumens);
+			Object.TryGetStringField(TEXT("source"), Setting.Source);
+			Object.TryGetStringField(TEXT("value"), Setting.Value);
+			ReadPart(Object, Setting.Part);
+			ReadMap(Object, Setting.bMap, Setting.Map);
+			const TArray<TSharedPtr<FJsonValue>>* Edges = nullptr;
+			if (Object.TryGetArrayField(TEXT("blend"), Edges) && Edges->Num() == 4)
+			{
+				double Edge[4];
+				for (int32 Index = 0; Index < 4; ++Index)
+				{
+					Edge[Index] = (*Edges)[Index].IsValid() ? (*Edges)[Index]->AsNumber() : 0.0;
+				}
+				Setting.Blend = FVector4(Edge[0], Edge[1], Edge[2], Edge[3]);
+			}
+			Settings.Add(Setting);
+		}
+		return Settings;
+	}
+
 	TArray<FLvScreenSetting> ReadScreenSettings(const FString& Path)
 	{
 		TArray<FLvScreenSetting> Settings;
@@ -1661,6 +1869,8 @@ namespace
 			Object.TryGetNumberField(TEXT("y"), Setting.Y);
 			Object.TryGetNumberField(TEXT("z"), Setting.Z);
 			Object.TryGetNumberField(TEXT("turn"), Setting.Turn);
+			Object.TryGetNumberField(TEXT("curve"), Setting.Curve);
+			Setting.Curve = FMath::IsFinite(Setting.Curve) ? FMath::Clamp(Setting.Curve, -350.0, 350.0) : 0.0;
 			Object.TryGetStringField(TEXT("source"), Setting.Source);
 			Object.TryGetStringField(TEXT("value"), Setting.Value);
 			Object.TryGetNumberField(TEXT("nits"), Setting.Nits);
@@ -1726,7 +1936,7 @@ namespace
 		for (const FLvScreenSetting& Setting : Settings)
 		{
 			Shape += Setting.bAdded
-				? FString::Printf(TEXT("+%s|%s|%.1f|%.1f|%.1f|%.1f|%.1f|%.2f"), *Setting.Id, *Setting.Name, Setting.Width, Setting.Height, Setting.X, Setting.Y, Setting.Z, Setting.Turn)
+				? FString::Printf(TEXT("+%s|%s|%.1f|%.1f|%.1f|%.1f|%.1f|%.2f|%.2f"), *Setting.Id, *Setting.Name, Setting.Width, Setting.Height, Setting.X, Setting.Y, Setting.Z, Setting.Turn, Setting.Curve)
 				: FString::Printf(TEXT("=%s"), *Setting.Id.ToUpper());
 			if (Setting.bFace)
 			{
@@ -2037,6 +2247,185 @@ void ULvShowSubsystem::FollowScreensFile(UWorld& World)
 	}
 }
 
+void ULvShowSubsystem::SpawnProjectors(UWorld& World)
+{
+	ProjectorsStamp = ProjectorsFile.IsEmpty() ? FDateTime::MinValue() : IFileManager::Get().GetTimeStamp(*ProjectorsFile);
+	const TArray<FLvProjectorSetting> Settings = ReadProjectorSettings(ProjectorsFile);
+	// Those the file no longer has go; the others are changed where they stand, so that a film is not started again for a move.
+	TMap<FString, ALvProjectorActor*> Standing;
+	for (const TWeakObjectPtr<ALvProjectorActor>& Kept : Projectors)
+	{
+		if (ALvProjectorActor* Projector = Kept.Get())
+		{
+			if (Settings.ContainsByPredicate([Projector](const FLvProjectorSetting& Entry) { return Entry.Id == Projector->ProjectorId; }))
+			{
+				Standing.Add(Projector->ProjectorId, Projector);
+			}
+			else
+			{
+				ProjectorsSaid.Remove(Projector->ProjectorId);
+				Projector->Destroy();
+			}
+		}
+	}
+	Projectors.Reset();
+	ProjectorsPlaced.Reset();
+	const int32 Before = Standing.Num();
+	for (const FLvProjectorSetting& Setting : Settings)
+	{
+		ALvProjectorActor* Projector = Standing.FindRef(Setting.Id);
+		const FTransform Place = LvRig::ProjectorPlace(Setting);
+		if (!Projector)
+		{
+			FActorSpawnParameters Parameters;
+			Parameters.ObjectFlags |= RF_Transient;
+			Projector = World.SpawnActor<ALvProjectorActor>(ALvProjectorActor::StaticClass(), Place, Parameters);
+			if (!Projector)
+			{
+				continue;
+			}
+			Projector->ProjectorId = Setting.Id;
+			Projector->Build(true);
+		}
+		Projector->ProjectorName = Setting.Name;
+#if WITH_EDITOR
+		Projector->SetActorLabel(FString::Printf(TEXT("Projector %s"), *Setting.Name));
+#endif
+		if (!Projector->GetActorTransform().Equals(Place, 1e-4))
+		{
+			Projector->SetActorTransform(Place);
+		}
+		Projector->SetLens(Setting.Throw, Setting.Aspect, FVector2D(Setting.ShiftX, Setting.ShiftY));
+		if (Setting.bMap)
+		{
+			Projector->SetMap(true, Setting.Map);
+		}
+		else
+		{
+			Projector->SetPart(Setting.Part);
+		}
+		Projector->SetBlend(Setting.Blend);
+		Projector->Show(Setting.Source, Setting.Value, static_cast<float>(Setting.Lumens));
+		if (FParse::Param(FCommandLine::Get(), TEXT("LvProjectorSquare")) && Projector->GetPictureMaterial())
+		{
+			Projector->GetPictureMaterial()->SetScalarParameterValue(TEXT("Debug"), 1.0f);    // the light function's own square, in colour
+		}
+		Projectors.Add(Projector);
+		ProjectorsPlaced.Add(Projector, Projector->GetActorTransform());
+		// Where its picture's middle lands, and how large the picture is there: for reading the log against the page.
+		FHitResult Hit;
+		FCollisionQueryParams Ignore(SCENE_QUERY_STAT(LvProjectorThrow), true, Projector);
+		const FVector From = Place.GetLocation();
+		const FVector Ahead = Place.GetRotation().GetForwardVector();
+		if (World.LineTraceSingleByChannel(Hit, From, From + Ahead * 20000.0, ECC_Visibility, Ignore) && Hit.GetActor())
+		{
+			const double Metres = Hit.Distance / 100.0;
+			UE_LOG(LogLvShow, Display, TEXT("LvShow: projector %s throws onto %s %.1f m away, a picture %.1f by %.1f m there"), *Setting.Name,
+				*Hit.GetActor()->GetActorNameOrLabel(), Metres, Metres / Setting.Throw, Metres / Setting.Throw / FMath::Max(Setting.Aspect, 0.1));
+		}
+		else
+		{
+			UE_LOG(LogLvShow, Display, TEXT("LvShow: projector %s throws onto nothing within 200 m"), *Setting.Name);
+		}
+	}
+	if (Settings.Num() > 0 || Before > 0)
+	{
+		static const IConsoleVariable* AtlasFormat = IConsoleManager::Get().FindConsoleVariable(TEXT("r.LightFunctionAtlas.Format"));
+		UE_LOG(LogLvShow, Display, TEXT("LvShow: %d projector%s on stage%s"), Projectors.Num(), Projectors.Num() == 1 ? TEXT("") : TEXT("s"),
+			Projectors.Num() > 0 && AtlasFormat && AtlasFormat->GetInt() != 1 ? TEXT(" (in grey until the show is opened again: colour is set at start)") : TEXT(""));
+	}
+	ReportProjectors();
+}
+
+void ULvShowSubsystem::SaveProjectorMoves()
+{
+	// What was moved, turned or rolled in the editor since it was put there. A projector has no size to be scaled to.
+	TMap<FString, FLvProjectorSetting> Moved;
+	for (TPair<TWeakObjectPtr<ALvProjectorActor>, FTransform>& Placed : ProjectorsPlaced)
+	{
+		if (const ALvProjectorActor* Projector = Placed.Key.Get(); Projector && !Projector->GetActorTransform().Equals(Placed.Value, 0.01))
+		{
+			FLvProjectorSetting Now;
+			LvRig::ProjectorFromPlace(Projector->GetActorTransform(), Now);
+			Moved.Add(Projector->ProjectorId, Now);
+			Placed.Value = Projector->GetActorTransform();
+		}
+	}
+	FString Text;
+	TSharedPtr<FJsonObject> Root;
+	const TArray<TSharedPtr<FJsonValue>>* Listed = nullptr;
+	if (Moved.Num() == 0 || ProjectorsFile.IsEmpty() || !FFileHelper::LoadFileToString(Text, *ProjectorsFile) ||
+		!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text), Root) || !Root.IsValid() || !Root->TryGetArrayField(TEXT("projectors"), Listed))
+	{
+		return;
+	}
+	int32 Saved = 0;
+	for (const TSharedPtr<FJsonValue>& Entry : *Listed)
+	{
+		const TSharedPtr<FJsonObject>* Object = nullptr;
+		FString Id;
+		if (!Entry.IsValid() || !Entry->TryGetObject(Object) || !(*Object)->TryGetStringField(TEXT("id"), Id))
+		{
+			continue;
+		}
+		if (const FLvProjectorSetting* Now = Moved.Find(Id))
+		{
+			auto Set = [Object](const TCHAR* Field, double Value) { (*Object)->SetNumberField(Field, FMath::RoundToDouble(Value * 1000.0) / 1000.0 + 0.0); };
+			Set(TEXT("x"), Now->X);
+			Set(TEXT("y"), Now->Y);
+			Set(TEXT("z"), Now->Z);
+			Set(TEXT("turn"), Now->Turn);
+			Set(TEXT("tilt"), Now->Tilt);
+			Set(TEXT("roll"), Now->Roll);
+			FString Name;
+			(*Object)->TryGetStringField(TEXT("name"), Name);
+			UE_LOG(LogLvShow, Display, TEXT("LvShow: projector %s moved in the editor: kept in the projectors file"), *Name);
+			++Saved;
+		}
+	}
+	FString Written;
+	if (Saved > 0 && FJsonSerializer::Serialize(Root.ToSharedRef(), TJsonWriterFactory<>::Create(&Written)) && FFileHelper::SaveStringToFile(Written, *ProjectorsFile))
+	{
+		ProjectorsStamp = IFileManager::Get().GetTimeStamp(*ProjectorsFile);    // ours, not Openviz's: nothing to take up
+	}
+}
+
+void ULvShowSubsystem::FollowProjectorsFile(UWorld& World)
+{
+	if (!ProjectorsFile.IsEmpty() && IFileManager::Get().GetTimeStamp(*ProjectorsFile) != ProjectorsStamp)
+	{
+		SpawnProjectors(World);
+	}
+	ReportProjectors();
+}
+
+void ULvShowSubsystem::ReportProjectors()
+{
+	// As for screens: once a film or stream has opened, or after half a minute, what each throws.
+	for (const TWeakObjectPtr<ALvProjectorActor>& Kept : Projectors)
+	{
+		const ALvProjectorActor* Projector = Kept.Get();
+		if (!Projector || (!Projector->IsSettled() && Elapsed < 30.0))
+		{
+			continue;
+		}
+		const FString Says = Projector->Describe();
+		FString& Said = ProjectorsSaid.FindOrAdd(Projector->ProjectorId);
+		if (Says != Said)
+		{
+			Said = Says;
+			if (Says.StartsWith(TEXT("test pattern, because")) || Says.EndsWith(TEXT("could not be played")) || Says.EndsWith(TEXT("opening")) || Says.EndsWith(TEXT("yet")))
+			{
+				UE_LOG(LogLvShow, Warning, TEXT("LvShow: note: projector %s: %s"), *Projector->ProjectorName, *Says);
+			}
+			else
+			{
+				UE_LOG(LogLvShow, Display, TEXT("LvShow: projector %s: %s"), *Projector->ProjectorName, *Says);
+			}
+		}
+	}
+}
+
 void ULvShowSubsystem::ReportScreens()
 {
 	// A film or a stream takes a moment to open (an NDI stream some ten seconds): say what each
@@ -2051,7 +2440,7 @@ void ULvShowSubsystem::ReportScreens()
 			continue;
 		}
 		const bool bDone = Screen->IsSettled();
-		bWatch = bWatch || !bDone || Screen->Source == TEXT("ndi") || Screen->Source == TEXT("pixels");    // either may start, or stop, at any time
+		bWatch = bWatch || !bDone || Screen->Source == TEXT("ndi") || Screen->Source == TEXT("citp") || Screen->Source == TEXT("pixels");    // either may start, or stop, at any time
 		if (!bDone && Elapsed < 30.0)
 		{
 			continue;
@@ -2658,6 +3047,66 @@ void ULvShowSubsystem::PlanView(const FString& Which)
 	}
 }
 
+void ULvShowSubsystem::FollowSelection()
+{
+	// What is selected in Openviz's patch or on the console (CITP), by fixture uuid. Only looked at: nothing here selects.
+	const FDateTime Stamp = IFileManager::Get().GetTimeStamp(*SelectionFile);
+	if (Stamp == SelectionStamp)
+	{
+		return;
+	}
+	SelectionStamp = Stamp;
+	Selected.Reset();
+	FString Text;
+	TSharedPtr<FJsonObject> Said;
+	const TArray<TSharedPtr<FJsonValue>>* Listed = nullptr;
+	if (!FFileHelper::LoadFileToString(Text, *SelectionFile) || !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text), Said) || !Said.IsValid() ||
+		!Said->TryGetArrayField(TEXT("fixtures"), Listed) || !Listed)
+	{
+		return;    // gone, or half written: nothing is marked until it reads again
+	}
+	TSet<FString> Wanted;
+	for (const TSharedPtr<FJsonValue>& Entry : *Listed)
+	{
+		FString Uuid;
+		if (Entry.IsValid() && Entry->TryGetString(Uuid))
+		{
+			Wanted.Add(Uuid.ToUpper());
+		}
+	}
+	for (const TWeakObjectPtr<ALvFixtureActor>& Fixture : Fixtures)
+	{
+		if (Fixture.IsValid() && Wanted.Contains(Fixture->SourceUuid.ToUpper()))
+		{
+			Selected.Add(Fixture);
+		}
+	}
+	if (Selected.Num() > 0 && !bSelectionSaid)
+	{
+		bSelectionSaid = true;    // once: a console's selection changes by the second
+		UE_LOG(LogLvShow, Display, TEXT("LvShow: selection: %d of the %d fixtures selected in Openviz or on the console are marked"), Selected.Num(), Wanted.Num());
+	}
+}
+
+void ULvShowSubsystem::MarkSelected()
+{
+	// A box round each selected fixture's housing, drawn over everything so that one behind a truss is found too.
+	// Not in a video or a 360-degree picture, and not round what is hidden.
+	UWorld* World = GetWorld();
+	if (!World || IsFilming())
+	{
+		return;
+	}
+	for (const TWeakObjectPtr<ALvFixtureActor>& Fixture : Selected)
+	{
+		if (Fixture.IsValid() && !Fixture->IsHidden())
+		{
+			const FBox Box = Fixture->GetBodyBounds().ExpandBy(4.0);
+			DrawDebugBox(World, Box.GetCenter(), Box.GetExtent(), FColor(242, 169, 59), false, -1.0f, SDPG_Foreground, 1.5f);
+		}
+	}
+}
+
 void ULvShowSubsystem::FollowCommands()
 {
 	if (CommandsFile.IsEmpty())
@@ -3167,12 +3616,17 @@ void ULvShowSubsystem::Tick(float DeltaTime)
 		NextScreensLook = Elapsed + 0.5;
 		FollowScreensFile(*World);
 	}
+	if (Elapsed >= NextPictureLook)
+	{
+		NextPictureLook = Elapsed + 0.1;    // oftener than the rest: a fader's hand is on it, in Openviz or on the console
+		FollowPictureFile(*World);
+	}
 	if (Elapsed >= NextFilesLook)
 	{
 		NextFilesLook = Elapsed + 0.5;
 		FollowShowFiles(*World);
-		FollowPictureFile(*World);
 		FollowPiecesFile(*World);
+		FollowProjectorsFile(*World);
 	}
 	if (PsnSocket)
 	{
@@ -3192,6 +3646,15 @@ void ULvShowSubsystem::Tick(float DeltaTime)
 	{
 		FollowMeter();
 	}
+	if (!SelectionFile.IsEmpty() && !bEditing)
+	{
+		if (Elapsed >= NextSelectionLook)
+		{
+			NextSelectionLook = Elapsed + 0.2;
+			FollowSelection();
+		}
+		MarkSelected();
+	}
 	WatchFrameRate(DeltaTime);
 	if (!bScreensSettled)
 	{
@@ -3204,6 +3667,7 @@ void ULvShowSubsystem::Tick(float DeltaTime)
 			NextSave = Elapsed + 0.5;
 			SaveEdits();
 			SaveScreenMoves();
+			SaveProjectorMoves();
 		}
 		if (SelfTestStage >= 0 && SelfTestStage < 2 && Elapsed >= SelfTestAt)
 		{

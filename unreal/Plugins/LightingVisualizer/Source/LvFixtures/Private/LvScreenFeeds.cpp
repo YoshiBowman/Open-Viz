@@ -43,6 +43,11 @@ bool ULvScreenFeeds::Take(const FString& Kind, const FString& Value, UMediaPlaye
 
 void ULvScreenFeeds::GiveBack(const FString& Kind, const FString& Value)
 {
+	if (Kind == TEXT("citp"))
+	{
+		GiveStreamBack(Value);
+		return;
+	}
 	const FString Key = Kind + TEXT("|") + Value;
 	FLvScreenFeed* Open = Feeds.Find(Key);
 	if (Open && --Open->Users <= 0)
@@ -65,5 +70,8 @@ void ULvScreenFeeds::Deinitialize()
 		}
 	}
 	Feeds.Reset();
+	Streams.Reset();
+	Pictures.Reset();
+	CloseSocket();
 	Super::Deinitialize();
 }

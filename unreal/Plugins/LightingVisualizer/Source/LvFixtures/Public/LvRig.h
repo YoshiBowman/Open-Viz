@@ -6,6 +6,19 @@ class AActor;
 class ALvFixtureActor;
 class UWorld;
 
+/** What was changed about one thing of the rig file's scenery: an edits file's Object (viz::ObjectEdit). The place is its three axes and its origin, as the rig file writes them. */
+struct LVFIXTURES_API FLvObjectEdit
+{
+	FString Uuid;
+	bool bPlaced = false;
+	double Place[12] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+	bool bRemoved = false;
+	bool operator==(const FLvObjectEdit& Other) const
+	{
+		return Uuid == Other.Uuid && bPlaced == Other.bPlaced && bRemoved == Other.bRemoved && FMemory::Memcmp(Place, Other.Place, sizeof(Place)) == 0;
+	}
+};
+
 struct LVFIXTURES_API FLvRigReport
 {
 	int32 Spawned = 0;
@@ -17,6 +30,8 @@ struct LVFIXTURES_API FLvRigReport
 	int32 Removed = 0;
 	/** The ids of the fixtures taken out: whoever saves the show's edits has to keep them. */
 	TArray<FString> RemovedUuids;
+	/** What was changed about the rest of the rig: likewise. */
+	TArray<FLvObjectEdit> Objects;
 	/** Fixtures the file hangs on another fixture's travelling part, which ride along with it. */
 	int32 Riding = 0;
 	/** Fixtures whose type is read from a file of the fixture library standing in for the rig file's own, and how many types that is. */
@@ -92,7 +107,9 @@ struct LVFIXTURES_API FLvScreenSetting
 	 */
 	bool bFace = false;
 	double Face[12] = {1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0};
-	/** "pattern", "picture", "film", "ndi", "pixels", "fixtures" or "off", and the file, stream or pixel map that goes with it. */
+	/** Added screens only: how many degrees it bends round in all along its width; above 0 its ends come forward, round the audience. */
+	double Curve = 0.0;
+	/** "pattern", "picture", "film", "ndi", "citp", "pixels", "fixtures" or "off", and the file, stream or pixel map that goes with it. */
 	FString Source = TEXT("pattern");
 	FString Value;
 	float Nits = 1000.0f;
@@ -142,9 +159,46 @@ struct LVFIXTURES_API FLvPieceSetting
 	FString Up;
 	/** A drape, box or deck: a picture on its side toward the house (the whole path), or empty. */
 	FString Picture;
+	/** Kind "drape": how deep its folds are, 0 to 1. Kind "deck": on legs, open underneath. Any but a model: its finish (vizcore/pieces.h). */
+	double Fullness = 0.0;
+	bool bLegs = false;
+	FString Finish;
+	/** Kind "mirror": degrees it leans back. Kind "ball": turns a minute, anticlockwise seen from above. */
+	double Tilt = 0.0;
+	double Spin = 0.0;
 	/** A PosiStageNet tracker it follows while a show is watched, 0 for none; and whether its height too, or only across the floor. */
 	int32 Tracker = 0;
 	bool bFollowHeight = false;
+};
+
+/**
+ * A projector of a show, as Openviz keeps it in "<show>.projectors.json" (launcher.py,
+ * PROJECTOR_DEFAULTS): where its lens is, which way it throws, its lens, its light and what it throws.
+ */
+struct LVFIXTURES_API FLvProjectorSetting
+{
+	FString Id;
+	FString Name;
+	/** Its lens, in millimetres in the rig file's coordinates. */
+	double X = 0.0;
+	double Y = -10000.0;
+	double Z = 3000.0;
+	/** Turned anticlockwise as seen from above from throwing upstage, and tilted up, in degrees. */
+	double Turn = 0.0;
+	double Tilt = 0.0;
+	/** Rolled about its lens, clockwise as seen from behind it: 90 for a picture standing upright. */
+	double Roll = 0.0;
+	double Throw = 1.5;
+	double Aspect = 16.0 / 9.0;
+	double ShiftX = 0.0;
+	double ShiftY = 0.0;
+	double Lumens = 10000.0;
+	FString Source = TEXT("pattern");
+	FString Value;
+	FVector4 Part = FVector4(0.0, 0.0, 1.0, 1.0);
+	bool bMap = false;
+	double Map[6] = {0.0, 0.0, 1.0, 0.0, 0.0, 1.0};
+	FVector4 Blend = FVector4(0.0, 0.0, 0.0, 0.0);
 };
 
 /** The id of a section's own screen: the screen's id, "#", and the section's number from 1. */
@@ -170,11 +224,28 @@ namespace LvRig
 	LVFIXTURES_API TArray<ALvSceneryActor*> SpawnScenery(UWorld& World, const FString& MvrPath, FLvSceneryReport& OutReport);
 
 	/**
+	 * Brings the rig file's scenery that stands already in line with the show's edits: moved, sized,
+	 * taken away, or built again where it was put back. `OutChanged` is how many that was. False if
+	 * the rig file cannot be read.
+	 */
+	LVFIXTURES_API bool ReconcileScenery(UWorld& World, const FString& MvrPath, TArray<ALvSceneryActor*>& Scenery, FLvSceneryReport& OutReport, int32& OutChanged);
+
+	/**
 	 * Puts the set pieces added in Openviz on stage. Like the rig file's own scenery they take
 	 * light and stop beams; like everything else of a show they are transient. A shape is built
 	 * once for every kind, size and colour, however many pieces have it.
 	 */
 	LVFIXTURES_API TArray<ALvSceneryActor*> SpawnPieces(UWorld& World, const TArray<FLvPieceSetting>& Pieces);
+
+	/**
+	 * Where a projector's actor stands and which way it throws (ALvProjectorActor: X along the
+	 * throw, Y the picture's right, Z its up). Turned 0 it throws upstage with its picture's right
+	 * toward stage left, as a screen turned 0 faces it; tilted -90 it throws straight down, the
+	 * picture's top toward where it was turned.
+	 */
+	LVFIXTURES_API FTransform ProjectorPlace(const FLvProjectorSetting& Setting);
+	/** The other way, for a projector moved in the editor: sets the place, turn, tilt and roll of `Setting`. */
+	LVFIXTURES_API void ProjectorFromPlace(const FTransform& Place, FLvProjectorSetting& Setting);
 
 	/**
 	 * Spawns the picture of every video screen: those the MVR file has (on the face of the model
@@ -223,7 +294,9 @@ namespace LvRig
 	/**
 	 * What differs between these fixtures as they are now and as their rig file described them,
 	 * as the text of an edits file: changed, added and (from `RemovedUuids`) taken out.
-	 * `OutEdited` is the number of fixtures that differ.
+	 * `OutEdited` is the number of fixtures that differ. `Objects` is what is known to be changed
+	 * about the scenery; what stands elsewhere than it was put (`Scenery`) is taken into it.
 	 */
-	LVFIXTURES_API FString DescribeEdits(const TArray<ALvFixtureActor*>& Fixtures, const TArray<FString>& RemovedUuids, int32& OutEdited);
+	LVFIXTURES_API FString DescribeEdits(const TArray<ALvFixtureActor*>& Fixtures, const TArray<FString>& RemovedUuids, int32& OutEdited,
+		const TArray<FLvObjectEdit>& Objects = TArray<FLvObjectEdit>(), const TArray<ALvSceneryActor*>& Scenery = TArray<ALvSceneryActor*>());
 }

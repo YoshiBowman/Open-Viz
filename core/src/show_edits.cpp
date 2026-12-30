@@ -74,6 +74,12 @@ std::optional<PixelOrder> read_pixel_order(const pugi::xml_node& node) {
     return order;
 }
 
+std::optional<BarnDoors> read_barn_doors(const pugi::xml_node& node) {
+    BarnDoors doors;
+    if (!node.attribute("BarnDoors") || !parse_barn_doors(node.attribute("BarnDoors").value(), doors)) return std::nullopt;
+    return doors;
+}
+
 std::string pixel_order_attributes(const PixelOrder& order) {
     std::string out = " PixelInvert=\"" + escaped(pixel_list(order.inverted)) + "\"";
     if (!order.swapped.empty()) out += " PixelSwap=\"" + escaped(pixel_list(order.swapped)) + "\"";
@@ -191,6 +197,22 @@ FixtureEdit& ShowEdits::edit_of(std::string_view uuid) {
     return fixtures.back();
 }
 
+const ObjectEdit* ShowEdits::find_object(std::string_view uuid) const {
+    for (const ObjectEdit& edit : objects) {
+        if (text::iequals(edit.uuid, uuid)) return &edit;
+    }
+    return nullptr;
+}
+
+ObjectEdit& ShowEdits::object_of(std::string_view uuid) {
+    for (ObjectEdit& edit : objects) {
+        if (text::iequals(edit.uuid, uuid)) return edit;
+    }
+    objects.emplace_back();
+    objects.back().uuid = std::string(uuid);
+    return objects.back();
+}
+
 AddedFixture* ShowEdits::added_of(std::string_view uuid) {
     for (AddedFixture& entry : added) {
         if (text::iequals(entry.uuid, uuid)) return &entry;
@@ -283,6 +305,7 @@ ShowEditsResult parse_show_edits(std::string_view xml) {
             }
         }
         edit.pixels = read_pixel_order(node);
+        edit.barn_doors = read_barn_doors(node);
 
         if (!edit.empty()) result.edits.fixtures.push_back(std::move(edit));
     }
@@ -294,6 +317,25 @@ ShowEditsResult parse_show_edits(std::string_view xml) {
         } else if (!result.edits.is_removed(uuid)) {
             result.edits.removed.push_back(uuid);
         }
+    }
+
+    for (pugi::xml_node node : root.children("Object")) {
+        ObjectEdit edit;
+        edit.uuid = std::string(text::trim(node.attribute("UUID").value()));
+        if (edit.uuid.empty() || result.edits.find_object(edit.uuid)) {
+            result.diagnostics.warn("Object " + edit.uuid, edit.uuid.empty() ? "no UUID; entry ignored" : "listed twice; the first entry is used");
+            continue;
+        }
+        if (pugi::xml_attribute matrix = node.attribute("Matrix")) {
+            Transform world;
+            if (parse_matrix(matrix.value(), world)) {
+                edit.world = world;
+            } else {
+                result.diagnostics.warn("Object " + edit.uuid, "Matrix is not four rows of three numbers; position not changed");
+            }
+        }
+        text::parse_bool(node.attribute("Removed").value(), edit.removed);
+        if (!edit.empty()) result.edits.objects.push_back(std::move(edit));
     }
 
     for (pugi::xml_node node : root.children("Added")) {
@@ -336,6 +378,7 @@ ShowEditsResult parse_show_edits(std::string_view xml) {
         text::parse_bool(node.attribute("InvertPan").value(), fixture.invert_pan);
         text::parse_bool(node.attribute("InvertTilt").value(), fixture.invert_tilt);
         fixture.pixels = read_pixel_order(node);
+        fixture.barn_doors = read_barn_doors(node);
         result.edits.added.push_back(std::move(fixture));
     }
 
@@ -370,6 +413,7 @@ std::string write_show_edits(const ShowEdits& edits) {
         if (edit.invert_tilt) out += std::string(" InvertTilt=\"") + (*edit.invert_tilt ? "true" : "false") + "\"";
         if (edit.gdtf && plain_file_name(*edit.gdtf)) out += " GDTF=\"" + escaped(*edit.gdtf) + "\"";
         if (edit.pixels) out += pixel_order_attributes(*edit.pixels);
+        if (edit.barn_doors) out += " BarnDoors=\"" + barn_doors_text(*edit.barn_doors) + "\"";
         out += "/>\n";
     }
     for (const AddedFixture& fixture : edits.added) {
@@ -383,10 +427,18 @@ std::string write_show_edits(const ShowEdits& edits) {
         if (fixture.invert_pan) out += " InvertPan=\"true\"";
         if (fixture.invert_tilt) out += " InvertTilt=\"true\"";
         if (fixture.pixels) out += pixel_order_attributes(*fixture.pixels);
+        if (fixture.barn_doors) out += " BarnDoors=\"" + barn_doors_text(*fixture.barn_doors) + "\"";
         out += "/>\n";
     }
     for (const std::string& uuid : edits.removed) {
         if (!uuid.empty()) out += "  <Removed UUID=\"" + escaped(uuid) + "\"/>\n";
+    }
+    for (const ObjectEdit& edit : edits.objects) {
+        if (edit.uuid.empty() || edit.empty()) continue;
+        out += "  <Object UUID=\"" + escaped(edit.uuid) + "\"";
+        if (edit.world) out += " Matrix=\"" + matrix_text(*edit.world) + "\"";
+        if (edit.removed) out += " Removed=\"true\"";
+        out += "/>\n";
     }
     out += "</ShowEdits>\n";
     return out;
