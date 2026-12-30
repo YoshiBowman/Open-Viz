@@ -89,6 +89,7 @@ function stagePanel(row) {
     person: [["height", "Height", null]], circle: [["width", "Diameter", 0], ["depth", "Profile", null]], corner: [["width", "Arm Length", 0], ["depth", "Profile", null]],
     triangle: [["width", "Length", 0], ["depth", "Profile", null]], pipe: [["width", "Length", 0], ["depth", "Diameter", null]], boom: [["height", "Height", 2], ["width", "Base", null]],
     crowd: [["width", "Width", 0], ["depth", "Depth", 1], ["height", "Height", null]], stairs: [["width", "Width", 0], ["depth", "Run", 1], ["height", "Height", 2]],
+    rail: [["width", "Length", 0], ["depth", "Pipe Diameter", null], ["height", "Height", 2]],
     mirror: [["width", "Width", 0], ["height", "Height", 2]], ball: [["width", "Diameter", null]], model: [],
   };
   // The rig lit in a look, while that is asked for: the lamps with where their fixtures stood when it was worked out.
@@ -1012,6 +1013,13 @@ function stagePanel(row) {
   const added = (kind) => (answer) => { chosen = new Set([`${kind}|${answer.added}`]); };
   const capital = (text) => text.replace(/\b\w/g, (letter) => letter.toUpperCase());
   const addPiece = (kind, more) => { const [x, y] = here(), flat = drawer && drawer.view.mode !== "front" && drawer.view.mode !== "side"; change("/api/piece/add", { kind, changes: Object.assign(flat ? { x, y } : { x }, more) }, added("piece")); };
+  // A guard rail goes where one is wanted: along the upstage edge of the deck that is selected, as long as the deck is wide.
+  const addRail = () => {
+    const deck = picked().length === 1 && picked()[0].what === "deck" ? picked()[0].piece : null;
+    if (!deck) { addPiece("rail"); return; }
+    const turn = deck.turn * Math.PI / 180, out = deck.depth / 2 - 30;
+    change("/api/piece/add", { kind: "rail", changes: { x: deck.x - Math.sin(turn) * out, y: deck.y + Math.cos(turn) * out, z: deck.z + deck.height, turn: deck.turn, width: deck.width } }, added("piece"));
+  };
   // Truss as it is hired: a make's profile, a length, and as many as are wanted, one behind the other.
   const trussDialog = () => dialog("Add Truss", (close) => {
     const PROFILES = [["truss|290", "Box truss, 29 cm"], ["truss|305", "Box truss, 30.5 cm (12 in)"], ["truss|400", "Box truss, 40 cm"], ["truss|520", "Box truss, 52 cm (20.5 in)"], ["triangle|290", "Triangle truss, 29 cm"], ["triangle|220", "Triangle truss, 22 cm"], ["pipe|48", "Pipe, 48 mm"]];
@@ -1042,7 +1050,7 @@ function stagePanel(row) {
       { label: "LED Wall…", hint: "By its panels, or as one screen", run: () => wallDialog() }, "-",
       { label: "Truss or Pipe…", hint: "By its type and length, one or several", run: trussDialog },
       ...["corner", "circle", "boom"].map((kind) => ({ label: label(kind), run: () => addPiece(kind) })), "-",
-      ...kinds.filter((entry) => !RIGGING.includes(entry.kind)).map((entry) => ({ label: capital(entry.label), run: () => addPiece(entry.kind) })),
+      ...kinds.filter((entry) => !RIGGING.includes(entry.kind)).map((entry) => entry.kind === "rail" ? { label: capital(entry.label), hint: "On the edge of the deck selected", run: addRail } : { label: capital(entry.label), run: () => addPiece(entry.kind) }),
       ...data.models.slice(0, 12).map((file) => ({ label: file, hint: "3D model from your library", run: () => addPiece("model", { file }) })), "-",
       { label: "Projector", run: () => { const [x] = here(); change("/api/projector/add", { projector: { x } }, added("projector")); } },
       { label: "Focus Point", run: () => { const [x, y] = here(); let n = 1; while (items.some((item) => item.kind === "focus" && item.name === `Focus ${n}`)) n += 1; change("/api/focus/add", { point: `Focus ${n}`, place: [x, y, 1600] }, (answer) => { if (answer.added) chosen = new Set([`focus|${answer.added}`]); }); } },

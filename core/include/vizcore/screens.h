@@ -101,6 +101,8 @@ struct PixelMap {
     int down = 1;
     std::string order = "RGB";   // what each pixel's slots are, in order: R, G, B and W (white, added to all three)
     Wiring wiring = Wiring::Rows;
+    bool from_right = false;     // the first pixel is at the right, seen from the front
+    bool from_bottom = false;    // and at the bottom
 
     int slots_per_pixel() const { return static_cast<int>(order.size()); }
     int pixels() const { return across * down; }
@@ -108,10 +110,11 @@ struct PixelMap {
     VIZCORE_API int universes() const;
 };
 
-// Reads a pixel map as Openviz writes it: "<universe>.<address> <across>x<down> [order] [wiring]",
-// for example "20.1 40x10 GRB snake". The order is RGB and the wiring rows unless given; wirings are
+// Reads a pixel map as Openviz writes it: "<universe>.<address> <across>x<down> [order] [wiring] [corner]",
+// for example "20.1 40x10 GRB snake bottom-left". The order is RGB and the wiring rows unless given; wirings are
 // rows (every row left to right, from the top), snake (every other row right to left), columns
-// (every column top to bottom, from the left) and snake-columns. False with a reason if it is not one.
+// (every column top to bottom, from the left) and snake-columns. All of them begin at the top left, or at the
+// corner given (top-right, bottom-left, bottom-right), and run away from it. False with a reason if it is not one.
 VIZCORE_API bool parse_pixel_map(std::string_view text, PixelMap& out, std::string& error);
 
 // Where the pixel in `column` and `row` (0, 0 is top left) has its first slot: the universe, and

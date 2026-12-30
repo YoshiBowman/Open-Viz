@@ -222,6 +222,16 @@ void ULvShowSubsystem::Start(UWorld& InWorld)
 	LvStage::SetLook(InWorld, BloomNow, bMotionBlur);
 	// Openviz's picture settings, for what is changed there while the show is open. What they
 	// say when the show starts is what the command line says: only later changes count.
+#if PLATFORM_MAC
+	// The engine names every pass of every frame for whoever debugs the graphics card, and on a Mac never lets
+	// go of the names: some 35 MB a minute at 74 frames a second, 17 GB over a show day (found 2026-12-30 by
+	// leaving a rig on; UE 5.8, FMetalCommandEncoder). Nobody watching a show reads them. -LvPassNames keeps them.
+	if (!bEditing && !FParse::Param(CommandLine, TEXT("LvPassNames")))
+	{
+		SetEmitDrawEvents(false);
+	}
+	bKeepTemporaries = FParse::Param(CommandLine, TEXT("LvKeepTemporaries"));
+#endif
 	FParse::Value(CommandLine, TEXT("LvPicture="), PictureFile, false);
 	FParse::Value(CommandLine, TEXT("LvFilmClock="), FilmClockFile, false);
 	PictureStamp = PictureFile.IsEmpty() ? FDateTime::MinValue() : IFileManager::Get().GetTimeStamp(*PictureFile);
@@ -384,6 +394,14 @@ void ULvShowSubsystem::Start(UWorld& InWorld)
 		RenderRate = FMath::Clamp(RenderRate, 1, 120);
 		RenderView = FMath::Clamp(RenderView, 0, 9);
 		FString Path;
+		FString Shows, Text;
+		TSharedPtr<FJsonObject> Told;
+		const TArray<TSharedPtr<FJsonValue>>* Marks = nullptr;
+		if (FParse::Value(CommandLine, TEXT("LvRenderShows="), Shows, false) && FFileHelper::LoadFileToString(Text, *Shows) &&
+			FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text), Told) && Told.IsValid() && Told->TryGetArrayField(TEXT("shows"), Marks))
+		{
+			ReadScreenMarks(*Marks);
+		}
 		if (FParse::Value(CommandLine, TEXT("LvRenderPath="), Path, false))
 		{
 			TArray<FString> Keys;
@@ -1536,8 +1554,75 @@ void ULvShowSubsystem::SetBeamDetail(float Percent)
 	}
 }
 
+void ULvShowSubsystem::ReadScreenMarks(const TArray<TSharedPtr<FJsonValue>>& From)
+{
+	ScreenMarks.Reset();
+	for (const TSharedPtr<FJsonValue>& Entry : From)
+	{
+		const TSharedPtr<FJsonObject>* Mark = nullptr;
+		FScreenMark Read;
+		double Section = -1.0;
+		if (!Entry.IsValid() || !Entry->TryGetObject(Mark) || !(*Mark)->TryGetNumberField(TEXT("at"), Read.At) || !(*Mark)->TryGetStringField(TEXT("screen"), Read.Screen) ||
+			!(*Mark)->TryGetStringField(TEXT("source"), Read.Source))
+		{
+			continue;
+		}
+		(*Mark)->TryGetStringField(TEXT("value"), Read.Value);
+		(*Mark)->TryGetNumberField(TEXT("section"), Section);
+		if (Section >= 0.0)
+		{
+			Read.Screen = LvSectionId(Read.Screen, static_cast<int32>(Section));
+		}
+		Read.Screen.ToUpperInline();
+		ScreenMarks.Add(Read);
+	}
+	ScreenMarks.StableSort([](const FScreenMark& A, const FScreenMark& B) { return A.At < B.At; });
+}
+
+void ULvShowSubsystem::ShowScreensAt(double Place, bool bFollows)
+{
+	// The last mark of each screen up to that place; before its first a screen shows what the show has it show.
+	TMap<FString, FScreenMark> Now;
+	for (const FScreenMark& Mark : ScreenMarks)
+	{
+		if (bFollows && Mark.At <= Place + 1e-3)
+		{
+			Now.Add(Mark.Screen, Mark);
+		}
+	}
+	bool bSame = Now.Num() == ScreensByTimeline.Num();
+	for (const TPair<FString, FScreenMark>& Mark : Now)
+	{
+		const FScreenMark* Was = ScreensByTimeline.Find(Mark.Key);
+		bSame = bSame && Was && Was->At == Mark.Value.At && Was->Source == Mark.Value.Source && Was->Value == Mark.Value.Value;
+	}
+	if (bSame)
+	{
+		return;
+	}
+	ULvScreenFeeds* Feeds = GetWorld() ? GetWorld()->GetSubsystem<ULvScreenFeeds>() : nullptr;
+	for (const TPair<FString, FScreenMark>& Mark : Now)
+	{
+		if (Feeds && Mark.Value.Source == TEXT("film"))
+		{
+			Feeds->SetFilmStart(Mark.Value.Value, Mark.Value.At);
+		}
+	}
+	ScreensByTimeline = MoveTemp(Now);
+	bScreensByTimelineChanged = true;
+	if (GetWorld() && !ScreensFile.IsEmpty())
+	{
+		FollowScreensFile(*GetWorld());
+	}
+}
+
 void ULvShowSubsystem::FollowFilmClock()
 {
+	if (bFilmClockFollows)
+	{
+		const double Now = (FDateTime::UtcNow() - FDateTime(1970, 1, 1)).GetTotalSeconds();
+		ShowScreensAt(FMath::Min(FilmClockAt + (bFilmClockPlays ? FMath::Max(Now - FilmClockEpoch, 0.0) : 0.0), FilmClockUntil), true);
+	}
 	// A few numbers, read as they are ten times a second: a file's time only says in which second it changed.
 	FString Text;
 	TSharedPtr<FJsonObject> Clock;
@@ -1557,9 +1642,20 @@ void ULvShowSubsystem::FollowFilmClock()
 	Clock->TryGetNumberField(TEXT("at"), At);
 	Clock->TryGetNumberField(TEXT("epoch"), Epoch);
 	Clock->TryGetNumberField(TEXT("until"), Until);
+	const TArray<TSharedPtr<FJsonValue>>* Shows = nullptr;
+	ReadScreenMarks(Clock->TryGetArrayField(TEXT("shows"), Shows) ? *Shows : TArray<TSharedPtr<FJsonValue>>());
+	bFilmClockFollows = bFollow;
+	bFilmClockPlays = bPlaying;
+	FilmClockAt = At;
+	FilmClockEpoch = Epoch;
+	FilmClockUntil = Until;
 	if (ULvScreenFeeds* Feeds = GetWorld() ? GetWorld()->GetSubsystem<ULvScreenFeeds>() : nullptr)
 	{
 		Feeds->SetFilmClock(bFollow, bPlaying, At, Epoch, Until);
+	}
+	if (!bFollow)
+	{
+		ShowScreensAt(0.0, false);    // the show's own again
 	}
 }
 
@@ -2186,10 +2282,11 @@ void ULvShowSubsystem::FollowScreensFile(UWorld& World)
 	// Openviz writes the file whenever something about a screen is changed there: what was
 	// changed is taken up while the show runs.
 	const FDateTime Stamp = IFileManager::Get().GetTimeStamp(*ScreensFile);
-	if (Stamp == ScreensStamp)
+	if (Stamp == ScreensStamp && !bScreensByTimelineChanged)
 	{
 		return;
 	}
+	bScreensByTimelineChanged = false;
 	ScreensStamp = Stamp;
 	const TArray<FLvScreenSetting> Settings = ReadScreenSettings(ScreensFile);
 	const FString Shape = ShapeOf(Settings);
@@ -2206,6 +2303,7 @@ void ULvShowSubsystem::FollowScreensFile(UWorld& World)
 		Screens.Reset();
 		ScreensSaid.Reset();
 		SpawnScreens(World, ShowPath);
+		bScreensByTimelineChanged = ScreensByTimeline.Num() > 0;    // over what the file says, at the next look
 		return;
 	}
 	// What each screen, and each section that is a screen, should show now: by its id.
@@ -2235,6 +2333,15 @@ void ULvShowSubsystem::FollowScreensFile(UWorld& World)
 			FWanted& One = Wanted.Add(LvSectionId(Setting.Id, Piece).ToUpper(), FWanted{Section.Source, Section.Value, Section.Nits, Section.Part});
 			One.bMap = Section.bMap;
 			FMemory::Memcpy(One.Map, Section.Map, sizeof(One.Map));
+		}
+	}
+	// A timeline that plays has the say over what it has marks for.
+	for (const TPair<FString, FScreenMark>& Mark : ScreensByTimeline)
+	{
+		if (FWanted* Over = Wanted.Find(Mark.Key))
+		{
+			Over->Source = Mark.Value.Source;
+			Over->Value = Mark.Value.Value;
 		}
 	}
 	int32 Changed = 0;
@@ -2766,6 +2873,33 @@ void ULvShowSubsystem::LoadViews()
 		UE_LOG(LogLvShow, Display, TEXT("LvShow: %d stored view%s (number keys)"), Found, Found == 1 ? TEXT("") : TEXT("s"));
 	}
 }
+
+#if PLATFORM_MAC
+
+extern "C" void* objc_autoreleasePoolPush(void);
+extern "C" void objc_autoreleasePoolPop(void* Pool);
+
+void ULvShowSubsystem::TidyRenderThread()
+{
+	// Building the scene for ray tracing, the engine's RHI thread is lent a handful of objects by macOS every
+	// frame, to be let go of "when the pool is drained", and has no pool: they stayed for good, 14 MB a minute (UE
+	// 5.8, FMetalRHICommandContext::BuildAccelerationStructure; whatever it keeps for longer it retains). So it is given one,
+	// and every few seconds, between two of its own tasks, that one is drained and another opened.
+	if (IsRunningRHIInSeparateThread())
+	{
+		FFunctionGraphTask::CreateAndDispatchWhenReady([]()
+		{
+			static void* Pool = nullptr;    // of that thread, and touched by it alone
+			if (Pool)
+			{
+				objc_autoreleasePoolPop(Pool);
+			}
+			Pool = objc_autoreleasePoolPush();
+		}, TStatId(), nullptr, ENamedThreads::RHIThread);
+	}
+}
+
+#endif
 
 void ULvShowSubsystem::FollowViewsFile()
 {
@@ -3775,6 +3909,13 @@ void ULvShowSubsystem::Tick(float DeltaTime)
 		FollowFilmClock();
 		FollowViewsFile();
 	}
+#if PLATFORM_MAC
+	if (!bEditing && Elapsed >= NextTidy && !bKeepTemporaries)
+	{
+		NextTidy = Elapsed + 5.0;
+		TidyRenderThread();
+	}
+#endif
 	if (Elapsed >= NextFilesLook)
 	{
 		NextFilesLook = Elapsed + 0.5;
@@ -4375,7 +4516,8 @@ bool ULvShowSubsystem::ViewOf(int32 Index, FVector& OutLocation, FRotator& OutRo
 
 void ULvShowSubsystem::PlaceRenderCamera(double Seconds)
 {
-	// Films on screens go by the video's clock too.
+	// What screens show, and films on them, go by the video's clock too.
+	ShowScreensAt(Seconds, true);
 	if (ULvScreenFeeds* Feeds = GetWorld() ? GetWorld()->GetSubsystem<ULvScreenFeeds>() : nullptr)
 	{
 		Feeds->SetFilmTime(Seconds);

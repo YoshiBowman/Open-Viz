@@ -156,6 +156,17 @@ void deck_on_legs(Mesh& mesh, double width, double depth, double height) {
     }
 }
 
+// A guard rail: posts no more than a metre and a half apart, one rail along their tops and one half way up.
+void rail(Mesh& mesh, double length, double across, double height) {
+    const double end = std::max(length * 0.5 - across * 0.5, 0.0), top = std::max(height - across * 0.5, across * 0.5);
+    const int gaps = std::clamp(static_cast<int>(std::ceil(length / 1.5)), 1, 100);
+    for (int i = 0; i <= gaps; ++i) {
+        const double x = -end + 2.0 * end * i / gaps;
+        rod(mesh, {x, 0, 0}, {x, 0, top}, across, 8);
+    }
+    for (const double z : {top, top * 0.5}) rod(mesh, {-length * 0.5, 0, z}, {length * 0.5, 0, z}, across, 8);
+}
+
 void finish(Mesh& mesh, const SetPiece& piece) {
     MeshMaterial material;
     material.name = piece.kind;
@@ -451,7 +462,7 @@ std::vector<MirrorTile> mirror_tiles(const SetPiece& piece) {
 
 bool is_piece_kind(std::string_view kind) {
     return kind == "deck" || kind == "drape" || kind == "truss" || kind == "box" || kind == "person" || kind == "circle" || kind == "corner" || kind == "model" ||
-           kind == "triangle" || kind == "pipe" || kind == "boom" || kind == "crowd" || kind == "stairs" || kind == "mirror" || kind == "ball";
+           kind == "triangle" || kind == "pipe" || kind == "boom" || kind == "crowd" || kind == "stairs" || kind == "rail" || kind == "mirror" || kind == "ball";
 }
 
 SetPiece default_piece(std::string_view kind) {
@@ -491,6 +502,9 @@ SetPiece default_piece(std::string_view kind) {
         shade(0.12f);
     } else if (piece.kind == "stairs") {    // up onto a 60 cm riser: a metre and twenty wide, four steps
         piece.width = 1.2, piece.depth = 1.2, piece.height = 0.6;
+        shade(0.03f);
+    } else if (piece.kind == "rail") {    // along one side of an eight foot deck, 42 inches high
+        piece.width = 2.44, piece.depth = 0.048, piece.height = 1.07;
         shade(0.03f);
     } else if (piece.kind == "mirror") {    // a dressing mirror's size, upright
         piece.width = 1.0, piece.depth = 0.02, piece.height = 2.0;
@@ -533,6 +547,8 @@ Mesh piece_mesh(const SetPiece& piece) {
         const double plate = std::min(width, 3.0);
         box(mesh, {-plate * 0.5, -plate * 0.5, 0}, {plate * 0.5, plate * 0.5, 0.01});
         rod(mesh, {0, 0, 0.01}, {0, 0, std::max(height, 0.02)}, std::min(depth, 0.5), 12);
+    } else if (piece.kind == "rail") {
+        rail(mesh, width, std::min(depth, 0.2), height);
     } else if (piece.kind == "drape") {
         const double fullness = held(piece.fullness, 0.0, 1.0, 0.0);
         if (fullness < 0.01 || !piece.picture.empty()) box(mesh, {-width * 0.5, -0.02, 0}, {width * 0.5, 0.02, height});    // a printed cloth hangs flat

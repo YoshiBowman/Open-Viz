@@ -413,6 +413,9 @@ bool parse_pixel_map(std::string_view text, PixelMap& out, std::string& error) {
             map.wiring = PixelMap::Wiring::Columns;
         } else if (lower == "snake-columns") {
             map.wiring = PixelMap::Wiring::SnakeColumns;
+        } else if (lower == "top-left" || lower == "top-right" || lower == "bottom-left" || lower == "bottom-right") {
+            map.from_bottom = lower[0] == 'b';
+            map.from_right = lower.find("-right") != std::string::npos;
         } else {
             // An order: each of R, G and B once, and at most one W.
             int seen[4] = {0, 0, 0, 0};
@@ -422,7 +425,7 @@ bool parse_pixel_map(std::string_view text, PixelMap& out, std::string& error) {
                 if (which < 0 || seen[which]++) letters = false;
             }
             if (!letters || !seen[0] || !seen[1] || !seen[2]) {
-                error = "\"" + std::string(word) + "\" is neither an order of colours (such as RGB, GRB or RGBW) nor a wiring (rows, snake, columns, snake-columns)";
+                error = "\"" + std::string(word) + "\" is neither an order of colours (such as RGB, GRB or RGBW) nor a wiring (rows, snake, columns, snake-columns) nor a corner (top-left, top-right, bottom-left, bottom-right)";
                 return false;
             }
             map.order.clear();
@@ -438,6 +441,8 @@ bool parse_pixel_map(std::string_view text, PixelMap& out, std::string& error) {
 }
 
 PixelPlace pixel_place(const PixelMap& map, int column, int row) {
+    if (map.from_right) column = map.across - 1 - column;
+    if (map.from_bottom) row = map.down - 1 - row;
     int index = 0;
     switch (map.wiring) {
         case PixelMap::Wiring::Rows: index = row * map.across + column; break;

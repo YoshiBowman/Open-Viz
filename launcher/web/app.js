@@ -2014,6 +2014,7 @@ function piecesPanel(name) {
     boom: [["height", "Height"], ["width", "Base"]],
     crowd: [["width", "Width"], ["depth", "Depth"], ["height", "Height"]],
     stairs: [["width", "Width"], ["depth", "Run"], ["height", "Height"]],
+    rail: [["width", "Length"], ["depth", "Pipe Diameter"], ["height", "Height"]],
     mirror: [["width", "Width"], ["height", "Height"]],
     ball: [["width", "Diameter"]],
     model: [],
@@ -2120,7 +2121,7 @@ function piecesPanel(name) {
       el("details", { class: "how" }, el("summary", {}, "How set pieces are positioned and sized"),
         el("p", {}, el("b", {}, "Axes. "), "X runs toward stage left (house right), Y upstage, Z up. A position is the centre of the piece at floor level."),
         el("p", {}, el("b", {}, "Rigging. "), "Truss and pipes lie along X until rotated, with Z at their underside where fixtures hang. A truss circle lies flat around its centre; a corner's arms run along X and Y; a boom stands on its base."),
-        el("p", {}, el("b", {}, "Stage and people. "), "A drape faces the house and can carry a printed picture (a box or deck too, on its front). Stairs climb upstage to their height, about 18 cm a step, so set in front of a deck they lead onto it. A mirror faces the house until rotated, leans back by its tilt (90° lies on the floor facing up, -90° faces down), and throws beams back; a mirror ball throws a small beam from every tile that is lit, and turns at its speed. A crowd fills its width and depth with people about its height, facing upstage."),
+        el("p", {}, el("b", {}, "Stage and people. "), "A drape faces the house and can carry a printed picture (a box or deck too, on its front). Stairs climb upstage to their height, about 18 cm a step, so set in front of a deck they lead onto it. A guard rail stands on the deck's height; on the Stage tab, select a deck and add one, and it goes along the deck's upstage edge. A mirror faces the house until rotated, leans back by its tilt (90° lies on the floor facing up, -90° faces down), and throws beams back; a mirror ball throws a small beam from every tile that is lit, and turns at its speed. A crowd fills its width and depth with people about its height, facing upstage."),
         el("p", {}, el("b", {}, "3D models. "), "A model's size comes from its file (GLB and glTF in metres, 3DS in millimetres, OBJ as written, FBX and DXF by the units they state): if it is far too large or lying down, set its units and up axis. " +
           "GLB files carry their colours and textures; an OBJ needs its MTL file and textures beside it, and a text glTF its data files, which 3D Model File… brings along. " +
           "From a DXF, faces, meshes and whatever is drawn with a thickness are taken, a colour per layer; plain outlines are not surfaces. DWG and SketchUp files are closed formats: save a DWG as DXF, and export from SketchUp as glTF, OBJ, FBX or DXF."),
@@ -2288,7 +2289,7 @@ function screensPanel(name) {
         const map = target.pixels;
         const sendMap = (changes) => {
           const now = { ...map, ...changes };
-          send({ value: `${now.universe}.${now.address} ${now.across}x${now.down} ${now.order} ${now.wiring}` });
+          send({ value: `${now.universe}.${now.address} ${now.across}x${now.down} ${now.order} ${now.wiring} ${now.start}` });
         };
         const count = (key, what, max) => el("input", { type: "number", class: "narrow", min: "1", max: String(max), step: "1", value: String(map[key]), "aria-label": `${what} of ${label}`,
           onchange: (event) => sendMap({ [key]: Math.round(Number(event.target.value)) }) });
@@ -2297,7 +2298,8 @@ function screensPanel(name) {
         controls.push(field("Universe", count("universe", "Universe", 32767)), field("Address", count("address", "Address", 512)),
           field("Pixels Across", count("across", "Pixels across", 1024)), field("Pixels Down", count("down", "Pixels down", 1024)),
           field("Colour Order", pick("order", "Colour order", ["RGB", "GRB", "BGR", "RBG", "GBR", "BRG", "RGBW", "GRBW"].map((order) => [order, order]))),
-          field("Wiring", pick("wiring", "Wiring", [["rows", "Rows, left to right"], ["snake", "Rows, snake"], ["columns", "Columns, top to bottom"], ["snake-columns", "Columns, snake"]])));
+          field("Wiring", pick("wiring", "Wiring", [["rows", "Row by row"], ["snake", "Rows, snake"], ["columns", "Column by column"], ["snake-columns", "Columns, snake"]])),
+          field("First Pixel", pick("start", "First pixel", [["top-left", "Top Left"], ["top-right", "Top Right"], ["bottom-left", "Bottom Left"], ["bottom-right", "Bottom Right"]])));
       }
       if (target.source === "view") controls.push(cameraFields(target, label, answer.views, send));
       if (["picture", "film", "ndi", "citp", "view"].includes(target.source)) {
@@ -2333,7 +2335,7 @@ function screensPanel(name) {
           "aria-label": `Brightness of ${label} in nits`, onchange: (event) => send({ nits: Number(event.target.value) }) })));
       }
       const reach = !target.pixels ? null : el("p", { class: "help" },
-        `${plural(target.pixels.across * target.pixels.down, "pixel")} from the top left, on ${target.pixels.universes === 1 ? `universe ${target.pixels.universe}` :
+        `${plural(target.pixels.across * target.pixels.down, "pixel")} from the ${target.pixels.start.replace("-", " ")}, on ${target.pixels.universes === 1 ? `universe ${target.pixels.universe}` :
           `universes ${target.pixels.universe}–${target.pixels.universe + target.pixels.universes - 1}`}. A pixel that does not fit in a universe starts the next, as pixel mappers count.`);
       return [el("div", { class: "fields" }, controls), reach];
     };
@@ -2566,7 +2568,7 @@ function projectorsPanel(name) {
         answer.projectors.length ? answer.projectors.map(line) : el("div", { class: "card-body" }, el("p", { class: "muted" }, "No projectors. Add one, then fit it to a screen or place and aim it.")),
         answer.projectors.length ? el("div", { class: "card-body" }, el("p", { class: "help" },
           "Positions are of the lens, from the centre of the stage: X toward stage left, Y upstage, Z up. At 0° a projector throws upstage; positive rotation is counter-clockwise seen from above, a tilt of -90° throws straight down, and a roll of 90° stands the picture upright. Projectors can also be moved in the Unreal Editor. " +
-          "Throw ratio is the distance over the picture's width. Colours need the visualizer to be opened after the show has a projector.")) : null));
+          "Throw ratio is the distance over the picture's width.")) : null));
   };
   gather(api(`/api/show/projectors?name=${encodeURIComponent(name)}`)).then(draw).catch((error) => put(panel, notice(error.message, "error")));
   return panel;
@@ -2731,11 +2733,44 @@ function timelineCard(cues) {
   });
 
   const cueOf = (ident) => cues.data().cues.find((cue) => cue.id === ident);
-  const told = (mark) => mark.view !== undefined ? (mark.view ? `View ${mark.view}` : "Start View") : `${cueOf(mark.cue).number} ${cueName(cueOf(mark.cue), cues.data().scenes)}`.trim();
+  const screenOf = (mark) => (cues.data().screens.find((one) => one.id === mark.screen && one.section === mark.section) || { name: "A screen that is gone" }).name;
+  const shownBy = (mark) => mark.source === "off" ? "Off" : mark.source === "pattern" ? "Test Pattern" : mark.source === "view" ? `Camera at View ${mark.value.split("@")[0]}`
+    : ["picture", "film"].includes(mark.source) ? mark.value.split(/[\\/]/).pop() || "No file" : mark.value || "No stream";
+  const told = (mark) => mark.screen !== undefined ? `${screenOf(mark)}: ${shownBy(mark)}` : mark.view !== undefined ? (mark.view ? `View ${mark.view}` : "Start View") : `${cueOf(mark.cue).number} ${cueName(cueOf(mark.cue), cues.data().scenes)}`.trim();
   const addMark = (what) => send("/api/mark/add", { mark: Object.assign({ at: Math.round(now() * 1000) / 1000 }, what) });
+  // What a screen shows from a mark on: a dialog, for a new mark at the playhead or one that is there.
+  const screenMark = (mark) => dialog(mark.id ? "Edit Screen Mark" : "Add Screen Mark", (close) => {
+    const data = cues.data(), note = el("div", { class: "grow" }), holder = el("div", { class: "fields" }), at = mark.id ? mark.at : Math.round(now() * 1000) / 1000;
+    const wish = { screen: mark.screen || data.screens[0].id, section: mark.screen ? mark.section : data.screens[0].section, source: mark.source || "film", value: mark.value || "" };
+    const key = (one) => `${one.id || one.screen}\u0000${one.section === null ? "" : one.section}`;
+    const which = el("select", { "aria-label": "Screen", autofocus: true, onchange: () => { const [id, section] = which.value.split("\u0000"); Object.assign(wish, { screen: id, section: section === "" ? null : Number(section) }); } },
+      data.screens.map((one) => el("option", { value: key(one), selected: key(one) === key(wish) }, one.name)));
+    const field = (text, control) => el("label", { class: "field" }, el("span", {}, text), control);
+    const draw = () => {
+      const text = (label, placeholder, list) => { const box = el("input", { type: "text", class: "wide", value: wish.value, placeholder, "aria-label": label, autocomplete: "off", spellcheck: "false", list }); box.addEventListener("input", () => { wish.value = box.value.trim(); }); return box; };
+      if (["picture", "film"].includes(wish.source)) {
+        put(holder, field("File", el("span", { class: "badges" }, text("File", "Full path of the file"), el("button", { onclick: busy(null, async () => { const chosen = await api("/api/screen/choose", { json: { kind: wish.source } }); if (chosen.path) { wish.value = chosen.path; draw(); } }, note) }, "Browse…"))),
+          wish.source === "film" ? el("p", { class: "help" }, "The film begins at the mark and runs with the timeline.") : null);
+      } else if (wish.source === "view") put(holder, cameraFields(wish, "the screen", data.views, (chosen) => { Object.assign(wish, chosen); draw(); }));
+      else if (isStream(wish.source)) {
+        const names = el("datalist", { id: "mark-streams" });
+        findStreams(wish.source).then(() => names.replaceChildren(...(STREAMS[wish.source].found || []).map((one) => el("option", { value: one })))).catch(() => {});
+        put(holder, field("Stream", text("Stream", STREAMS[wish.source].placeholder, "mark-streams")), names);
+      } else put(holder);
+    };
+    const source = el("select", { "aria-label": "Source", onchange: () => { Object.assign(wish, { source: source.value, value: "" }); draw(); } },
+      [["film", "Video File"], ["picture", "Picture"], ["ndi", "NDI Stream"], ["citp", "Media Server (CITP)"], ["view", "Camera on Stage"], ["pattern", "Test Pattern"], ["off", "Off"]].map(([value, label]) => el("option", { value, selected: value === wish.source }, label)));
+    const save = el("button", { class: "primary" }, mark.id ? "Save Mark" : "Add Mark");
+    save.addEventListener("click", busy(save, async () => {
+      if (await cues.send(mark.id ? "/api/mark/set" : "/api/mark/add", mark.id ? { id: mark.id, changes: wish } : { mark: { at, ...wish } }, { said: note })) close();
+    }, note));
+    draw();
+    return [[el("div", { class: "fields" }, field("Screen", which), field("Shows", source)), holder, el("p", { class: "help" }, `From ${atText(at)} until the screen's next mark. Before its first mark, and when the timeline is stopped, it shows what is set on the Screens tab.`)],
+      [note, el("button", { onclick: close }, "Cancel"), save]];
+  });
   const drawMarks = () => {
     over.replaceChildren(...line().marks.map((mark) => {
-      const flag = el("button", { class: mark.view !== undefined ? "tape-mark view" : "tape-mark", title: `${told(mark)} at ${atText(mark.at)}. Drag to move it.`, "aria-label": `${told(mark)} at ${atText(mark.at)}` }, el("span", {}, told(mark)));
+      const flag = el("button", { class: mark.screen !== undefined ? "tape-mark screen" : mark.view !== undefined ? "tape-mark view" : "tape-mark", title: `${told(mark)} at ${atText(mark.at)}. Drag to move it.`, "aria-label": `${told(mark)} at ${atText(mark.at)}` }, el("span", {}, told(mark)));
       flag.style.left = share(mark.at);
       flag.addEventListener("pointerdown", (event) => {
         if (event.button !== 0) return;
@@ -2787,7 +2822,8 @@ function timelineCard(cues) {
     const mark = menuButton([icon("plus"), "Add Mark"], [
       ...tapped.map((cue) => ({ label: `Cue ${cue.number} ${cueName(cue, data.scenes)}`.trim(), hint: "At the playhead", run: () => addMark({ cue: cue.id }) })),
       data.cues.length ? "-" : null,
-      ...[0, ...data.views].map((view) => ({ label: view ? `View ${view}` : "Start View", hint: "The camera glides there", run: () => addMark({ view }) }))], { wide: true });
+      ...[0, ...data.views].map((view) => ({ label: view ? `View ${view}` : "Start View", hint: "The camera glides there", run: () => addMark({ view }) })),
+      data.screens.length ? "-" : null, data.screens.length ? { label: "Screen…", hint: "What a screen shows from the playhead on", run: () => screenMark({}) } : null].filter(Boolean), { wide: true });
     const tap = el("button", { disabled: !data.cues.length, title: "Puts the cue after the last one at the playhead. Press it in time with the music while the timeline plays.", onclick: () => {
       const cue = next();
       if (cue) addMark({ cue: cue.id }); else said.replaceChildren(notice("Every cue after the last mark is on the timeline already. Add Mark puts any of them there again.", "warn"));
@@ -2824,10 +2860,11 @@ function timelineCard(cues) {
       const when = el("input", { type: "text", class: "narrow", value: atText(each.at), "aria-label": `${told(each)}: time`, autocomplete: "off" });
       when.addEventListener("change", () => { const value = atTyped(when.value); if (value !== null) send("/api/mark/set", { id: each.id, changes: { at: value } }); else said.replaceChildren(notice("A time is minutes and seconds, such as 1:12.5.", "error")); });
       return el("tr", {}, el("td", {}, when),
+        each.screen !== undefined ? el("td", {}, el("button", { class: "small", title: "Change what the screen shows", onclick: () => screenMark(each) }, `${told(each)}…`)) :
         el("td", {}, el("select", { "aria-label": `At ${atText(each.at)}`, onchange: (event) => { const [kind, value] = event.target.value.split(":"); send("/api/mark/set", { id: each.id, changes: kind === "view" ? { view: Number(value) } : { cue: value } }); } },
           data.cues.map((cue) => el("option", { value: `cue:${cue.id}`, selected: cue.id === each.cue }, `Cue ${cue.number} ${cueName(cue, data.scenes)}`.trim())),
           [...new Set([0, ...data.views, ...(each.view !== undefined ? [each.view] : [])])].sort().map((view) => el("option", { value: `view:${view}`, selected: view === each.view }, view ? `View ${view}` : "Start View")))),
-        el("td", {}, each.view === undefined ? el("span", { class: "muted" }, "Cue's fade") : overBox(each)),
+        el("td", {}, each.screen !== undefined ? el("span", { class: "muted" }, "At once") : each.view === undefined ? el("span", { class: "muted" }, "Cue's fade") : overBox(each)),
         el("td", {}, el("span", { class: "badges" }, el("button", { class: "small", onclick: () => goTo(each.at) }, "Go To"),
           el("button", { class: "small subtle danger icon-only", "aria-label": `Remove ${told(each)} at ${atText(each.at)}`, onclick: () => send("/api/mark/remove", { id: each.id }) }, icon("trash")))));
     };
@@ -2991,19 +3028,35 @@ function cuesPanel(name) {
         el("div", { class: "fields" }, labelled3("Moves To", scene), labelled3("Every (s)", seconds), labelled3("Movement", shape), labelled3("Across the Rig", spread), labelled3("Runs", order)), told],
         [cue.effect ? el("button", { class: "subtle danger", onclick: () => keep(null) }, "Remove Effect") : null, el("button", { onclick: close }, "Cancel"), save].filter(Boolean)];
     });
+    // Intensity and position may take times of their own: heads that move for five seconds under light that is there in one.
+    const timesDialog = (cue) => dialog(`Fade Times of Cue ${cue.number}`, (close) => {
+      const told = el("div"), box = (key, label) => el("input", { type: "text", class: "narrow", inputmode: "decimal", value: cue[key] === null ? "" : String(cue[key]), placeholder: String(cue.fade), "aria-label": label, autocomplete: "off" });
+      const light = box("intensity_fade", "Intensity, seconds"), move = box("position_fade", "Position, seconds"), save = el("button", { class: "primary" }, "Apply");
+      light.autofocus = true;
+      save.addEventListener("click", async () => {
+        const seconds = (input) => input.value.trim() === "" ? null : Number(input.value.trim().replace(",", "."));
+        const changes = { intensity_fade: seconds(light), position_fade: seconds(move) };
+        if (Object.values(changes).some((value) => Number.isNaN(value))) { told.replaceChildren(notice("Enter a time in seconds, or leave the field empty.", "bad")); return; }
+        if (await send("/api/cue/set", { id: cue.id, changes }, { said: told })) close();
+      });
+      return [[el("p", { class: "help" }, `Colour, zoom and everything else that fades takes the cue's own ${cue.fade} s. A field left empty takes that too.`),
+        el("div", { class: "fields" }, labelled3("Intensity (s)", light), labelled3("Position (s)", move)), told], [el("button", { onclick: close }, "Cancel"), save]];
+    });
+    const ownTimes = (cue) => [[cue.intensity_fade, "Int."], [cue.position_fade, "Pos."]].filter(([value]) => value !== null).map(([value, label]) => `${label} ${value}`).join(", ");
     const labelled3 = (label, control) => el("label", { class: "field" }, el("span", {}, label), control);
     const cueRow = (cue) => {
       const label = `Cue ${cue.number}`;
       const change = (changes, options) => send("/api/cue/set", { id: cue.id, changes }, options);
       const quiet = async (key, value) => { if (await change({ [key]: value }, { quiet: true })) cue[key] = value; };
       const after = typed(cue.follow === null ? "" : String(cue.follow), `${label}: follows after, seconds`, "narrow", (box) => { const value = asNumber(box, "The time"); if (value !== null) quiet("follow", value); }, { inputmode: "decimal", hidden: cue.follow === null });
-      const follow = el("select", { "aria-label": `${label}: what the next cue waits for`, onchange: (event) => change({ follow: event.target.value === "go" ? null : Math.max(cue.fade, 5) }) },
+      const follow = el("select", { "aria-label": `${label}: what the next cue waits for`, onchange: (event) => change({ follow: event.target.value === "go" ? null : Math.max(cue.fade, cue.intensity_fade || 0, cue.position_fade || 0, 5) }) },
         el("option", { value: "go", selected: cue.follow === null }, "On Go"), el("option", { value: "time", selected: cue.follow !== null }, "After (s)"));
       return el("tr", { "data-cue": cue.id },
         el("td", {}, typed(String(cue.number), `${label}: number`, "narrow", (box) => { const value = asNumber(box, "A cue's number"); if (value !== null) change({ number: value }); }, { inputmode: "decimal" })),
         el("td", {}, typed(cue.name, `${label}: name`, "mid", (box) => quiet("name", box.value.trim()), { placeholder: cueName(cue, data.scenes) })),
         el("td", {}, el("select", { "aria-label": `${label}: scene`, onchange: (event) => change({ scene: event.target.value }) }, data.scenes.map((scene) => el("option", { value: scene.id, selected: scene.id === cue.scene }, scene.name)))),
-        el("td", {}, typed(String(cue.fade), `${label}: fade, seconds`, "narrow", (box) => { const value = asNumber(box, "A fade"); if (value !== null) quiet("fade", value); }, { inputmode: "decimal" })),
+        el("td", {}, el("span", { class: "badges nowrap" }, typed(String(cue.fade), `${label}: fade, seconds`, "narrow", (box) => { const value = asNumber(box, "A fade"); if (value !== null) quiet("fade", value); }, { inputmode: "decimal" }),
+          el("button", { class: ownTimes(cue) ? "small on-mark" : "small", title: "Times of their own for intensity and position", "aria-label": `${label}: fade times of intensity and position`, onclick: () => timesDialog(cue) }, ownTimes(cue) || "Split…"))),
         el("td", {}, el("button", { class: cue.effect ? "small on-mark" : "small", title: cue.effect ? "The rig swings between this cue's scene and another while the cue is in" : "Has the rig swing between this cue's scene and another", onclick: () => effectDialog(cue) },
           cue.effect ? `${(data.scenes.find((scene) => scene.id === cue.effect.scene) || {}).name}, ${cue.effect.seconds} s` : "Add…")),
         el("td", {}, el("span", { class: "badges" }, follow, after)),
@@ -3277,6 +3330,16 @@ function controlPanel(name) {
       opened: () => [],
       tracker: () => [number("tracker", "Tracker"), field("It", pick(`${label}: enters or leaves`, [["enters", "Enters"], ["leaves", "Leaves"]], when.edge, (edge) => setWhen({ edge }))), number("x0", "X from (m)"), number("x1", "X to (m)"), number("y0", "Y from (m)"), number("y1", "Y to (m)")],
     }[when.kind]();
+    // What has to be so as well for the rule to go off.
+    const conditions = rule.only.map((row, index) => {
+      const name = `${label}, condition ${index + 1}`, setOnly = (changes) => change({ only: rule.only.map((other, at) => at === index ? { ...other, ...changes } : other) });
+      const box = (key, text) => field(text, typed(String(row[key]), `${name}: ${text}`, "narrow", (input) => { const value = asNumber(input, text); if (value !== null) setOnly({ [key]: value }); }, { inputmode: "decimal" }));
+      return el("div", { class: "fields deed" }, row.kind === "dmx"
+        ? [box("universe", "Only While Universe"), box("slot", "Address"), field("Is", pick(`${name}: at least or below`, [["from", "At Least"], ["below", "Below"]], row.is, (is) => setOnly({ is }))), box("level", "Level (1–255)")]
+        : [field("Only While", pick(`${name}: cue`, [["", "Any Cue"], ...data.choices.cue.map((entry) => [entry.value, entry.label])], row.cue, (cue) => setOnly({ cue }))), field("Is", pick(`${name}: in or not`, [["in", "Running"], ["out", "Not Running"]], row.is, (is) => setOnly({ is })))],
+      el("button", { class: "small subtle danger icon-only", "aria-label": `Remove condition ${index + 1}`, onclick: () => change({ only: rule.only.filter((other, at) => at !== index) }) }, icon("trash")));
+    });
+    const addOnly = (row) => change({ only: [...rule.only, row] });
     const follows = when.kind === "fader" || when.kind === "midi_fader";
     const kinds = follows ? ["level"] : ["press", "switch", "level"];
     const deeds = rule.then.map((deed, index) => {
@@ -3291,11 +3354,14 @@ function controlPanel(name) {
     return el("div", { class: "entry" },
       el("div", { class: "entry-head" },
         el("button", { class: "switch", role: "switch", "aria-checked": String(rule.on), "aria-label": `${label} on`, onclick: () => change({ on: !rule.on }) }),
-        el("span", { class: "badge" }, { dmx: "DMX Level", fader: "DMX Fader", osc: "OSC Message", cue: "Cue Starts", opened: "Show Opened", tracker: "Tracker" }[when.kind]),
+        el("span", { class: "badge" }, { dmx: "DMX Level", fader: "DMX Fader", osc: "OSC Message", cue: "Cue Starts", opened: "Show Opened", tracker: "Tracker", midi: "MIDI Button", midi_fader: "MIDI Fader" }[when.kind]),
         typed(rule.name, `${label}: name`, "rule-name", (box) => change({ name: box.value.trim() }), { placeholder: summary(rule) }), el("span", { class: "grow" }),
+        rule.only.length >= 4 ? null : menuButton([icon("plus"), "Add Condition"], [
+          { label: "DMX Level", hint: "Only while an address on the console is up, or down", run: () => addOnly({ kind: "dmx" }) },
+          { label: "Cue", hint: "Only while a cue is running, or not", run: () => addOnly({ kind: "cue" }) }], { class: "small", wide: true }),
         el("button", { class: "small", disabled: rule.then.length >= 8, onclick: () => change({ then: [...rule.then, follows ? { action: "haze" } : { action: "view", value: "1" }] }) }, icon("plus"), "Add Action"),
         el("button", { class: "small subtle danger", onclick: () => send("/api/rule/remove", { id: rule.id }) }, icon("trash"), "Remove")),
-      waits.length ? el("div", { class: "fields" }, waits) : null,
+      waits.length ? el("div", { class: "fields" }, waits) : null, conditions,
       deeds.length ? deeds : el("p", { class: "muted small-text" }, "Does nothing yet: use Add Action."));
   };
 
@@ -3305,7 +3371,7 @@ function controlPanel(name) {
     for (const row of data.controls) pads[row.id] = pad(row);
     const add = (control) => { controlEditing = true; send("/api/control/add", { control }); };
     const addRule = (when, then) => send("/api/rule/add", { rule: { when, then } });
-    const needs = (kind) => data.rules.some((rule) => rule.on && kind.includes(rule.when.kind));
+    const needs = (kind) => data.rules.some((rule) => rule.on && [rule.when, ...rule.only.filter((row) => row.kind === "dmx")].some((row) => kind.includes(row.kind)));
     const toConnections = (text) => el("button", { class: "link", onclick: () => go("connections") }, text);
     put(panel, said,
       el("div", { class: "card" },
@@ -3344,6 +3410,7 @@ function controlPanel(name) {
         el("p", {}, el("b", {}, "Controls. "), "A button does its action; one for something that is on or off turns it over, and one for a level sets it. A switch and a fader show how things stand and follow when they are changed elsewhere."),
         el("p", {}, el("b", {}, "Console faders and keys. "), "Patch a spare dimmer on the console at an address nothing else uses and give the rule that address, or use Learn and move it. A level that is up already when the show opens counts as nothing new; a fader is taken up where it stands."),
         el("p", {}, el("b", {}, "MIDI controllers. "), "Switch on Receive MIDI under Connections, then add the rule and use Learn. Buttons send notes or controllers; most faders send controllers, motor faders pitch bend."),
+        el("p", {}, el("b", {}, "Conditions. "), "A rule with conditions goes off only if all of them hold at that moment. One that follows a fader stands still while they do not, and takes the fader up again when it next moves."),
         el("p", {}, el("b", {}, "Several actions. "), "Each can wait some seconds. A rule that sets itself off is stopped after forty actions a second."),
         el("p", {}, el("b", {}, "Areas on stage. "), "In metres: X runs toward stage left, Y upstage, 0, 0 the centre of the rig.")));
     follow(data.state);
@@ -3531,6 +3598,8 @@ function paperPanel(detail, settings) {
       el("span", { class: "small-text faint" }, "PNG or JPEG, at the head of the title block and of the lists."));
     const dimensions = el("input", { type: "checkbox", checked: e.dimensions });
     dimensions.addEventListener("change", () => change({ dimensions: dimensions.checked }));
+    const spacing = el("input", { type: "checkbox", checked: e.spacing });
+    spacing.addEventListener("change", () => change({ spacing: spacing.checked }));
     const labels = el("select", { "aria-label": "Fixture labels" }, answer.labels.map((key) => el("option", { value: key, selected: key === e.labels }, LABELS[key])));
     labels.addEventListener("change", () => change({ labels: labels.value }));
     const notes = el("textarea", { rows: "3", class: "wide", "aria-label": "Notes", placeholder: "Notes on every sheet: trim heights, power, contacts…" }, e.notes);
@@ -3642,7 +3711,8 @@ function paperPanel(detail, settings) {
           el("div", { class: "fields" }, el("span", { class: "small-text faint" }, "Plot sheets"), answer.sheets.map((key) => tick("sheets", key, SHEETS[key], e.sheets[key]))),
           el("div", { class: "fields" }, el("span", { class: "small-text faint" }, "Lists"), answer.lists.map((key) => tick("lists", key, LISTS[key], e.lists[key]))),
           el("div", { class: "fields" }, field("Fixture Labels on the Plan", labels),
-            el("label", { class: "check", title: "On the plot: how long each truss is, how high its underside hangs and how far upstage it is" }, dimensions, "Truss Dimensions")))),
+            el("label", { class: "check", title: "On the plot: how long each truss is, how high its underside hangs and how far upstage it is" }, dimensions, "Truss Dimensions"),
+            el("label", { class: "check", title: "On the plan: along each truss, from its end to the first fixture and from each fixture to the next" }, spacing, "Fixture Spacing")))),
       focusCard,
       el("div", { class: "card" }, el("div", { class: "card-head" }, el("div", {}, el("h3", {}, "Fixture Types"), el("div", { class: "sub" }, "Shorter names for the key and lists, and types to leave off paper."))),
         el("div", { class: "card-body" }, el("div", { class: "tablewrap" }, el("table", {},
@@ -5008,7 +5078,7 @@ function renderConnections() {
 // What each quality preset sets. A preset shows as chosen when all of its settings are as it has them.
 const PRESETS = {
   Performance: { beams: "cone", beam_detail: 50, beam_shadows: false, shadows: false, megalights: true },
-  Balanced: { beams: "cone", beam_detail: 100, beam_shadows: true, shadows: false, megalights: true },
+  Balanced: { beams: "cone", beam_detail: 75, beam_shadows: true, shadows: true, megalights: true },
   Quality: { beams: "cone", beam_detail: 100, beam_shadows: true, shadows: true, megalights: true },
 };
 
@@ -5074,9 +5144,7 @@ function renderVisualizer() {
         toggle("adapt_beams", "Adaptive beam resolution", renderVisualizer)),
       setting("Beam Shadows", "Truss, set pieces and screens cut the beams passing through them. Costs frame rate only for beams with something in them.",
         toggle("beam_shadows", "Beam shadows", renderVisualizer)),
-      setting("Surface Shadows", "Every beam casts shadows on the floor and set. Costs frame rate.", toggle("shadows", "Surface shadows", renderVisualizer)),
-      setting("Colour Gobos on Surfaces", "Coloured gobos and split colours land on the floor and set in colour; otherwise they show in colour in the haze and only as brightness on surfaces. Costs some frame rate. Applies the next time the visualizer opens; the first time, Unreal may prepare its shaders for a few minutes.",
-        toggle("surface_colour", "Colour gobos on surfaces", renderVisualizer)),
+      setting("Surface Shadows", "What stands in a beam casts its shadow on the floor and the set. Needs MegaLights; without it, shadows cost a great deal.", toggle("shadows", "Surface shadows", renderVisualizer)),
       setting("MegaLights", `Unreal's renderer for many lights at once; much faster with large rigs. ${onMac() ? "Experimental on macOS." : "Experimental in Unreal 5.8."}`, toggle("megalights", "MegaLights", renderVisualizer)),
       setting("Preview Fixture Count", "How many fixtures a fixture preview hangs in a row.",
         slider("preview_count", 1, 24, 1, (value) => String(value), renderVisualizer))));

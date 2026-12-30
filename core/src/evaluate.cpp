@@ -351,6 +351,21 @@ bool attribute_fades(const std::string& attribute) {
     return false;
 }
 
+char fade_kind(const std::string& attribute) {
+    for (const char* intensity : {"Dimmer", "ForegroundDimmer", "BackgroundDimmer", "HSB_Brightness", "CIE_Brightness"}) {
+        if (attribute == intensity) return 'i';
+    }
+    for (const char* place : {"Pan", "Tilt", "PanRotate", "TiltRotate"}) {
+        if (attribute == place) return 'p';
+    }
+    return attribute.rfind("XYZ_", 0) == 0 || attribute.rfind("Rot_", 0) == 0 ? 'p' : 'o';
+}
+
+char channel_fade_kind(const DmxChannel& channel) {
+    const size_t first = channel.initial_logical >= 0 ? static_cast<size_t>(channel.initial_logical) : 0;
+    return first < channel.logical_channels.size() ? fade_kind(channel.logical_channels[first].attribute) : 'o';
+}
+
 bool channel_fades(const DmxChannel& channel) {
     const size_t first = channel.initial_logical >= 0 ? static_cast<size_t>(channel.initial_logical) : 0;
     if (first >= channel.logical_channels.size()) return false;

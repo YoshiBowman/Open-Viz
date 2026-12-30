@@ -128,6 +128,10 @@ private:
 // it. GDTF has a Snap of its own for this, but most files say "No" of every channel, gobo wheels
 // and shutters among them, so an attribute that is not known to fade is taken to jump.
 VIZCORE_API bool attribute_fades(const std::string& attribute);
+// What an attribute that fades belongs to, for cues that give intensity and position times of
+// their own: 'i' intensity, 'p' where a fixture points or stands, 'o' everything else (colour, beam).
+VIZCORE_API char fade_kind(const std::string& attribute);
+VIZCORE_API char channel_fade_kind(const DmxChannel& channel);
 // The same of a channel: its first function's attribute, unless the file says the channel snaps.
 VIZCORE_API bool channel_fades(const DmxChannel& channel);
 

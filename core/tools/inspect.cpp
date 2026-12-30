@@ -437,6 +437,7 @@ void add_pixel_rows(const FixtureType& type, size_t mode_index, std::vector<std:
 // DMX break of every fixture on stage:
 //   frame <uuid> <universe> <address> <levels at rest: its defaults, dark> <its defaults with its dimmers full>   (hexadecimal, a byte a slot)
 //   fades <uuid> <universe> <address> <slots>    e.g. "1+2,3+4,6": from 1, the bytes of one channel joined, most significant first
+//   kinds <uuid> <universe> <address> <letters>  a letter for each of those: i intensity, p position, o the rest (fade_kind in evaluate.h)
 // Whatever `fades` does not list jumps (channel_fades in evaluate.h).
 int channels_of(const std::string& path, const std::string& library_dir) {
     Archive archive;
@@ -453,7 +454,7 @@ int channels_of(const std::string& path, const std::string& library_dir) {
     std::map<std::string, GdtfResult> types;    // as patch() keeps them
     struct Break {
         int number = 1;
-        std::string home, full, fades;
+        std::string home, full, fades, kinds;
     };
     std::map<std::pair<std::string, size_t>, std::vector<Break>> laid_out;    // by type and mode: a rig has few of them
     for (const RigFixture& fixture : rig_of(result.scene, path, library_dir)) {
@@ -508,6 +509,7 @@ int channels_of(const std::string& path, const std::string& library_dir) {
                         if (channel.dmx_break != number || channel.offsets.empty() || !channel_fades(type.fixture.modes[mode].channels[static_cast<size_t>(channel.channel)])) continue;
                         if (!one.fades.empty()) one.fades += ',';
                         for (size_t i = 0; i < channel.offsets.size(); ++i) one.fades += (i ? "+" : "") + std::to_string(channel.offsets[i]);
+                        one.kinds += channel_fade_kind(type.fixture.modes[mode].channels[static_cast<size_t>(channel.channel)]);
                     }
                     breaks.push_back(one);
                 }
@@ -532,7 +534,8 @@ int channels_of(const std::string& path, const std::string& library_dir) {
             if (universe <= 0 || one.home.empty()) continue;
             std::printf("frame\t%s\t%d\t%d\t%s\t%s\n", field(fixture.uuid).c_str(), universe, address, one.home.c_str(), one.full.c_str());
             if (fixture.placed) std::printf("place\t%s\t%.0f\t%.0f\n", field(fixture.uuid).c_str(), fixture.world.o[0], fixture.world.o[1]);    // for effects that run across the rig
-            if (!one.fades.empty()) std::printf("fades\t%s\t%d\t%d\t%s\n", field(fixture.uuid).c_str(), universe, address, one.fades.c_str());
+            if (!one.fades.empty()) std::printf("fades\t%s\t%d\t%d\t%s\nkinds\t%s\t%d\t%d\t%s\n", field(fixture.uuid).c_str(), universe, address, one.fades.c_str(),
+                                                field(fixture.uuid).c_str(), universe, address, one.kinds.c_str());
         }
     }
     return 0;

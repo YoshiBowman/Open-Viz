@@ -5,7 +5,8 @@ Both are kept beside the show in `<show>.control.json`:
 
     {"controls": [{"id": "control-1", "kind": "button" | "switch" | "fader", "label", "colour",
                    "action", "value", "level"}],
-     "rules": [{"id": "rule-1", "name", "on": true, "when": {"kind", ...}, "then": [{"action", "value", "level", "after"}]}]}
+     "rules": [{"id": "rule-1", "name", "on": true, "when": {"kind", ...}, "only": [{"kind", ...}],
+                "then": [{"action", "value", "level", "after"}]}]}
 
 An action (ACTIONS) is one thing Openviz can do: show a view, start a cue, set the haze, hide a group,
 send OSC. Some are pressed, some are on or off, some take a level from 0 to 1; `value` says which view, cue
@@ -23,7 +24,9 @@ A rule waits for one thing (WHENS):
     opened    the show has been opened in the visualizer
     tracker   a PosiStageNet tracker enters an area of the stage, or leaves it
 
-and then does up to eight actions, each at once or some seconds after. Rules only work for the show that is
+and then does up to eight actions, each at once or some seconds after. It may do so `only` while up to four other things
+are so, all of them, as it goes off (ONLY): a slot's level is at least so much ("from") or less ("below"), a cue is in or
+not ("in", "out"; no cue named: any). A level nobody has sent yet is neither. Rules only work for the show that is
 being watched, or whose cues are running.
 
 `Logic` is told what happens and the time, and answers with what is to be done: it has no clock, no
@@ -62,6 +65,8 @@ ACTIONS = {
 KINDS = {"button": ("press", "switch", "level"), "switch": ("switch", "level"), "fader": ("level",)}    # which actions each kind of control can have
 COLOURS = ("", "red", "amber", "green", "blue", "violet")
 WHENS = ("dmx", "fader", "midi", "midi_fader", "osc", "cue", "opened", "tracker")
+ONLY = ("dmx", "cue")    # what a rule can be held to
+MOST_ONLY = 4
 FADERS = ("fader", "midi_fader")    # those that give their actions a level
 MIDI = {"midi": ("note", "cc", "program"), "midi_fader": ("cc", "bend")}    # the messages each can wait for
 VIEWS = tuple("0123456789") + ("top", "front", "side")
@@ -186,11 +191,30 @@ def check_when(when):
     return out
 
 
+def check_only(row):
+    """One thing that has to be so for a rule to go off."""
+    if not isinstance(row, dict) or row.get("kind") not in ONLY:
+        raise ControlError("A rule can depend on a DMX level or on a cue.")
+    if row["kind"] == "cue":
+        if row.get("is", "in") not in ("in", "out"):
+            raise ControlError("A cue is in or not.")
+        return {"kind": "cue", "cue": _text(row.get("cue", ""), 200, "Choose a cue."), "is": row.get("is", "in")}
+    if row.get("is", "from") not in ("from", "below"):
+        raise ControlError("A level is at least so much, or below it.")
+    return {"kind": "dmx", "universe": int(_number(row.get("universe", 1), 1, 32767, "A universe is a number from 1 to 32767.")),
+            "slot": int(_number(row.get("slot", 1), 1, 512, "An address is a number from 1 to 512.")),
+            "level": int(_number(row.get("level", 128), 1, 255, "A DMX level to compare with is between 1 and 255.")), "is": row.get("is", "from")}
+
+
 def check_rule(row):
     when = check_when(row.get("when"))
     then = row.get("then", [])
     if not isinstance(then, list) or len(then) > MOST_DEEDS or any(not isinstance(deed, dict) for deed in then):
         raise ControlError(f"A rule does up to {MOST_DEEDS} things.")
+    only = row.get("only", [])
+    if not isinstance(only, list) or len(only) > MOST_ONLY:
+        raise ControlError(f"A rule can have up to {MOST_ONLY} conditions.")
+    only = [check_only(entry) for entry in only]
     deeds = []
     for deed in then:
         checked = check_action(deed)
@@ -200,7 +224,7 @@ def check_rule(row):
         deeds.append(checked)
     if not isinstance(row.get("on", True), bool):
         raise ControlError("A rule is on or off.")
-    return {"name": _text(row.get("name", ""), 80, "A rule's name can be up to 80 characters."), "on": row.get("on", True), "when": when, "then": deeds}
+    return {"name": _text(row.get("name", ""), 80, "A rule's name can be up to 80 characters."), "on": row.get("on", True), "when": when, "only": only, "then": deeds}
 
 
 def read(kept):
@@ -249,6 +273,8 @@ class Logic:
 
     def __init__(self, rules=()):
         self.levels = {}      # (universe, slot): its last level
+        self.stands = {}      # the same, for conditions: with everything that came in at once already in it
+        self.cue_in = None    # the cue that is in, or None
         self.held = {}        # (channel, controller) of a MIDI controller used as a button: whether it is down
         self.inside = {}      # rule id: whether its tracker is in its area
         self.waiting = []     # (when, order, deed)
@@ -266,10 +292,29 @@ class Logic:
 
     def slots(self):
         """The DMX slots the rules look at: [(universe, slot)]."""
-        return sorted({(rule["when"]["universe"], rule["when"]["slot"]) for rule in self.rules if rule["when"]["kind"] in ("dmx", "fader")})
+        return sorted({(row["universe"], row["slot"]) for rule in self.rules for row in [rule["when"], *rule.get("only", [])] if row["kind"] in ("dmx", "fader")})
+
+    def stand(self, levels):
+        """What came in together, [(universe, slot, level)], before any of it sets a rule off: a console's cue moves a
+        key and the level it depends on in one packet."""
+        self.stands.update(((universe, slot), level) for universe, slot, level in levels)
+
+    def _so(self, rule):
+        """Whether everything a rule depends on is so."""
+        for row in rule.get("only", []):
+            if row["kind"] == "cue":
+                holds = (self.cue_in is not None if not row["cue"] else self.cue_in == row["cue"]) == (row["is"] == "in")
+            else:
+                level = self.stands.get((row["universe"], row["slot"]))
+                holds = level is not None and (level >= row["level"]) == (row["is"] == "from")
+            if not holds:
+                return False
+        return True
 
     def _do(self, rule, now, level=None):
         out = []
+        if not self._so(rule):
+            return out
         for deed in rule["then"]:
             made = {"action": deed["action"], "value": deed["value"], "level": deed["level"] if level is None else level, "rule": rule["id"]}
             if deed["after"] > 0:
@@ -283,7 +328,7 @@ class Logic:
         """A slot has a new level. The first one heard of a slot is where it stands, not a move: a rule that
         waits for a level is not set off by a console that was there already. A fader is taken up as it stands."""
         before = self.levels.get((universe, slot))
-        self.levels[(universe, slot)] = level
+        self.levels[(universe, slot)] = self.stands[(universe, slot)] = level
         out = []
         for rule in self.rules:
             when = rule["when"]

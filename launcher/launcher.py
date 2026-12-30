@@ -112,7 +112,7 @@ DEFAULTS = {
     "window": "windowed",          # windowed or fullscreen
     "resolution": "1600x900",
     "megalights": True,
-    "shadows": False,
+    "shadows": True,
     "exposure": -8.0,              # stops; photometric fixtures need about -8
     "haze": 0.06,                  # fog density
     "haze_drift": 0.4,             # how unevenly the haze hangs in the beams: 0 even, 1 thinning to nothing in places
@@ -129,7 +129,6 @@ DEFAULTS = {
     "floor_shade": 0.14,           # its colour, 0 black to 1 white
     "bloom": 0.675,                # how far bright parts glow into what is around them (the engine's bloom; 0.675 its own)
     "motion_blur": True,           # what moves fast is blurred along its path
-    "surface_colour": False,       # coloured gobos and split colours land in colour on surfaces (the engine's colour light-function atlas)
     "idle_look": True,             # light fixtures at their defaults until DMX arrives
     "preview_count": 6,
     "mouse_look": "hold",          # hold: the view turns while the right button is held; always: game style
@@ -474,7 +473,7 @@ class Launcher(stage.Stage, presentation.Presentation):
         for key, value in changes.items():
             if key not in DEFAULTS:
                 raise Problem(f"There is no setting named {key}.")
-            if key in ("megalights", "shadows", "beam_shadows", "floor_beams", "adapt_beams", "rig_haze", "idle_look", "invert_y", "motion_blur", "surface_colour", "update_check"):
+            if key in ("megalights", "shadows", "beam_shadows", "floor_beams", "adapt_beams", "rig_haze", "idle_look", "invert_y", "motion_blur", "update_check"):
                 if not isinstance(value, bool):
                     raise Problem(f"{key} must be on or off.")
             elif key == "protocol":
@@ -1212,6 +1211,7 @@ class Launcher(stage.Stage, presentation.Presentation):
         "boom": {"label": "Boom", "size": (450.0, 48.0, 3000.0), "grey": 0.04, "at": (0.0, 0.0, 0.0)},
         "crowd": {"label": "Crowd", "size": (12000.0, 8000.0, 1750.0), "grey": 0.12, "at": (0.0, -9000.0, 0.0)},
         "stairs": {"label": "Stairs", "size": (1200.0, 1200.0, 600.0), "grey": 0.03, "at": (0.0, -2000.0, 0.0)},
+        "rail": {"label": "Guard rail", "size": (2440.0, 48.0, 1070.0), "grey": 0.03, "at": (0.0, 1190.0, 600.0)},    # on the edge of a new deck
         "mirror": {"label": "Mirror", "size": (1000.0, 20.0, 2000.0), "grey": 0.9, "at": (0.0, 2000.0, 0.0)},
         "ball": {"label": "Mirror ball", "size": (500.0, 500.0, 500.0), "grey": 0.9, "at": (0.0, 0.0, 5000.0), "spin": 1.5},
         "model": {"label": "Model", "size": (1000.0, 1000.0, 1000.0), "grey": 0.5, "at": (0.0, 0.0, 0.0)},
@@ -1228,7 +1228,7 @@ class Launcher(stage.Stage, presentation.Presentation):
         """A set piece as it should be, or a Problem saying what is wrong with it. What is missing is as its kind usually is."""
         kind = entry.get("kind")
         if kind not in cls.PIECES:
-            raise Problem("A set piece must be a deck, stairs, drape, truss, truss circle, truss corner, triangle truss, pipe, boom, box, person, crowd, mirror, mirror ball or model.")
+            raise Problem("A set piece must be a deck, stairs, guard rail, drape, truss, truss circle, truss corner, triangle truss, pipe, boom, box, person, crowd, mirror, mirror ball or model.")
         usual = cls.PIECES[kind]
 
         def number(key, otherwise, low, high, wrong):
@@ -1889,20 +1889,6 @@ class Launcher(stage.Stage, presentation.Presentation):
                 stream.write(data)
             os.replace(target + ".part", target)
         return {"file": file, "mode": show_laser.MODE, "channels": show_laser.CHANNELS}
-
-    @staticmethod
-    def _has_show_laser(mvr_path):
-        """Whether a show has one of Openviz's show lasers: added here, or in the rig file."""
-        with contextlib.suppress(OSError):
-            for ending in (".edits.xml", ".types.xml"):
-                if os.path.exists(mvr_path[:-4] + ending):
-                    with open(mvr_path[:-4] + ending, encoding="utf-8", errors="replace") as handle:
-                        if "Openviz@Show Laser" in handle.read():
-                            return True
-        with contextlib.suppress(OSError, zipfile.BadZipFile):
-            with zipfile.ZipFile(mvr_path) as archive:
-                return any(entry.startswith("Openviz@Show Laser") for entry in archive.namelist())
-        return False
 
     def share_stand_in(self, name, spec, rid):
         """Fetches a fixture from GDTF Share into the library and has it stand in for a type of a show."""
@@ -2586,12 +2572,7 @@ class Launcher(stage.Stage, presentation.Presentation):
         for row in rows:
             if row["source"] == "view" and int(row["value"].split("@")[0]) not in views:
                 row["trouble"] = f"view {row['value'].split('@')[0]} is not stored yet"
-        return {"name": name, "projectors": rows, "screens": screens, "views": views, "sources": list(PROJECTOR_SOURCES), "colour": self._projectors_in_colour(path)}
-
-    def _projectors_in_colour(self, mvr_path):
-        """Whether a show's projectors throw in colour: the visualizer is started with the engine's
-        light function atlas in colour where a show has one that is not off."""
-        return any(row["source"] != "off" for row in self._projector_list(mvr_path))
+        return {"name": name, "projectors": rows, "screens": screens, "views": views, "sources": list(PROJECTOR_SOURCES)}
 
     @staticmethod
     def _aimed(row, target):
@@ -3334,10 +3315,10 @@ class Launcher(stage.Stage, presentation.Presentation):
                     if value not in paperwork.PAPER_LABELS:
                         raise Problem("Labels must be ID and address, ID, address, purpose or none.")
                     edits["labels"] = value
-                elif key == "dimensions":
+                elif key in ("dimensions", "spacing"):
                     if not isinstance(value, bool):
-                        raise Problem("Truss dimensions are on the plot or not.")
-                    edits["dimensions"] = value
+                        raise Problem("Truss dimensions and fixture spacing are on the plot or not.")
+                    edits[key] = value
                 elif key == "focus":
                     if value not in paperwork.PAPER_FOCUS:
                         raise Problem("Focus points on the plot are marked, marked with lines, or left off.")
@@ -3386,6 +3367,8 @@ class Launcher(stage.Stage, presentation.Presentation):
                 kept["labels"] = edits["labels"]
             if not edits["dimensions"]:
                 kept["dimensions"] = False
+            if edits["spacing"]:
+                kept["spacing"] = True
             if edits["focus"] != usual["focus"]:
                 kept["focus"] = edits["focus"]
             if edits["logo"]:
@@ -3991,10 +3974,6 @@ class Launcher(stage.Stage, presentation.Presentation):
         command += [f"-LvExposure={settings['exposure']:g}", f"-LvHaze={settings['haze']:g}",
                     f"-LvAmbient={settings['house_lights']:g}", f"-LvBeams={settings['beams']}", f"-LvBeamRes={settings['beam_detail']}", f"-LvBeamShadows={int(settings['beam_shadows'])}", f"-LvAdaptBeams={int(settings['adapt_beams'])}", f"-LvHazeDrift={settings['haze_drift']:g}", f"-LvHazers={int(settings['rig_haze'])}",
                     f"-LvFloor={settings['floor']:g}", f"-LvFloorShade={settings['floor_shade']:g}", f"-LvWet={settings['wet']:g}", f"-LvRain={int(settings['rain'])}", f"-LvFloorBeams={int(settings['floor_beams'])}", f"-LvBloom={settings['bloom']:g}", f"-LvMotionBlur={int(settings['motion_blur'])}",
-                    # The engine keeps what a gobo lets through as brightness only unless told at start to keep colour.
-                    # And so for a show's projectors and lasers, which throw their pictures through the same atlas.
-                    *(["-ini:Engine:[/Script/Engine.RendererSettings]:r.LightFunctionAtlas.Format=1"]
-                      if settings["surface_colour"] or (kind == "show" and (self._projectors_in_colour(path) or self._has_show_laser(path))) else []),
                     f"-LvMouseLook={settings['mouse_look']}", f"-LvLookSpeed={settings['look_speed']:g}",
                     f"-LvMoveSpeed={settings['move_speed'] * 100:g}", f"-LvInvertY={int(settings['invert_y'])}",
                     f"-LvShadows={int(settings['shadows'])}", f"-LvMegaLights={int(settings['megalights'])}",
@@ -4006,6 +3985,8 @@ class Launcher(stage.Stage, presentation.Presentation):
             command += [f"-LvRender={render['recording']}", f"-LvRenderOut={render['out']}", f"-LvRenderRate={render['rate']}", f"-LvRenderView={render['view']}"]
             if render.get("path"):
                 command.append(f"-LvRenderPath={render['path']}")
+            if render.get("shows"):
+                command.append(f"-LvRenderShows={render['shows']}")
         self._write_picture(settings)    # as the command line has them: what is changed from now on is what counts
         if not editor:
             width, _, height = settings["resolution"].partition("x")
@@ -4664,13 +4645,14 @@ class Launcher(stage.Stage, presentation.Presentation):
 
     SOUND_ENDINGS = (".wav", ".mp3", ".m4a", ".aac", ".aif", ".aiff", ".flac", ".caf")
 
-    def render(self, name, recording, rate=30, view=0, path="", sound="", sound_start=0.0):
+    def render(self, name, recording, rate=30, view=0, path="", sound="", sound_start=0.0, shows=()):
         """Renders a DMX recording to video on a show: the visualizer opens it, plays the recording
         frame by frame at a steady clock, however long each frame takes to draw, writes every frame
         into a movie, and closes at the end. The movie is the window's size (Picture, Resolution).
         The camera stays at `view`, or follows `path` (camera_path) from one stored view to the next.
         With `sound` (a sound file's full path), the video carries it, from `sound_start` seconds
-        into it at the recording's start: the song the recording was made to."""
+        into it at the recording's start: the song the recording was made to. `shows` is what screens
+        show from when on, as a timeline has it (_screen_marks)."""
         self._show_path(name)
         if not isinstance(recording, str) or os.path.basename(recording) != recording or not recording.endswith(".dmxrec"):
             raise Problem("That recording does not exist.")
@@ -4697,6 +4679,10 @@ class Launcher(stage.Stage, presentation.Presentation):
         stamp = time.strftime('%Y-%m-%d %H%M%S')
         out = os.path.join(self.videos_dir, f"{name[:-4]} - {recording[:-7]} {stamp}.mov")
         settings = {"recording": take, "out": out, "rate": rate, "view": keys[0][0], "path": ",".join(f"{key}@{seconds:g}" for key, seconds in keys)}
+        if shows:
+            settings["shows"] = os.path.join(self.logs_dir, "render-shows.json")
+            with open(settings["shows"], "w", encoding="utf-8") as handle:
+                json.dump({"shows": list(shows)}, handle)
         if sound:
             settings.update(sound=self._sound_for_video(sound, os.path.join(self.videos_dir, f".sound {stamp}.wav")), sound_start=float(sound_start))
         return self.launch("show", name, render=settings)
@@ -5381,15 +5367,21 @@ class Launcher(stage.Stage, presentation.Presentation):
             json.dump(kept, handle, indent=1)
         os.replace(target + ".part", target)
 
+    def _screen_choices(self, name, whole=False):
+        """A show's screens and their sections, for choosing one. A split screen shows nothing itself: it is only named with `whole`."""
+        out = []
+        for screen in self.screens(name, want_walls=False)["screens"]:
+            if whole or not screen["sections"]:
+                out.append({"id": screen["id"], "section": None, "name": screen["name"]})
+            out += [{"id": screen["id"], "section": index, "name": f"{screen['name']}, section {index + 1}"} for index in range(len(screen["sections"]))]
+        return out
+
     def control(self, name):
         """A show's control panel and rules, with what each can be set to do and what they last did."""
         path = self._show_path(name)
         kept = self._control_file(path)
         cues = self._cue_file(path)
-        screens = []
-        for screen in self.screens(name, want_walls=False)["screens"]:
-            screens.append({"id": screen["id"], "section": None, "name": screen["name"]})
-            screens += [{"id": screen["id"], "section": index, "name": f"{screen['name']}, section {index + 1}"} for index in range(len(screen["sections"]))]
+        screens = self._screen_choices(name, whole=True)
         summary = self._summary(path)
         scenes = {scene["id"]: scene["name"] for scene in cues["scenes"]}
         relay = self.relay_state()
@@ -5611,6 +5603,9 @@ class Launcher(stage.Stage, presentation.Presentation):
                 self._logic_told = told
                 self._order(tell=told)
         deeds = []
+        if logic.rules:
+            cue = self.cue_state()
+            logic.cue_in = cue.get("cue") if cue.get("show") == show else None
         if self._logic_ear:
             for _ in range(500):
                 try:
@@ -5621,6 +5616,7 @@ class Launcher(stage.Stage, presentation.Presentation):
                     continue
                 if "timecode" in said:
                     self._hear_timecode(said["timecode"], "Art-Net", time.monotonic())
+                logic.stand(said.get("dmx", []))
                 for universe, slot, level in said.get("dmx", []):
                     deeds += logic.dmx(universe, slot, level, now)
                 asked = self._learned
@@ -5632,8 +5628,7 @@ class Launcher(stage.Stage, presentation.Presentation):
             deeds += logic.midi(event, now)
         self._follow_timecode(show, followed)
         if logic.rules:
-            cue = self.cue_state()
-            cue = cue.get("cue") if cue.get("show") == show else None
+            cue = logic.cue_in
             if cue != self._logic_seen.get("cue"):
                 self._logic_seen["cue"] = cue
                 if cue:
@@ -6303,7 +6298,7 @@ class Launcher(stage.Stage, presentation.Presentation):
                            "trouble": "" if packed else "its levels are missing", "used": [cue["number"] for cue in kept["cues"] if scene["id"] in (cue["scene"], (cue["effect"] or {}).get("scene"))]})
         recordings = [{"name": row["name"], "seconds": row["seconds"]} for row in self.recordings() if not row.get("error") and row.get("frames")]
         return {"name": name, "scenes": scenes, "cues": kept["cues"], "loop": kept["loop"], "schedule": kept["schedule"], "recordings": recordings,
-                "timeline": dict(kept["timeline"], **self._timeline_facts(kept)), "views": self.stored_views(name),
+                "timeline": dict(kept["timeline"], **self._timeline_facts(kept)), "views": self.stored_views(name), "screens": self._screen_choices(name),
                 "run": self.cue_state(), "live": self._relay_running(), "scheduled": self._schedule_said, "sun": self._sun_today()}
 
     def _bar_cues(self, name):
@@ -6395,7 +6390,7 @@ class Launcher(stage.Stage, presentation.Presentation):
     def add_cue(self, name, fields):
         """Adds a cue for a scene, after the last one unless it has a number of its own."""
         def change(path, kept):
-            if not isinstance(fields, dict) or set(fields) - {"scene", "number", "name", "fade", "follow", "effect"}:
+            if not isinstance(fields, dict) or set(fields) - {"scene", "number", "name", "fade", "follow", "effect", *show_control.OWN_FADES.values()}:
                 raise Problem("A cue has a number, a name, a scene, a fade and what it waits for.")
             if len(kept["cues"]) >= show_control.MOST_CUES:
                 raise Problem(f"A show can have up to {show_control.MOST_CUES} cues.")
@@ -6415,7 +6410,7 @@ class Launcher(stage.Stage, presentation.Presentation):
     def set_cue(self, name, ident, changes):
         def change(path, kept):
             cue = self._entry(kept["cues"], ident, "cue")
-            if not isinstance(changes, dict) or not changes or set(changes) - {"scene", "number", "name", "fade", "follow", "effect"}:
+            if not isinstance(changes, dict) or not changes or set(changes) - {"scene", "number", "name", "fade", "follow", "effect", *show_control.OWN_FADES.values()}:
                 raise Problem("A cue has a number, a name, a scene, a fade and what it waits for.")
             now = show_control.check_cue(dict(cue, **changes), {scene["id"] for scene in kept["scenes"]})
             self._number_is_free(kept, now["number"], ident)
@@ -6539,6 +6534,11 @@ class Launcher(stage.Stage, presentation.Presentation):
 
     # --------------------------------------------------------------------------------- the timeline
 
+    @staticmethod
+    def _screen_marks(shows):
+        """What a timeline has screens show, as the visualizer reads it."""
+        return [{"at": at, "screen": screen, "section": -1 if section is None else section, "source": source, "value": value} for at, screen, section, source, value in shows]
+
     def _films_keep_to(self, runs):
         """Writes down how the timeline runs (Timeline.clock()), or None when it is over, for a visualizer that is
         open or comes to be: the films on its screens stand where the timeline stands. By the clock of this computer,
@@ -6546,9 +6546,9 @@ class Launcher(stage.Stage, presentation.Presentation):
         if runs is None:
             clock = {"follow": False}
         else:
-            playing, at, since, length = runs
+            playing, at, since, length, shows = runs
             clock = {"follow": True, "playing": playing, "at": round(at, 4), "until": length,
-                     "epoch": round(time.time() + ((since - time.monotonic()) if playing else 0.0), 4)}
+                     "epoch": round(time.time() + ((since - time.monotonic()) if playing else 0.0), 4), "shows": self._screen_marks(shows)}
         try:
             with open(self._film_clock_path + ".part", "w", encoding="utf-8") as handle:
                 json.dump(clock, handle)
@@ -6635,25 +6635,40 @@ class Launcher(stage.Stage, presentation.Presentation):
                 kept["timeline"]["length"] = round(show_control._number(changes["length"], 0, timeline.LONGEST, "A timeline is at most four hours long."), 3)
         return self._change_cues(name, change)
 
+    MARK_FIELDS = {"at", "cue", "view", "glide", "screen", "section", "source", "value"}
+
+    def _checked_mark(self, name, fields, kept):
+        mark = timeline.check_mark(fields, {cue["id"] for cue in kept["cues"]})
+        if "screen" in mark:
+            if not any(choice["id"] == mark["screen"] and choice["section"] == mark["section"] for choice in self._screen_choices(name)):
+                raise Problem("That screen is not in this show.")
+            if mark["source"] == "fixtures":
+                raise Problem("A timeline cannot give a screen's place back to its fixtures.")
+            told = self._checked_screen({"source": mark["source"], "value": mark["value"], "nits": 1000.0}, added=False)
+            mark.update(source=told["source"], value=told["value"])
+        return mark
+
     def add_mark(self, name, fields):
-        """Puts a cue ({"at", "cue"}) or a stored view ({"at", "view"}) on the timeline."""
+        """Puts a cue ({"at", "cue"}), a stored view ({"at", "view"}) or what a screen shows from there on
+        ({"at", "screen", "section", "source", "value"}) on the timeline."""
         def change(path, kept):
-            if not isinstance(fields, dict) or set(fields) - {"at", "cue", "view", "glide"}:
-                raise Problem("A mark has a time and brings in a cue or a view.")
+            if not isinstance(fields, dict) or set(fields) - self.MARK_FIELDS:
+                raise Problem("A mark has a time and brings in a cue or a view, or changes what a screen shows.")
             if len(kept["timeline"]["marks"]) >= timeline.MOST_MARKS:
                 raise Problem(f"A timeline can have up to {timeline.MOST_MARKS} marks.")
             ident = show_control.next_id(kept["timeline"]["marks"], "mark")
-            kept["timeline"]["marks"].append(dict(timeline.check_mark(fields, {cue["id"] for cue in kept["cues"]}), id=ident))
+            kept["timeline"]["marks"].append(dict(self._checked_mark(name, fields, kept), id=ident))
             return ident
         return self._change_cues(name, change)
 
     def set_mark(self, name, ident, changes):
         def change(path, kept):
             mark = self._entry(kept["timeline"]["marks"], ident, "mark")
-            if not isinstance(changes, dict) or not changes or set(changes) - {"at", "cue", "view", "glide"}:
-                raise Problem("A mark has a time and brings in a cue or a view.")
-            now = dict({"at": mark["at"]} if {"cue", "view"} & set(changes) else mark, **changes)
-            now = timeline.check_mark(now, {cue["id"] for cue in kept["cues"]})
+            if not isinstance(changes, dict) or not changes or set(changes) - self.MARK_FIELDS:
+                raise Problem("A mark has a time and brings in a cue or a view, or changes what a screen shows.")
+            now = dict({"at": mark["at"]} if {"cue", "view"} & set(changes) or ("screen" in changes and "screen" not in mark) else mark, **changes)
+            now.pop("id", None)
+            now = self._checked_mark(name, now, kept)
             mark.clear()
             mark.update(now, id=ident)
         return self._change_cues(name, change)
@@ -6690,7 +6705,7 @@ class Launcher(stage.Stage, presentation.Presentation):
             if run is None:
                 kept = self._cue_file(path)
                 facts = self._timeline_facts(kept)
-                if not any("cue" in mark for mark in kept["timeline"]["marks"]) and not facts["sound_seconds"]:
+                if not any("cue" in mark or "screen" in mark for mark in kept["timeline"]["marks"]) and not facts["sound_seconds"]:
                     raise Problem("Add a cue or a sound to the timeline first.")
                 self.play_stop()
                 tape = timeline.Timeline(self._rig_slots(path), kept["cues"], self._scene_levels(path, kept), kept["timeline"]["marks"], facts["length"])
@@ -6750,7 +6765,8 @@ class Launcher(stage.Stage, presentation.Presentation):
         """Renders a show's timeline to video, with its sound and its views."""
         kept = self._cue_file(self._show_path(name))["timeline"]
         made = self.export_timeline(name)
-        return self.render(name, made["name"], rate, 0, timeline.camera_keys(kept["marks"]), kept["sound"], kept["sound_start"])
+        shows = timeline.Timeline(self._rig_slots(self._show_path(name)), [], {}, kept["marks"], 1.0).shows
+        return self.render(name, made["name"], rate, 0, timeline.camera_keys(kept["marks"]), kept["sound"], kept["sound_start"], self._screen_marks(shows))
 
     def _as_recording(self, stem, make):
         """Has `make` write a recording among the others, under a name that is free."""
@@ -6969,12 +6985,13 @@ def camera_view(value):
 
 
 PIXEL_WIRINGS = ("rows", "snake", "columns", "snake-columns")
+PIXEL_CORNERS = ("top-left", "top-right", "bottom-left", "bottom-right")    # where the first pixel is, seen from the front
 MAX_SPLIT = 16    # a screen is split into at most this many sections each way
 
 
 def pixel_map(text):
     """A screen lit pixel by pixel over DMX, read from its line: "<universe>.<address> <across>x<down>
-    [order] [wiring]", as the visualizer reads it (vizcore/screens.h: keep the two alike). Returns
+    [order] [wiring] [corner]", as the visualizer reads it (vizcore/screens.h: keep the two alike). Returns
     its parts, the universes it reaches over and the line as it is kept. Raises Problem."""
     words = text.split() if isinstance(text, str) else []
     where = re.fullmatch(r"(\d{1,7})\.(\d{1,7})", words[0]) if words else None
@@ -6989,21 +7006,23 @@ def pixel_map(text):
     across, down = int(size.group(1)), int(size.group(2))
     if not 1 <= across <= 1024 or not 1 <= down <= 1024 or across * down > 262144:
         raise Problem("A screen has 1 to 1024 pixels each way and no more than 262,144 in all.")
-    order, wiring = "RGB", "rows"
+    order, wiring, start = "RGB", "rows", "top-left"
     for word in words[2:]:
         if word.lower() in PIXEL_WIRINGS:
             wiring = word.lower()
+        elif word.lower() in PIXEL_CORNERS:
+            start = word.lower()
         elif len(word) in (3, 4) and sorted(word.upper()) in (sorted("RGB"), sorted("RGBW")):
             order = word.upper()
         else:
-            raise Problem(f"\"{word}\" is neither an order of colours (RGB, GRB, RGBW and so on) nor a wiring ({', '.join(PIXEL_WIRINGS)}).")
+            raise Problem(f"\"{word}\" is neither an order of colours (RGB, GRB, RGBW and so on) nor a wiring ({', '.join(PIXEL_WIRINGS)}) nor a corner ({', '.join(PIXEL_CORNERS)}).")
     each = len(order)
     first = (512 - (address - 1)) // each     # how many pixels fit in the first universe: a pixel is never split over two
     universes = 1 if across * down <= first else 1 + -(-(across * down - first) // (512 // each))
     if universe + universes - 1 > 32767:
         raise Problem("The pixels run past the last universe.")
-    return {"universe": universe, "address": address, "across": across, "down": down, "order": order, "wiring": wiring, "universes": universes,
-            "text": f"{universe}.{address} {across}x{down} {order} {wiring}"}
+    return {"universe": universe, "address": address, "across": across, "down": down, "order": order, "wiring": wiring, "start": start, "universes": universes,
+            "text": f"{universe}.{address} {across}x{down} {order} {wiring}" + ("" if start == "top-left" else f" {start}")}
 
 PICTURE_ENDINGS = (".png", ".jpg", ".jpeg", ".bmp", ".tga")
 LOGO_PIXELS = 600            # a PNG logo is read at most this many pixels across (the paper draws it a few centimetres wide)

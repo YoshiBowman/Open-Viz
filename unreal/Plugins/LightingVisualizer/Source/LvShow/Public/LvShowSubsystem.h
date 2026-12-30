@@ -232,6 +232,9 @@ private:
 	void SaveViews() const;
 	void TellViews() const;
 	void FollowViewsFile();
+	void TidyRenderThread();         // on a Mac: lets go of what the engine's RHI thread has been lent
+	double NextTidy = 10.0;
+	bool bKeepTemporaries = false;
 	mutable FDateTime ViewsStamp;    // the views file as last read or written here
 	void GlideTo(const FVector& Location, const FRotator& Rotation);
 	void TakePicture(int32 Width = 0, int32 Height = 0);
@@ -364,6 +367,22 @@ private:
 	FString FilmClockFile;           // how a timeline that Openviz plays runs, for the films on screens; and what it said last
 	FString FilmClockText;
 	void FollowFilmClock();
+
+	/** What a timeline has screens show, from when on, in the order of their times; and what of it holds now, by the screen's id in capitals. */
+	struct FScreenMark
+	{
+		double At = 0.0;
+		FString Screen;    // its id, or a section's
+		FString Source;
+		FString Value;
+	};
+	TArray<FScreenMark> ScreenMarks;
+	TMap<FString, FScreenMark> ScreensByTimeline;
+	bool bScreensByTimelineChanged = false;
+	bool bFilmClockFollows = false, bFilmClockPlays = false;
+	double FilmClockAt = 0.0, FilmClockEpoch = 0.0, FilmClockUntil = 0.0;
+	void ReadScreenMarks(const TArray<TSharedPtr<class FJsonValue>>& From);
+	void ShowScreensAt(double Place, bool bFollows);
 	FString PictureFile;             // Openviz's picture settings, taken up while the show is open
 	FDateTime PictureStamp;
 	float ExposureNow = -8.0f;

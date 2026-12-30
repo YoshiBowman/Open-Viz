@@ -107,6 +107,9 @@ public:
 	 */
 	void SetFilmClock(bool bFollow, bool bPlaying, double At, double Epoch, double Until);
 
+	/** Where on the timeline, or in the rendered video, a film begins: 0 unless told. */
+	void SetFilmStart(const FString& Path, double Start);
+
 	/** Whether a film is playing by the clock on the wall; and has such films begin again. */
 	bool HasPlayingFilms() const;
 	void RewindPlayingFilms();
@@ -173,6 +176,7 @@ private:
 		int32 Order = 0;
 	};
 	FFilmClock FilmClock;
+	TMap<FString, double> FilmStarts;
 	void KeepFilmsToClock();
 	void DrawFilm(const FString& Path, FFilm& Film);
 

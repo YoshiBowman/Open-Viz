@@ -134,7 +134,7 @@ void ULvScreenFeeds::DrawFilm(const FString& Path, FFilm& Film)
 {
 	UTexture2D* Picture = FilmPictures.FindRef(Path);
 	TArray<uint8> Points;
-	if (!Picture || !Film.Reader || !Film.Reader->PictureAt(FilmTime, Points))
+	if (!Picture || !Film.Reader || !Film.Reader->PictureAt(FMath::Max(FilmTime - FilmStarts.FindRef(Path), 0.0), Points))
 	{
 		return;
 	}
@@ -161,7 +161,7 @@ void ULvScreenFeeds::SetFilmClock(bool bFollow, bool bPlaying, double At, double
 	{
 		for (TPair<FString, FLvScreenFeed>& Entry : Feeds)
 		{
-			if (Entry.Value.Order >= 0 && Entry.Value.Player)
+			if (Entry.Value.Order != -1 && Entry.Value.Player)
 			{
 				Entry.Value.Player->Play();
 				Entry.Value.Order = -1;
@@ -169,6 +169,19 @@ void ULvScreenFeeds::SetFilmClock(bool bFollow, bool bPlaying, double At, double
 		}
 	}
 	FilmClock = FFilmClock{bFollow, bPlaying, At, Epoch, Until, FilmClock.Order + 1};
+}
+
+void ULvScreenFeeds::SetFilmStart(const FString& Path, double Start)
+{
+	if (FMath::IsNearlyEqual(FilmStarts.FindRef(Path), Start, 1e-6))
+	{
+		return;
+	}
+	FilmStarts.Add(Path, Start);
+	if (FLvScreenFeed* Film = Feeds.Find(TEXT("film|") + Path))
+	{
+		Film->Order = FilmClock.bFollow ? -2 : Film->Order;    // to be sent where it now belongs
+	}
 }
 
 void ULvScreenFeeds::KeepFilmsToClock()
@@ -193,7 +206,7 @@ void ULvScreenFeeds::KeepFilmsToClock()
 		}
 		const double Place = FilmClock.At + (FilmClock.bPlaying ? FMath::Max(Now - FilmClock.Epoch, 0.0) : 0.0);
 		const bool bRuns = FilmClock.bPlaying && Now >= FilmClock.Epoch && Place < FilmClock.Until;
-		const double Wanted = FMath::Fmod(FMath::Min(Place, FilmClock.Until), Length);
+		const double Wanted = FMath::Fmod(FMath::Max(FMath::Min(Place, FilmClock.Until) - FilmStarts.FindRef(Entry.Key.Mid(5)), 0.0), Length);    // its key is "film|" and its path
 		if (Film.Order != FilmClock.Order || Film.bRuns != bRuns)
 		{
 			// Told where to be a little ahead: finding a place in a film takes it a moment.

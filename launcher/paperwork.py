@@ -80,12 +80,23 @@ LOGO_HEIGHT = 14.0 * 72.0 / 25.4    # how tall a logo stands at the head of a pl
 LOGO_LIST_HEIGHT = 24.0             # and at the head of a page of lists, in points
 
 
+def spacing_stops(length_mm, places, near=50.0):
+    """Where a chain of dimensions along a truss has its ticks: its two ends and what hangs on it, whatever hangs
+    within `near` of the last as one, and what hangs past an end left out."""
+    stops = [0.0]
+    for place in sorted(places):
+        if place - stops[-1] >= near and length_mm - place >= near:
+            stops.append(place)
+    return stops + [length_mm]
+
+
 def paper_edits(edits=None):
     """`edits` as the plot and paperwork use them: every field there, as given or as it is by default."""
     edits = edits if isinstance(edits, dict) else {}
     out = {key: str(edits.get(key) or "") for key in PAPER_TEXT}
     sheets, lists = edits.get("sheets") or {}, edits.get("lists") or {}
     out["dimensions"] = (edits or {}).get("dimensions", True) is not False    # each truss's length and height, on the plot
+    out["spacing"] = edits.get("spacing") is True    # and on the plan how far apart what hangs on it is
     out["sheets"] = {key: sheets.get(key, True) is not False for key in PAPER_SHEETS}
     out["lists"] = {key: lists.get(key, True) is not False for key in PAPER_LISTS}
     out["labels"] = edits.get("labels") if edits.get("labels") in PAPER_LABELS else "id_patch"
@@ -638,7 +649,7 @@ def plot_pdf(show, fixtures, plot, paper="a3", units="metric", when=None, edits=
         raise ValueError("no sheet is chosen")
     rig = rig_for_plot(dress_rows(fixtures, edits), plot)
     pieces = scenery_for_plot(plot)
-    hanging = rigging.positions(plot) if edits["dimensions"] else []
+    hanging = rigging.positions(plot) if edits["dimensions"] or edits["spacing"] else []
     # Where lights are focused: on every sheet unless left off, and what is focused there.
     targets = focus_points(plot) if edits["focus"] != "none" else []
     focused = focus_of([item["row"] for item in rig], plot, targets) if targets else {}
@@ -816,6 +827,37 @@ def plot_pdf(show, fixtures, plot, paper="a3", units="metric", when=None, edits=
             page.rect(at[0] - 1.5, at[1] - size * 0.25, wide + 3.0, size * 1.1, stroke=None, fill=1.0)    # nothing runs through what it says
             page.text(at[0], at[1], words, size=size)
             taken.add((at[0] - 1.0, at[1] - 1.0, at[0] + wide + 1.0, at[1] + size))
+
+        # ---- on the plan, how far apart what hangs on each is: a chain along its other side ----
+        here = {item["row"]["uuid"]: item["placing"] for item in rig}
+        for one in [one for one in hanging if one["line"] and one["length"] >= 1500.0] if edits["spacing"] and key == "plan" else []:
+            a, b = (paper_point(end) for end in one["line"])
+            long = math.dist(a, b)
+            stops = spacing_stops(one["length"], [rigging.along(one, here[uuid]) for uuid in one["fixtures"] if uuid in here])
+            if long < 12.0 or len(stops) < 3:
+                continue
+            unit = ((b[0] - a[0]) / long, (b[1] - a[1]) / long)
+            side = (-unit[1], unit[0])
+            off = 4.2 * MM + text_size * 0.8 + max(abs(dot(box["high"], (0, 1, 0)) - dot(box["low"], (0, 1, 0))) for box in one["boxes"]) / 2.0 / scale * MM
+            spot = lambda stop: (a[0] + unit[0] * long * stop / one["length"] + side[0] * off, a[1] + unit[1] * long * stop / one["length"] + side[1] * off)
+            size, level, raised = text_size * 0.8, abs(unit[1]) < 0.3, False
+            page.line(*spot(stops[0]), *spot(stops[-1]), stroke=0.3, width=0.25)
+            if level or abs(unit[0]) < 0.05:    # labels keep off it (one that lies askew would fence off half the sheet)
+                (x0, y0), (x1, y1) = spot(stops[0]), spot(stops[-1])
+                taken.add((min(x0, x1) - 0.6, min(y0, y1) - 0.6, max(x0, x1) + 0.6, max(y0, y1) + 0.6))
+            for stop in stops:
+                x, y = spot(stop)
+                page.line(x - (unit[0] + side[0]) * 0.6 * MM, y - (unit[1] + side[1]) * 0.6 * MM, x + (unit[0] + side[0]) * 0.6 * MM, y + (unit[1] + side[1]) * 0.6 * MM, stroke=0.0, width=0.45)
+            for start, end in zip(stops, stops[1:]):
+                words = length(end - start, units)
+                wide, room = pdf.text_width(words, size), long * (end - start) / one["length"]
+                raised = level and wide + 2.0 > room and not raised    # one too long for its place goes a line further out, every other one
+                if (wide > room * 1.9 if level else size > room):
+                    continue    # no room to say it: the ticks still show it
+                x, y = ((p + q) / 2.0 for p, q in zip(spot(start), spot(end)))
+                at = (x - wide / 2.0, y + 1.6 + (size if raised else 0.0)) if level else (x + (2.0 if side[0] > 0 else -2.0 - wide), y - size * 0.35)
+                page.text(at[0], at[1], words, size=size)
+                taken.add((at[0] - 0.5, at[1] - 1.0, at[0] + wide + 0.5, at[1] + size))
 
         # ---- focus points: a target each, over everything ----
         marks = []
@@ -1161,6 +1203,8 @@ def _key_and_title(page, show, rig, names, styles, plot, box, view, scale_text, 
               "Heights at the right of an elevation: where fixtures hang, and how many."]
     if edits["dimensions"] and any(kind_of(item) == "truss" for item in plot["objects"]):
         notes.append("Truss: its length and the height of its underside; at the left edge how far upstage it is, or how high on an elevation.")
+    if edits["spacing"] and any(kind_of(item) == "truss" for item in plot["objects"]):
+        notes.append("Along each truss on the plan: from its end to the middle of each fixture on it, and between them.")
     y -= 2.0 * MM
     for index, note in enumerate(note for note in notes if note):
         mine = index < len([line for line in edits["notes"].splitlines() if line.strip()])    # what was written for this show: darker

@@ -50,8 +50,17 @@ def empty():
 def check_mark(entry, cues):
     """A mark's fields, checked and tidied. `cues` are the ids there are."""
     at = round(show_control._number(entry.get("at"), 0, LONGEST, "A mark's time is from 0 seconds to four hours."), 3)
-    if (entry.get("cue") is None) == (entry.get("view") is None):
-        raise CueError("A mark brings in a cue or a view.")
+    if sum(entry.get(kind) is not None for kind in ("cue", "view", "screen")) != 1:
+        raise CueError("A mark brings in a cue or a view, or changes what a screen shows.")
+    if entry.get("screen") is not None:
+        # What a screen, or a section of one, shows from here on. That it is there, and the file, is the launcher's to say.
+        section = entry.get("section")
+        if not isinstance(entry["screen"], str) or not 0 < len(entry["screen"]) <= 200 or not (section is None or (isinstance(section, int) and not isinstance(section, bool) and 0 <= section <= 255)):
+            raise CueError("Choose a screen for the mark.")
+        source, value = entry.get("source", "off"), entry.get("value", "")
+        if not isinstance(source, str) or not re.fullmatch(r"[a-z]{2,12}", source) or not isinstance(value, str) or len(value) > 1000 or entry.get("glide") is not None:
+            raise CueError("Choose what the screen shows.")
+        return {"at": at, "screen": entry["screen"], "section": section, "source": source, "value": value}
     if entry.get("cue") is not None:
         if entry["cue"] not in cues:
             raise CueError("That cue is not in the show.")
@@ -97,7 +106,7 @@ def read(kept, cues):
 def length_of(timeline, cues, sound=0.0):
     """How long a timeline is: as it says, else to the end of its sound (`sound` seconds long), and
     at any rate until the last mark is in and has been seen for a while."""
-    fades = {cue["id"]: cue["fade"] for cue in cues}
+    fades = {cue["id"]: show_control.fade_length(cue) for cue in cues}
     last = max((mark["at"] + fades.get(mark.get("cue"), mark.get("glide", GLIDE)) for mark in timeline["marks"]), default=0.0)
     if timeline["length"] > 0:
         return timeline["length"]
@@ -138,14 +147,12 @@ class Timeline:
         self.scenes = scenes
         self.marks = sorted(marks, key=lambda mark: mark["at"])
         self.length = length
+        self.shows = tuple((mark["at"], mark["screen"], mark["section"], mark["source"], mark["value"]) for mark in self.marks if "screen" in mark)
         if self.engine:
             self.engine.set_cues(self.cues, scenes)
         # One moved to a later place comes up again; one put just behind the playhead is meant for
         # now; one put further back has been.
         self.happened = {mark["id"] for mark in self.marks if mark["at"] <= self.played - LATE or (mark["id"] in self.happened and mark["at"] <= self.played)}
-
-    def _fade(self, ident):
-        return next((cue["fade"] for cue in self.cues if cue["id"] == ident), 0.0)
 
     def _lay_down(self, place):
         """The look at a place, whatever came before: a new engine that has been through the marks up to there."""
@@ -197,9 +204,10 @@ class Timeline:
 
     def clock(self):
         """How the tape runs, for whatever is to run with it (films on screens): whether it plays, a place, and the
-        time by the player's clock at which it is there. Another answer only when it was moved, started or stopped."""
+        time by the player's clock at which it is there; how long it is; and what its marks have screens show, each
+        (at, screen, section, source, value). Another answer only when it was moved, started, stopped or changed."""
         playing = self.since is not None and not self.releasing
-        return playing, min(self.at, self.length), self.since if playing else None, self.length
+        return playing, min(self.at, self.length), self.since if playing else None, self.length, self.shows
 
     def nudge(self, at, now):
         """A little forward or back while it plays, to keep to a timecode: nothing is laid down anew."""
@@ -225,7 +233,7 @@ class Timeline:
                 self.happened.add(mark["id"])
                 if "view" in mark:
                     self.views.append(self._go_to(mark))
-                else:
+                elif "cue" in mark:    # screens are changed by the visualizer itself, which has their marks and the clock
                     self.engine.start(mark["cue"], max(mark["at"], self.played))    # from its own time, so that it keeps to the music
             self.played = place
             if place >= self.length:

@@ -20,7 +20,8 @@ list (which keeps the small file as it was, many times over) finds the levels it
 What fades and what jumps is the core's to say (vizcore_inspect --channels): intensity, position
 and colour mixing run from one level to the next, the bytes of a 16-bit channel as one number;
 wheels, shutters and control channels jump as the fade begins, or a cue would show everything
-between two gobos.
+between two gobos. A cue may give intensity and position times of their own ("intensity_fade",
+"position_fade": seconds, or null for the cue's fade); colour and beam take the cue's.
 
 A cue may have an effect: for as long as it is in, the rig swings between its scene and another one, each
 fixture a little later than the one before (SHAPES, ORDERS, and `spread`: how much of a wave lies across the rig).
@@ -153,6 +154,14 @@ def wave(shape, turn):
     return 0.5 - 0.5 * math.cos(2 * math.pi * turn)
 
 
+OWN_FADES = {"i": "intensity_fade", "p": "position_fade"}    # what the core calls a channel's kind, and the cue's time for it
+
+
+def fade_length(cue):
+    """How long until a cue is in: the longest of its times."""
+    return max(cue["fade"], *(cue.get(key) or 0.0 for key in OWN_FADES.values()))
+
+
 def check_cue(entry, scenes):
     """A cue's fields, checked and tidied. `scenes` are the ids there are."""
     if entry.get("scene") not in scenes:
@@ -162,6 +171,7 @@ def check_cue(entry, scenes):
             "name": _name(entry.get("name", ""), "Cue names", may_be_empty=True),
             "scene": entry["scene"],
             "fade": round(_number(entry.get("fade", 3.0), 0, LONGEST_FADE, "A fade takes from 0 seconds to an hour."), 2),
+            **{key: None if entry.get(key) is None else round(_number(entry[key], 0, LONGEST_FADE, "A fade takes from 0 seconds to an hour."), 2) for key in OWN_FADES.values()},
             "follow": None if follow is None else round(_number(follow, 0, 86400, "A cue follows after 0 seconds to a day, or on Go."), 2),
             "effect": check_effect(entry.get("effect"), scenes)}
 
@@ -253,6 +263,8 @@ class Rig:
         self.fixtures = []  # (uuid, x, y) in the order of the patch; the place None where it has none
         self.owner = {}     # (universe, slot from 0): which of them it belongs to
         self.fading = []    # one entry a channel: ((universe, slot from 0), ...), most significant byte first
+        self.kind = {}      # such an entry: "i" intensity, "p" position; the rest is not in it
+        listed = []
         for line in text.splitlines():
             parts = line.split("\t")
             try:
@@ -270,8 +282,10 @@ class Rig:
                     self.fixtures[-1] = (parts[1], float(parts[2]), float(parts[3]))
                 elif parts[0] == "fades" and len(parts) == 5:
                     start = self._start(parts)
-                    for channel in parts[4].split(","):
-                        self.fading.append(tuple(self._at(start, int(offset) - 1) for offset in channel.split("+")))
+                    listed = [tuple(self._at(start, int(offset) - 1) for offset in channel.split("+")) for channel in parts[4].split(",")]
+                    self.fading.extend(listed)
+                elif parts[0] == "kinds" and len(parts) == 5 and len(parts[4]) == len(listed):    # of the line before
+                    self.kind.update((places, kind) for places, kind in zip(listed, parts[4]) if kind in OWN_FADES)
             except ValueError:
                 continue
 
@@ -375,7 +389,7 @@ class Engine:
         self._swing(now)     # as far as it had come: from there the new look fades in
         self.effect = None
         before = {universe: bytes(levels) for universe, levels in self.now.items()} if cue.get("effect") else None
-        self._fade_to(self.scenes.get(cue["scene"], {}), cue["fade"], now)
+        self._fade_to(self.scenes.get(cue["scene"], {}), cue["fade"], now, cue)
         if before is not None:
             self._set_effect(cue, before)
         return cue
@@ -405,8 +419,8 @@ class Engine:
                  if ours[universe][slot] != other[universe][slot] and (universe, slot) not in taken]
         turns = self.rig.turns({self.rig.owner[places[0]] for places, *_ in smooth if places[0] in self.rig.owner} | {self.rig.owner[place] for place, *_ in jumps if place in self.rig.owner}, effect["order"])
         late = lambda place: turns.get(self.rig.owner.get(place), 0.0) * effect["spread"]
-        self.effect = {"said": effect, "length": 0.0 if settled else cue["fade"],
-                       "smooth": [(places, start, here, there, late(places[0])) for places, start, here, there in smooth],
+        self.effect = {"said": effect,
+                       "smooth": [(places, start, here, there, late(places[0]), 0.0 if settled else self._own(places, cue["fade"], cue)) for places, start, here, there in smooth],
                        "jumps": [(place, here, there, late(place)) for place, here, there in jumps]}
         if self.fade:    # what the effect moves, it also fades in
             moving = {places for places, *_ in smooth}
@@ -418,9 +432,9 @@ class Engine:
         if not effect:
             return
         since = max(now - self.began, 0.0)
-        share = 1.0 if effect["length"] <= 0 else min(since / effect["length"], 1.0)
         shape, rounds, far = effect["said"]["shape"], since / effect["said"]["seconds"], {}
-        for places, start, here, there, late in effect["smooth"]:
+        for places, start, here, there, late, length in effect["smooth"]:
+            share = 1.0 if since >= length else since / length
             if late not in far:
                 far[late] = wave(shape, rounds - late)
             top = (1 << 8 * len(places)) - 1
@@ -446,7 +460,12 @@ class Engine:
         self.at, self.releasing, self.effect = None, True, None
         self._fade_to(self.rig.home, seconds, now)
 
-    def _fade_to(self, target, length, now):
+    def _own(self, places, length, cue):
+        """How long a channel takes: as long as the cue says for its kind, or else as the rest."""
+        own = (cue or {}).get(OWN_FADES.get(self.rig.kind.get(places)))
+        return length if own is None else own
+
+    def _fade_to(self, target, length, now, cue=None):
         # A universe the scene says nothing of stays as it is. What jumps, jumps now; what fades is
         # noted with where it comes from and where it goes, and only that is worked out from here on.
         self._run(now)    # as far as the fade it interrupts had come
@@ -461,7 +480,7 @@ class Engine:
                 start = start << 8 | (current[slot] if current else 0)
                 end = end << 8 | target[universe][slot]
             if start != end:
-                moves.append((places, start, end))
+                moves.append((places, start, end, self._own(places, length, cue)))
                 fading.update(places)
         for universe, levels in target.items():
             current = self.now.setdefault(universe, bytearray(512))
@@ -469,22 +488,22 @@ class Engine:
                 if current[slot] != levels[slot] and (universe, slot) not in fading:
                     current[slot] = levels[slot]
                     self.changed.add(universe)
-        self.fade = {"began": now, "length": max(0.0, length), "moves": moves}
+        self.fade = {"began": now, "length": max(0.0, fade_length(cue) if cue else length), "moves": moves}
 
     def _run(self, now):
         fade = self.fade
         if not fade:
             return
-        share = 1.0 if fade["length"] <= 0 else min(max((now - fade["began"]) / fade["length"], 0.0), 1.0)
-        for places, start, end in fade["moves"]:
-            value = round(start + (end - start) * share)
+        since = max(now - fade["began"], 0.0)
+        for places, start, end, length in fade["moves"]:
+            value = end if since >= length else round(start + (end - start) * since / length)
             for universe, slot in reversed(places):
                 current = self.now[universe]
                 if current[slot] != value & 0xFF:
                     current[slot] = value & 0xFF
                     self.changed.add(universe)
                 value >>= 8
-        if share >= 1.0:
+        if since >= fade["length"]:
             self.fade = None
 
     def step(self, now):
@@ -595,7 +614,7 @@ def export(rig, cues, scenes, path, hold=5.0, rate=RATE):
     dmx_record.summary says of it."""
     if not cues:
         raise CueError("Add a cue first.")
-    timed = [dict(cue, follow=cue["follow"] if cue["follow"] is not None else cue["fade"] + hold) for cue in sorted(cues, key=lambda cue: cue["number"])]
+    timed = [dict(cue, follow=cue["follow"] if cue["follow"] is not None else fade_length(cue) + hold) for cue in sorted(cues, key=lambda cue: cue["number"])]
     length = sum(cue["follow"] for cue in timed)
     if length > dmx_record.LONGEST:
         raise CueError("The cues last longer than four hours together.")

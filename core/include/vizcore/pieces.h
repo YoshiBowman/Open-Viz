@@ -30,6 +30,7 @@ struct SetPiece {
     // "boom"    an upright pipe `height` tall, `depth` its diameter, on a base plate `width` square
     // "crowd"   an audience standing in a field `width` across and `depth` deep, people about `height` tall, facing +Y
     // "stairs"  a flight of steps `width` wide climbing `height` over `depth` toward its own +Y, about 18 cm a step
+    // "rail"    a guard rail along its own X, `width` long and `height` tall: posts, a top and a middle rail, `depth` their diameter
     // "mirror"  a flat mirror: a panel `width` by `height`, its glass toward its own -Y, leaning back by `tilt`
     // "ball"    a mirror ball `width` across, turning `spin` times a minute
     // "model"   a model file of the application's models folder (GLB, 3DS or OBJ), as big as it is
