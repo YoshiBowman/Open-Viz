@@ -24,9 +24,9 @@ namespace LvMirrors
 	constexpr int32 kPlacesPerFrame = 6;
 	constexpr int32 kMostBounces = 48;          // beams thrown back at once, the brightest first
 	constexpr int32 kMostBallBeams = 6;         // beams on mirror balls: each has a light and a picture of its own
-	constexpr int32 kMostRays = 900;            // small beams drawn in haze
+	constexpr int32 kMostMirrorRays = 900;            // small beams drawn in haze
 	constexpr double kGlass = 0.9;              // how much of the light a mirror gives back
-	constexpr double kFar = 6000.0;             // as far as fixtures' lights reach
+	constexpr double kMirrorFar = 6000.0;             // as far as fixtures' lights reach
 	constexpr int32 kDotsWide = 1024;           // the picture of all directions: a third of a degree a point
 	constexpr int32 kDotsHigh = 512;
 
@@ -180,7 +180,7 @@ TSharedPtr<ULvMirrorSubsystem::FBounce> ULvMirrorSubsystem::MakeBounce()
 	Light->SetMobility(EComponentMobility::Movable);
 	Light->SetIntensityUnits(ELightUnits::Candelas);
 	Light->SetIntensity(0.0f);
-	Light->SetAttenuationRadius(static_cast<float>(kFar));
+	Light->SetAttenuationRadius(static_cast<float>(kMirrorFar));
 	Light->SetCastShadows(false);    // the glass and what is behind it stand between this light and the stage
 	Light->SetVolumetricScatteringIntensity(0.0f);
 	Light->SetupAttachment(Owner->GetRootComponent());
@@ -284,7 +284,7 @@ TSharedPtr<ULvMirrorSubsystem::FBallBeam> ULvMirrorSubsystem::MakeBallBeam()
 	Light->SetMobility(EComponentMobility::Movable);
 	Light->SetIntensityUnits(ELightUnits::Candelas);
 	Light->SetIntensity(0.0f);
-	Light->SetAttenuationRadius(static_cast<float>(kFar));
+	Light->SetAttenuationRadius(static_cast<float>(kMirrorFar));
 	Light->SetCastShadows(false);
 	Light->SetVolumetricScatteringIntensity(0.0f);
 	Light->SetupAttachment(Owner->GetRootComponent());
@@ -364,7 +364,7 @@ void ULvMirrorSubsystem::Tick(float DeltaTime)
 					const double Size = Mirror.bBall ? Mirror.Radius : FMath::Sqrt(FMath::Square(Mirror.HalfWidth) + FMath::Square(Mirror.HalfHeight));
 					const FVector To = Middle - Beam.Apex;
 					const double Distance = To.Size();
-					if (Distance <= Size + Beam.Back || Distance > kFar)
+					if (Distance <= Size + Beam.Back || Distance > kMirrorFar)
 					{
 						continue;
 					}
@@ -614,7 +614,7 @@ void ULvMirrorSubsystem::DrawFlat(const TArray<FPair>& Pairs, float DeltaTime)
 		FVector AcrossY, AcrossZ;
 		Directions(Way, AcrossY, AcrossZ);
 		FCollisionQueryParams Query(SCENE_QUERY_STAT(LvMirrorThrow), false, Actor);
-		const double Furthest = Beam.Back + kFar;
+		const double Furthest = Beam.Back + kMirrorFar;
 		auto Feel = [&](int32 Place) -> float
 		{
 			// A step of one along the beam for every step of this, as a fixture's beam is felt along.
@@ -828,7 +828,7 @@ void ULvMirrorSubsystem::DrawBalls(const TArray<FPair>& Pairs, float DeltaTime)
 			if (Ball.Lengths[Tile] <= 0.0f || (static_cast<uint32>(Tile) + Frame) % 4 == 0)
 			{
 				FHitResult Hit;
-				Ball.Lengths[Tile] = World->LineTraceSingleByChannel(Hit, From + Way * 2.0, From + Way * kFar, ECC_Visibility, Query) ? static_cast<float>(Hit.Distance + 2.0) : static_cast<float>(kFar);
+				Ball.Lengths[Tile] = World->LineTraceSingleByChannel(Hit, From + Way * 2.0, From + Way * kMirrorFar, ECC_Visibility, Query) ? static_cast<float>(Hit.Distance + 2.0) : static_cast<float>(kMirrorFar);
 			}
 			const double Half = FMath::Sqrt(Mirror.Areas[Tile]) * 0.5;    // it leaves as wide as the tile
 			const double Near = Half / Tan;
@@ -878,7 +878,7 @@ void ULvMirrorSubsystem::DrawBalls(const TArray<FPair>& Pairs, float DeltaTime)
 		Gates->SetPicture(Holder, BallBeams.Num() > 0);    // small spots want a finer atlas than gobos do
 	}
 
-	RayCount = Rays.Draw(Drawn.Num() > 0 ? GetHolder() : Holder.Get(), Drawn, kMostRays);
+	RayCount = Rays.Draw(Drawn.Num() > 0 ? GetHolder() : Holder.Get(), Drawn, kMostMirrorRays);
 }
 
 const USpotLightComponent* ULvMirrorSubsystem::GetFirstLight() const
