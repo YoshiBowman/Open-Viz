@@ -96,57 +96,171 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
 
     // MARK: Apple's developer tools
 
-    // Whether a program ran and ended well.
-    private func succeeds(_ path: String, _ arguments: [String]) -> Bool {
-        let process = Process()
+    // Runs a program to its end: how it ended, and what it said.
+    private func run(_ path: String, _ arguments: [String]) -> (code: Int32, said: String) {
+        let process = Process(), pipe = Pipe()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = arguments
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        guard (try? process.run()) != nil else { return false }
+        process.standardOutput = pipe
+        process.standardError = pipe
+        do { try process.run() } catch { return (-1, error.localizedDescription) }
+        let said = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
         process.waitUntilExit()
-        return process.terminationStatus == 0
+        return (process.terminationStatus, said.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
     // Openviz runs on the Python that Apple's developer tools bring (the Command Line Tools, or
     // Xcode, which the visualizer needs later). Everything after them is on Openviz's own Setup
-    // page; without them that page cannot be shown, so this one step is asked for here.
-    private func developerToolsReady() -> Bool {
-        succeeds("/usr/bin/xcode-select", ["-p"]) && succeeds("/usr/bin/python3", ["-c", "pass"])
+    // page; without them that page cannot be shown, so this one step is taken here.
+    private enum Tools: Equatable {
+        case ready
+        case missing                // none on this Mac
+        case licence(String)        // Xcode is there, and refuses to work until somebody has opened it and agreed to its licence: its path
+        case broken(String)         // there, but Python does not run: what it said
     }
 
-    private var waitingForTools: Timer?
+    // OPENVIZ_TOOLS: a folder with stand-ins for xcode-select and python3, to try this on a Mac that has everything.
+    private var toolsFolder: String { ProcessInfo.processInfo.environment["OPENVIZ_TOOLS"] ?? "/usr/bin" }
 
-    private func askForDeveloperTools() {
-        let alert = NSAlert()
-        alert.messageText = "Openviz needs Apple's Command Line Tools"
-        alert.informativeText = "They bring the Python that Openviz runs on and the compiler it builds with: a download from Apple that takes a few minutes. Apple's installer asks before anything is downloaded.\n\nXcode and Unreal Engine, which the visualizer needs, come after: Openviz's Setup page takes you through them."
-        alert.addButton(withTitle: "Install")
-        alert.addButton(withTitle: "Quit")
-        guard alert.runModal() == .alertFirstButtonReturn else { return NSApp.terminate(nil) }
-        _ = succeeds("/usr/bin/xcode-select", ["--install"])
-        showMessage("Installing Apple's Command Line Tools",
-                    "Follow Apple's installer. Openviz goes on by itself once they are installed; this window can stay open.")
+    private func tools() -> Tools {
+        let chosen = run(toolsFolder + "/xcode-select", ["-p"])
+        guard chosen.code == 0 else { return .missing }    // asked first: without them the python3 of macOS puts up a window of its own
+        let python = run(toolsFolder + "/python3", ["-c", "pass"])
+        if python.code == 0 { return .ready }
+        let words = python.said.lowercased()
+        if words.contains("license") || words.contains("licence") || words.contains("runfirstlaunch") || words.contains("first launch") {
+            let path = chosen.said.range(of: ".app").map { String(chosen.said[..<$0.upperBound]) } ?? "/Applications/Xcode.app"
+            return .licence(path)
+        }
+        return .broken(python.said)
+    }
+
+    private static let installerID = "com.apple.dt.CommandLineTools.installondemand"
+    private static let installerPath = "/System/Library/CoreServices/Install Command Line Developer Tools.app"
+    private var waitingForTools: Timer?
+    private var shown: Tools?        // what the window says at the moment
+    private var unlike = 0           // how many looks in a row found something else
+
+    private var installer: NSRunningApplication? { NSRunningApplication.runningApplications(withBundleIdentifier: Self.installerID).first }
+
+    // Says what is missing, with what can be done about it, and goes on by itself once it is there.
+    private func waitForTools(_ found: Tools) {
+        showTools(found)
+        waitingForTools?.invalidate()
         waitingForTools = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] timer in
-            guard let self = self, self.developerToolsReady() else { return }
-            timer.invalidate()
-            self.waitingForTools = nil
-            self.startServer()
+            guard let self = self else { return timer.invalidate() }
+            let now = self.tools()
+            if now == .ready {
+                timer.invalidate()
+                self.waitingForTools = nil
+                NSApp.activate(ignoringOtherApps: true)
+                self.startServer()
+            } else if now == self.shown {
+                self.unlike = 0
+            } else if self.installer == nil {
+                // Tools that are being put in look broken for a while: that is only said once it lasts, and never beside Apple's installer.
+                self.unlike += 1
+                if case .broken = now, self.unlike < 20 { return }
+                self.showTools(now)
+            }
         }
     }
 
-    // A few words in the window, in the page's own colours, while there is no page yet.
-    private func showMessage(_ title: String, _ text: String) {
-        let escape = { (s: String) in s.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;") }
+    private func showTools(_ found: Tools) {
+        shown = found
+        unlike = 0
+        switch found {
+        case .ready: break
+        case .missing:
+            showMessage("Openviz needs Apple's Command Line Tools",
+                        "They bring the Python that Openviz runs on and the compiler it builds with: a download from Apple that takes a few minutes. Xcode and Unreal Engine, which the visualizer needs, come after; Openviz's Setup page takes you through them.",
+                        [("install", "Install")])
+        case .licence(let xcode):
+            showMessage("Xcode is waiting for you",
+                        "Xcode is on this Mac, but it does not work until it has been opened once. Open it, agree to its licence and let it install its components. Openviz goes on by itself after that.",
+                        [("xcode?" + (xcode.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""), "Open Xcode")])
+        case .broken(let said):
+            showMessage("Apple's developer tools do not work on this Mac",
+                        "Openviz runs on the Python that comes with them, and that does not start. Installing the tools again usually puts it right.",
+                        [("install", "Install Again"), ("update", "Software Update"), ("website", "Apple's Website")], detail: said)
+        }
+    }
+
+    // Asks for Apple's installer, brings it to the front, and says so if it does not come: macOS refuses without a
+    // window where it takes the tools to be there already, and otherwise likes to open it behind this one.
+    private func installTools() {
+        let asked = run(toolsFolder + "/xcode-select", ["--install"])
+        lookForInstaller(tries: asked.code == 0 ? 16 : 3, said: asked.code == 0 ? "" : asked.said)
+    }
+
+    private func lookForInstaller(tries: Int, said: String) {
+        if let there = installer {
+            if #available(macOS 14.0, *) {    // since then an app has to make way for another to come to the front
+                NSApp.yieldActivation(to: there)
+                there.activate()
+            } else {
+                there.activate(options: [.activateIgnoringOtherApps])
+            }
+            showMessage("Installing Apple's Command Line Tools", "Follow Apple's installer. Openviz goes on by itself once they are installed; this window can stay open.",
+                        [("front", "Show Apple's Installer")])
+        } else if tries > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.lookForInstaller(tries: tries - 1, said: said) }
+        } else {
+            showMessage("Apple's installer did not open",
+                        "Try it directly, look in Software Update, or download \u{201C}Command Line Tools for Xcode\u{201D} from Apple's website (it asks for an Apple Account). In Terminal, the command is: xcode-select --install. Openviz goes on by itself once they are installed.",
+                        [("direct", "Open the Installer"), ("update", "Software Update"), ("website", "Apple's Website")], detail: said)
+        }
+    }
+
+    // A button of the pages above.
+    private func act(_ url: URL) {
+        let open = { (address: String) in if let url = URL(string: address) { NSWorkspace.shared.open(url) } }
+        switch url.host ?? "" {
+        case "install": installTools()
+        case "front":
+            if installer == nil { installTools() } else { lookForInstaller(tries: 0, said: "") }
+        case "direct":
+            NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: Self.installerPath), configuration: NSWorkspace.OpenConfiguration()) { [weak self] _, error in
+                DispatchQueue.main.async { self?.lookForInstaller(tries: error == nil ? 10 : 0, said: error?.localizedDescription ?? "") }
+            }
+        case "update": open("x-apple.systempreferences:com.apple.Software-Update-Settings.extension")
+        case "website": open("https://developer.apple.com/download/all/?q=command%20line%20tools")
+        case "xcode":
+            let xcode = URL(fileURLWithPath: url.query?.removingPercentEncoding ?? "/Applications/Xcode.app")
+            NSWorkspace.shared.openApplication(at: xcode, configuration: NSWorkspace.OpenConfiguration()) { [weak self] _, error in
+                guard let error = error else { return }
+                let needs = Bundle(url: xcode)?.object(forInfoDictionaryKey: "LSMinimumSystemVersion") as? String
+                let mac = ProcessInfo.processInfo.operatingSystemVersion
+                DispatchQueue.main.async {
+                    self?.showMessage("Xcode did not open",
+                                      (needs.map { "This Xcode needs macOS \($0) or newer; this Mac has \(mac.majorVersion).\(mac.minorVersion).\(mac.patchVersion). If that is older, update macOS first. " } ?? "")
+                                      + "Openviz goes on by itself once Xcode has been opened and its licence agreed to.",
+                                      [("xcode?" + (url.query ?? ""), "Try Again"), ("update", "Software Update")], detail: error.localizedDescription)
+                }
+            }
+        default: break
+        }
+    }
+
+    // A few words in the window, in the page's own colours, while there is no page yet, and buttons (openviz://...) under them.
+    private func showMessage(_ title: String, _ text: String, _ buttons: [(String, String)] = [], detail: String = "") {
+        let escape = { (s: String) in s.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: "\"", with: "&quot;") }
+        let row = buttons.enumerated().map { index, button in "<a class=\"\(index == 0 ? "first" : "")\" href=\"openviz://\(escape(button.0))\">\(escape(button.1))</a>" }.joined()
         web.loadHTMLString("""
-            <html><body style="margin:0;height:100vh;display:flex;align-items:center;justify-content:center;background:#0c0d10;color:#e8eaee;font:15px -apple-system,sans-serif">
-            <div style="max-width:520px;text-align:center;line-height:1.5"><div style="font-size:20px;font-weight:600;margin-bottom:10px">\(escape(title))</div>
-            <div style="color:#a3a9b5">\(escape(text))</div></div></body></html>
+            <html><head><style>
+            body { margin:0; height:100vh; display:flex; align-items:center; justify-content:center; background:#0c0d10; color:#e9ebef; font:15px -apple-system,sans-serif }
+            main { max-width:560px; text-align:center; line-height:1.5; padding:0 24px } h1 { font-size:20px; font-weight:600; margin:0 0 10px } p { color:#a3a9b5; margin:0 }
+            nav { margin-top:22px; display:flex; gap:10px; justify-content:center; flex-wrap:wrap }
+            a { color:#e9ebef; text-decoration:none; padding:8px 16px; border-radius:7px; background:#1c1f25; border:1px solid #353a45; font-weight:500 } a:hover { background:#242830 }
+            a.first { background:#f2a93b; border-color:#f2a93b; color:#1c1304; font-weight:600 } a.first:hover { background:#f7b955 }
+            pre { margin:22px 0 0; color:#6f7581; font:12px ui-monospace,Menlo,monospace; white-space:pre-wrap }
+            </style></head><body><main><h1>\(escape(title))</h1><p>\(escape(text))</p><nav>\(row)</nav>\(detail.isEmpty ? "" : "<pre>\(escape(String(detail.prefix(400))))</pre>")</main></body></html>
             """, baseURL: nil)
     }
 
     private func startServer() {
-        guard developerToolsReady() else { return askForDeveloperTools() }
+        let found = tools()
+        guard found == .ready else { return waitForTools(found) }
         guard let repo = projectFolder() else { return }
         let script = repo + "/launcher/launcher.py"
         let logs = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0].appendingPathComponent("Logs")
@@ -219,7 +333,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let url = navigationAction.request.url else { return decisionHandler(.cancel) }
-        if url.host == "127.0.0.1" || url.scheme == "about" {
+        if url.scheme == "openviz" {    // a button of this app's own pages, never of anybody else's
+            decisionHandler(.cancel)
+            if !loaded { act(url) }
+        } else if url.host == "127.0.0.1" || url.scheme == "about" {
             decisionHandler(.allow)
         } else {
             NSWorkspace.shared.open(url)

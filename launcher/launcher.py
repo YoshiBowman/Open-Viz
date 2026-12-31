@@ -4430,6 +4430,13 @@ class Launcher(stage.Stage, presentation.Presentation):
                     del self._setup_jobs[key]
                     self._setup_cache = None
 
+    SETUP_REFUSED = {
+        "tools": "Apple's installer did not open, most often because macOS takes the tools to be there already. Look in System Settings, General, Software Update; if Xcode is on this Mac, open it once and agree to its licence.",
+        "xcode": "The App Store did not open. Open it from the Applications folder and search for Xcode, or download Xcode from developer.apple.com/download.",
+        "first_launch": "Xcode did not open. Open it from the Applications folder and agree to its licence.",
+        "engine": "That did not open. Unreal Engine comes with the Epic Games Launcher: epicgames.com/unrealengine, Download.",
+        "git_lfs": "That page did not open: git-lfs.com."}
+
     def setup_act(self, key):
         """Does what a step of the setup list offers: starts an installer, opens a page or an app,
         asks for an administrator's password in the system's own window, or builds."""
@@ -4458,6 +4465,15 @@ class Launcher(stage.Stage, presentation.Presentation):
                 job = self._setup_system.start(command)
             except OSError as error:
                 raise Problem(f"It could not be started: {error}") from None
+            # What only opens something is over at once, and may have opened nothing: that is said, rather than leaving
+            # whoever clicked waiting for a window (a second Mac, 2026-12-31).
+            trouble = self.SETUP_REFUSED.get(key) if kind == "mac" else None
+            for _ in range(20 if trouble else 0):
+                if job.poll() is not None:
+                    break
+                time.sleep(0.05)
+            if trouble and job.poll():
+                raise Problem(trouble)
         with self._lock:
             if job is not None:
                 self._setup_jobs[key] = job
