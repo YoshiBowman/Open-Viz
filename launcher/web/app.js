@@ -5172,7 +5172,7 @@ function renderSystem() {
         } }, [["auto", "As This Computer's Region"], ["metric", "Metres"], ["imperial", "Feet and Inches"]].map(([value, label]) => el("option", { value, selected: value === s.units }, label))))),
     el("h2", {}, "Engine and Files"),
     el("div", { class: "group" },
-      setting("Unreal Engine Folder", "Where Unreal Engine 5.8 is installed. Found by itself in the usual places.",
+      setting("Unreal Engine Folder", "Where Unreal Engine 5.8 is installed. Openviz finds it by itself wherever the Epic Games Launcher has put it.",
         el("input", { type: "text", value: s.engine, spellcheck: "false", "aria-label": "Unreal Engine folder",
                       onchange: (event) => save({ engine: event.target.value }, renderSystem) })),
       setting("Files", el("span", {}, "Shows, fixtures and settings are kept in ", el("code", {}, state.library), "."),

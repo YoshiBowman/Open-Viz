@@ -80,12 +80,27 @@ function Find-Unreal {
             if ($entry.AppName -eq 'UE_5.8' -and (Test-Path -LiteralPath (Join-Path $entry.InstallLocation 'Engine\Binaries\Win64\UnrealEditor.exe'))) { return $entry.InstallLocation }
         }
     } catch { }
-    $usual = Join-Path $env:ProgramFiles 'Epic Games\UE_5.8'
-    if (Test-Path -LiteralPath (Join-Path $usual 'Engine\Binaries\Win64\UnrealEditor.exe')) { return $usual }
+    # The rebuilt launcher (October 2026) has a list of its own: a line each time something changes, the last about an installation holds.
+    try {
+        $latest = @{}
+        foreach ($line in Get-Content -LiteralPath (Join-Path $env:LOCALAPPDATA 'com.epicgames.eglv2\installations.jsonl') -Encoding UTF8 -ErrorAction Stop) {
+            try { $record = $line | ConvertFrom-Json } catch { continue }
+            if ($record.installationId) { $latest[$record.installationId] = $record }
+        }
+        foreach ($record in $latest.Values) {
+            if ($record.artifactId -eq 'UE_5.8' -and $record.complete -and -not $record.deleted -and (Test-Path -LiteralPath (Join-Path $record.dir 'Engine\Binaries\Win64\UnrealEditor.exe'))) { return $record.dir }
+        }
+    } catch { }
+    foreach ($root in @($env:ProgramFiles, $env:USERPROFILE)) {
+        if (-not $root) { continue }
+        $usual = Join-Path $root 'Epic Games\UE_5.8'
+        if (Test-Path -LiteralPath (Join-Path $usual 'Engine\Binaries\Win64\UnrealEditor.exe')) { return $usual }
+    }
     return $null
 }
 
 function Find-EpicLauncher {
+    if ($env:LOCALAPPDATA -and (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'Epic Games\Launcher\EpicGamesLauncher.exe'))) { return $true }
     foreach ($root in @(${env:ProgramFiles(x86)}, $env:ProgramFiles)) {
         if ($root -and (Test-Path -LiteralPath (Join-Path $root 'Epic Games\Launcher\Portal\Binaries\Win64\EpicGamesLauncher.exe'))) { return $true }
     }
@@ -144,7 +159,7 @@ try {
         if (-not (Find-EpicLauncher) -and (YesNo 'Install the Epic Games Launcher now (with winget)? Unreal Engine is installed from it.' $true)) {
             [void](Install-WithWinget 'EpicGames.EpicGamesLauncher' @())
         }
-        Say '           In the Epic Games Launcher: sign in, Unreal Engine, Library, the + beside Engine Versions, 5.8, Install.'
+        Say '           In the Epic Games Launcher: sign in and, under Unreal Engine, install version 5.8.'
         Say '           Then run this installer again: it builds the visualizer once Unreal is there.'
     }
 

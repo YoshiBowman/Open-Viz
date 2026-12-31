@@ -463,6 +463,10 @@ class Launcher(stage.Stage, presentation.Presentation):
                     values.update(self._checked({key: value}))
                 except Problem:
                     pass    # a value this version no longer accepts falls back to its default
+        # The folder is written down with the other settings, usually before there is an Unreal: where it has turned out
+        # to be somewhere else, or has moved, it is looked for.
+        if not self._setup_system.exists(editor_binary(values["engine"])):
+            values["engine"] = oslayer.find_engine(self._setup_system.exists, self._setup_system.read) or values["engine"]
         return values
 
     @staticmethod
@@ -4419,6 +4423,7 @@ class Launcher(stage.Stage, presentation.Presentation):
         return {"core": core, "core_error": "" if core else self._core_error, "built": built, "build_error": build_error,
                 "stale": list(self.visualizer_stale()) if built else [False, ""],
                 "git": os.path.isdir(os.path.join(REPO, ".git")), "epic_launcher": setup_check.epic_launcher(kind, self._setup_system),
+                "engines": sorted(oslayer.installed_engines(self._setup_system.read)),
                 "visual_studio": oslayer.visual_studio() if kind == "windows" else ""}
 
     def _setup_finished(self):
@@ -4434,7 +4439,7 @@ class Launcher(stage.Stage, presentation.Presentation):
         "tools": "Apple's installer did not open, most often because macOS takes the tools to be there already. Look in System Settings, General, Software Update; if Xcode is on this Mac, open it once and agree to its licence.",
         "xcode": "The App Store did not open. Open it from the Applications folder and search for Xcode, or download Xcode from developer.apple.com/download.",
         "first_launch": "Xcode did not open. Open it from the Applications folder and agree to its licence.",
-        "engine": "That did not open. Unreal Engine comes with the Epic Games Launcher: epicgames.com/unrealengine, Download.",
+        "engine": "The Epic Games Launcher did not open. Open it yourself and install Unreal Engine 5.8 in it; if it is not on this Mac, it is on store.epicgames.com/download.",
         "git_lfs": "That page did not open: git-lfs.com."}
 
     def setup_act(self, key):

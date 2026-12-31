@@ -179,10 +179,15 @@ def _common(system, kind, repo, engine, facts, before):
                                                                  else ("Win64", "UnrealEditor.exe")))
     has_engine = bool(engine) and system.exists(editor)
     epic = facts.get("epic_launcher", "")
-    out.append(_item("engine", f"Unreal Engine {ENGINE_VERSION}", "The visualizer runs in it.", has_engine,
-                     engine if has_engine else ("In the Epic Games Launcher: Unreal Engine, Library, the + beside Engine Versions, "
-                                                f"{ENGINE_VERSION}, Install. It needs an Epic Games account." if epic else
-                                                "It comes through the Epic Games Launcher, with an Epic Games account."),
+    others = sorted((version for version in facts.get("engines", ()) if version != ENGINE_VERSION), key=_numbers)
+    if epic:
+        detail = f"The Epic Games Launcher is installed. Under Unreal Engine in it, install version {ENGINE_VERSION}. It needs an Epic Games account."
+    else:
+        detail = ("It comes through the Epic Games Launcher, with an Epic Games account. If you have the launcher already, open it yourself and install "
+                  f"version {ENGINE_VERSION} there: this step is done once Unreal is found.")
+    if others:
+        detail += f" Version {others[-1]} is installed, and {ENGINE_VERSION} can be installed beside it."
+    out.append(_item("engine", f"Unreal Engine {ENGINE_VERSION}", "The visualizer runs in it.", has_engine, engine if has_engine else detail,
                      ("Open Epic Games Launcher", "open") if epic else ("Get Epic Games Launcher", "open")))
     core = facts.get("core", "")
     out.append(_item("core", "Openviz Core", "Openviz reads shows and fixtures through it.", core,
@@ -210,7 +215,8 @@ def _common(system, kind, repo, engine, facts, before):
 def items(system, kind, repo, engine, facts):
     """Everything to check, in the order it has to be done. `facts` comes from the launcher:
     core (the inspector's path, or ""), built, stale ([bool, why]), git (a Git checkout),
-    epic_launcher (its path, or ""), visual_studio (its folder, or "")."""
+    epic_launcher (its path, or ""), engines (the versions of Unreal Engine that are installed),
+    visual_studio (its folder, or "")."""
     if kind == "mac":
         before = _mac(system, repo, engine, facts)
     elif kind == "windows":
@@ -244,7 +250,8 @@ def command_for(kind, key, engine, facts, system):
         if key == "metal":
             return ["xcodebuild", "-downloadComponent", "MetalToolchain"]
         if key == "engine":
-            return ["open", "-a", facts["epic_launcher"]] if facts.get("epic_launcher") else ["open", EPIC_DOWNLOAD]
+            epic = facts.get("epic_launcher", "")
+            return ["open", EPIC_LINK] if epic == EPIC_LINK else ["open", "-a", epic] if epic else ["open", EPIC_DOWNLOAD]
         if key == "git_lfs":
             return ["open", GIT_LFS]
     if kind == "windows":
@@ -266,14 +273,59 @@ def command_for(kind, key, engine, facts, system):
     return None
 
 
+# Which app opens Epic's own links, where the launchers are by their identifiers, and one that is running: asked of macOS
+# itself, so that it does not matter what the app is called or which folder it is in.
+EPIC_WHERE = """ObjC.import("AppKit");
+var space = $.NSWorkspace.sharedWorkspace, found = [];
+function add(url) { if (!url.isNil()) found.push(ObjC.unwrap(url.path)); }
+add(space.URLForApplicationToOpenURL($.NSURL.URLWithString("com.epicgames.launcher://")));
+add(space.URLForApplicationWithBundleIdentifier("com.epicgames.eglv2"));
+add(space.URLForApplicationWithBundleIdentifier("com.epicgames.EpicGamesLauncher"));
+ObjC.unwrap(space.runningApplications).forEach(function (app) {
+  var id = String(ObjC.unwrap(app.bundleIdentifier)), name = String(ObjC.unwrap(app.localizedName));
+  if (/^com\\.epicgames\\.(eglv2|EpicGamesLauncher)$/i.test(id) || /^Epic Games/i.test(name)) add(app.bundleURL);
+});
+found.join("\\n");"""
+EPIC_SEARCH = ("kMDItemCFBundleIdentifier == 'com.epicgames.eglv2'c || kMDItemCFBundleIdentifier == 'com.epicgames.EpicGamesLauncher'c"
+               " || (kMDItemContentType == 'com.apple.application-bundle' && kMDItemFSName == 'Epic Games*'c)")
+# What is given for a launcher that is known to be on this Mac, but not where: opening one of its links opens it.
+EPIC_LINK = "com.epicgames.launcher://"
+
+
 def epic_launcher(kind, system):
-    """Where the Epic Games Launcher is, or ""."""
+    """Where the Epic Games Launcher is, EPIC_LINK if there are only signs of it, or "". There are two
+    (oslayer.find_engine): the rebuilt one of October 2026 takes the old one's place, and on Windows it is installed for
+    one person, not under Program Files. On a Mac it puts the old one in the Trash: an old one in there is not a launcher
+    to open, and says that the new one is there (the owner's second Mac, 2026-12-31)."""
     if kind == "mac":
-        path = "/Applications/Epic Games Launcher.app"
-        return path if system.exists(path) else ""
+        home = os.path.expanduser("~")
+        for folder in ("/Applications", os.path.join(home, "Applications")):
+            for path in [os.path.join(folder, "Epic Games Launcher.app"), *system.glob(os.path.join(folder, "Epic Games*.app"))]:
+                if system.exists(path):
+                    return path
+        signs = system.exists(os.path.join(home, "Library", "Application Support", "com.epicgames.eglv2"))
+        for question in (["osascript", "-l", "JavaScript", "-e", EPIC_WHERE], ["mdfind", EPIC_SEARCH]):
+            code, said = system.run(question)
+            for path in said.splitlines() if code == 0 else ():
+                # The old launcher also keeps a copy of itself for its updates.
+                if not (path.startswith("/") and path.endswith(".app")) or "/SelfUpdateStaging/" in path:
+                    continue
+                if "/.Trash/" in path or "/.Trashes/" in path:
+                    signs = True
+                elif system.exists(path):
+                    return path
+        return EPIC_LINK if signs else ""
     if kind == "windows":
+        local = os.environ.get("LOCALAPPDATA", os.path.join(os.path.expanduser("~"), "AppData", "Local"))
+        places = [os.path.join(local, "Epic Games", "Launcher", "EpicGamesLauncher.exe")]
         for root in (os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), os.environ.get("ProgramFiles", r"C:\Program Files")):
-            path = os.path.join(root, "Epic Games", "Launcher", "Portal", "Binaries", "Win64", "EpicGamesLauncher.exe")
+            places.append(os.path.join(root, "Epic Games", "Launcher", "Portal", "Binaries", "Win64", "EpicGamesLauncher.exe"))
+        for path in places:
             if system.exists(path):
                 return path
+        # Elsewhere: whatever opens Epic's own links, as each launcher says in the registry.
+        code, said = system.run(["reg", "query", r"HKCR\com.epicgames.launcher\shell\open\command", "/ve"])
+        found = re.search(r'"([^"]+\.exe)"', said, re.IGNORECASE) if code == 0 else None
+        if found and system.exists(found.group(1)):
+            return found.group(1)
     return ""

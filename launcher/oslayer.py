@@ -5,6 +5,7 @@ documentation and could not be run here: `tools/windows_check.py` tries each of 
 computer and says which hold.
 """
 
+import json
 import os
 import re
 import shutil
@@ -20,18 +21,57 @@ ENGINE_VERSION = "5.8"
 
 
 def default_engine():
-    """Where Unreal Engine 5.8 is installed unless told otherwise.
-
-    On Windows the Epic Games Launcher may have put it anywhere: it says where in the registry and
-    in its own list of installs, and the usual folder is the last guess."""
+    """Where Unreal Engine 5.8 is installed unless told otherwise."""
     if os.environ.get("UE_ROOT"):
         return os.environ["UE_ROOT"]
+    if not (MAC or WINDOWS):
+        return os.path.expanduser("~/UnrealEngine")
+    return find_engine() or _usual_engines()[0]
+
+
+def find_engine(exists=os.path.exists, read=None):
+    """The folder of Unreal Engine 5.8, wherever Epic's launcher has put it, or "" if it is nowhere to be found.
+
+    There are two of those launchers since October 2026: the rebuilt one takes the old one's place, keeps a list of
+    its own and installs where the person says. So both lists are read, then the usual folders are tried, and only a
+    folder with the editor in it counts. `exists` and `read` are how the files are looked at (tests give their own)."""
+    if not (MAC or WINDOWS):
+        return ""
+    for folder in [installed_engines(read).get(ENGINE_VERSION, ""), _engine_from_registry() if WINDOWS else "", *_usual_engines()]:
+        if folder and exists(editor_binary(folder)):
+            return folder
+    return ""
+
+
+def _usual_engines():
+    name = os.path.join("Epic Games", "UE_" + ENGINE_VERSION)
     if WINDOWS:
-        for found in (_engine_from_registry(), _engine_from_launcher_list()):
-            if found and os.path.isdir(found):
-                return found
-        return os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "Epic Games", "UE_" + ENGINE_VERSION)
-    return "/Users/Shared/Epic Games/UE_5.8" if MAC else os.path.expanduser("~/UnrealEngine")
+        return [os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), name), os.path.join(os.path.expanduser("~"), name)]
+    return [os.path.join("/Users/Shared", name), os.path.join(os.path.expanduser("~"), name)]
+
+
+def _launcher_lists():
+    """Where Epic's launchers keep what they have installed: the old one's list, the rebuilt one's."""
+    if WINDOWS:
+        return (os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"), "Epic", "UnrealEngineLauncher", "LauncherInstalled.dat"),
+                os.path.join(os.environ.get("LOCALAPPDATA", os.path.join(os.path.expanduser("~"), "AppData", "Local")), "com.epicgames.eglv2", "installations.jsonl"))
+    support = os.path.join(os.path.expanduser("~"), "Library", "Application Support")
+    return (os.path.join(support, "Epic", "UnrealEngineLauncher", "LauncherInstalled.dat"),
+            os.path.join(support, "com.epicgames.eglv2", "installations.jsonl"))
+
+
+def installed_engines(read=None):
+    """{version: folder} of every Unreal Engine that Epic's launchers say they have installed. The rebuilt launcher has
+    the last word: it takes over what the old one had."""
+    def from_disk(path):
+        try:
+            with open(path, encoding="utf-8-sig", errors="replace") as file:
+                return file.read()
+        except OSError:
+            return ""
+    old, rebuilt = _launcher_lists()
+    read = read or from_disk
+    return {**engines_in_old_list(read(old)), **engines_in_new_list(read(rebuilt))}
 
 
 def _engine_from_registry():
@@ -43,27 +83,39 @@ def _engine_from_registry():
         return ""
 
 
-def _engine_from_launcher_list():
-    path = os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"), "Epic", "UnrealEngineLauncher", "LauncherInstalled.dat")
-    try:
-        with open(path, encoding="utf-8-sig") as file:
-            return engine_in_launcher_list(file.read())
-    except (OSError, UnicodeDecodeError):
-        return ""
+def _engine_version(name):
+    found = re.fullmatch(r"UE_(\d+\.\d+)", name) if isinstance(name, str) else None
+    return found.group(1) if found else ""
 
 
-def engine_in_launcher_list(text, version=ENGINE_VERSION):
-    """The folder of an engine version in the Epic Games Launcher's list of installs
-    (LauncherInstalled.dat, JSON), or "" if it lists none."""
-    import json
+def engines_in_old_list(text):
+    """{version: folder} from the old Epic Games Launcher's list (LauncherInstalled.dat, JSON)."""
     try:
-        listed = json.loads(text).get("InstallationList", [])
+        listed = json.loads(text.lstrip("\ufeff")).get("InstallationList", [])
     except (ValueError, AttributeError):
-        return ""
-    for entry in listed if isinstance(listed, list) else []:
-        if isinstance(entry, dict) and entry.get("AppName") == "UE_" + version and entry.get("InstallLocation"):
-            return str(entry["InstallLocation"])
-    return ""
+        return {}
+    return {_engine_version(entry["AppName"]): str(entry["InstallLocation"]) for entry in (listed if isinstance(listed, list) else [])
+            if isinstance(entry, dict) and _engine_version(entry.get("AppName")) and entry.get("InstallLocation")}
+
+
+def engines_in_new_list(text):
+    """{version: folder} from the rebuilt launcher's list (installations.jsonl): a JSON object a line, of which the last
+    about an installation is the one that holds; `complete` says that it is all there, `deleted` that it is gone. Epic
+    does not document it: this follows what people have written down of it (Unofficial-EGL-Documentation, LocalData.md)."""
+    latest = {}
+    for line in text.splitlines():
+        try:
+            record = json.loads(line.lstrip("\ufeff"))
+        except ValueError:
+            continue
+        if isinstance(record, dict) and isinstance(record.get("installationId"), str):
+            latest[record["installationId"]] = record
+    out = {}
+    for record in latest.values():
+        version = _engine_version(record.get("artifactId")) or _engine_version(record.get("mainArtifactId"))
+        if version and record.get("complete") is True and not record.get("deleted") and isinstance(record.get("dir"), str) and record["dir"]:
+            out[version] = record["dir"]
+    return out
 
 
 def editor_binary(engine, platform=None):

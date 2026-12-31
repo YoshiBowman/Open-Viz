@@ -20,7 +20,13 @@ case "$0" in *.command) OPENVIZ_DOUBLE_CLICKED=1 ;; esac    # opened from the Fi
 
 main() {
     set -u
+    # Where the Epic Games Launcher puts Unreal; the rebuilt one (October 2026) writes down where, a line each time.
+    listed="$(sed -n 's/.*"dir":"\([^"]*\/UE_5\.8\)".*/\1/p' "$HOME/Library/Application Support/com.epicgames.eglv2/installations.jsonl" 2>/dev/null | tail -1)"
     engine="${UE_ROOT:-/Users/Shared/Epic Games/UE_5.8}"
+    for folder in "$listed" "$HOME/Epic Games/UE_5.8"; do
+        [ -x "$engine/Engine/Binaries/Mac/UnrealEditor.app/Contents/MacOS/UnrealEditor" ] && break
+        [ -x "$folder/Engine/Binaries/Mac/UnrealEditor.app/Contents/MacOS/UnrealEditor" ] && engine="$folder"
+    done
     apps="${OPENVIZ_APPS:-/Applications}"
     say "Openviz installer"
     say "This puts Openviz, a show-lighting visualizer, on this Mac, from github.com/$REPOSITORY."
