@@ -119,7 +119,9 @@ VIZCORE_API void piece_bounds(const SetPiece& piece, double low[3], double high[
 //                "walk": {"points": [[2000, 0], [2000, -1500]], "speed": 1200, "rest": 1, "round": false}}]}
 //
 // Measures and places in millimetres, MVR's coordinates; turn in degrees about the vertical,
-// anticlockwise seen from above.
+// anticlockwise seen from above. One that does not stand upright also has "rx" and "ry", degrees
+// about the stage's X and then its Y before it is turned: the three angles of turn_angles (types.h),
+// as the fixtures have them.
 struct PlacedPiece {
     std::string id;
     std::string name;
@@ -138,8 +140,8 @@ VIZCORE_API std::vector<PlacedPiece> parse_pieces(std::string_view json);
 VIZCORE_API bool usable_walk(const WalkPath& walk);
 // "rig.mvr" -> "rig.pieces.json", in the same folder.
 VIZCORE_API std::string pieces_path(std::string_view mvr_path);
-// A place and a turn about the vertical as a placing.
-VIZCORE_API Transform piece_place(double x, double y, double z, double turn_degrees);
+// A place and a rotation as a placing: `turn_degrees` about the vertical, after `rx` and `ry` (see above).
+VIZCORE_API Transform piece_place(double x, double y, double z, double turn_degrees, double rx = 0.0, double ry = 0.0);
 
 // Where the model pieces' files are: `models_dir`/<file>. The folder the application keeps its
 // models in sits beside its fixture library: models_folder("<library>/fixtures") is "<library>/models".

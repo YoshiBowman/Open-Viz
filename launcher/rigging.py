@@ -27,7 +27,8 @@ def _through(placing, point):
 
 
 def _boxes(item):
-    """An object's boxes with what is needed of each: its corners' bounds, and its middle line along its length if it is a straight length lying level."""
+    """An object's boxes with what is needed of each: its corners' bounds, and its middle line along its length if it is a straight length, level or
+    raked; one that stands nearly upright is a drop or a boom."""
     out = []
     for placing, low, high in item["boxes"]:
         corners = [_through(placing, [(low, high)[(n >> k) & 1][k] for k in range(3)]) for n in range(8)]
@@ -41,13 +42,14 @@ def _boxes(item):
         start[axis], end[axis] = low[axis], high[axis]
         a, b = _through(placing, start), _through(placing, end)
         long = math.dist(a, b)
-        straight = long > 300.0 and across < max(0.35 * long, 1.0) and across < 1300.0 and sizes[2] < long and abs(a[2] - b[2]) < 0.2 * long
-        out.append({"placing": placing, "low": low, "high": high, "scale": scale, "bounds": bounds, "line": (a, b) if straight else None})
+        straight = long > 300.0 and across < max(0.35 * long, 1.0) and across < 1300.0 and sizes[2] < long and abs(a[2] - b[2]) < 0.94 * long
+        out.append({"placing": placing, "low": low, "high": high, "scale": scale, "bounds": bounds, "line": (a, b) if straight else None,
+                    "raked": straight and abs(a[2] - b[2]) > 0.01 * long})
     return out
 
 
 def _joined(one, other):
-    """Two level lengths as one, if the second carries on from the first in its line; else None."""
+    """Two lengths as one, if the second carries on from the first in its line; else None."""
     a, b = one["line"]
     long = math.dist(a, b)
     unit = [(b[k] - a[k]) / long for k in range(3)]
@@ -58,7 +60,8 @@ def _joined(one, other):
         if math.dist(away, [along * part for part in unit]) > 60.0:
             return None
         spans.append(along)
-    if abs(one["foot"] - other["foot"]) > 50.0 or min(spans[2:]) > long + 80.0 or max(spans[2:]) < -80.0:
+    level = not any(box["raked"] for box in one["boxes"] + other["boxes"])    # up a slope, the next one starts higher
+    if level and abs(one["foot"] - other["foot"]) > 50.0 or min(spans[2:]) > long + 80.0 or max(spans[2:]) < -80.0:
         return None
     return tuple([a[k] + unit[k] * reach for k in range(3)] for reach in (min(spans), max(spans)))
 
@@ -103,6 +106,10 @@ def positions(plot):
                     there = sum(away[k] * p[a * 3 + k] for k in range(3)) / box["scale"][a]
                     off = max(off, box["low"][a] * box["scale"][a] - there, there - box["high"][a] * box["scale"][a])
                 height = placing[11]
+                if box["raked"]:    # under the truss where it is, not under its lower end
+                    there = sum(away[k] * p[6 + k] for k in range(3)) / box["scale"][2]
+                    if there < box["low"][2] * box["scale"][2] - BELOW or there > box["high"][2] * box["scale"][2] + ABOVE:
+                        continue
                 if off > BESIDE or height < box["bounds"][0][2] - BELOW or height > box["bounds"][1][2] + ABOVE:
                     continue
                 far = off + max(0.0, box["bounds"][0][2] - height, height - box["bounds"][1][2])

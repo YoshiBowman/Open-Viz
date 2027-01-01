@@ -671,6 +671,8 @@ std::vector<PlacedPiece> parse_pieces(std::string_view text) {
         const double y = number("y", 0.0, -500000.0, 500000.0);
         const double z = number("z", 0.0, -500000.0, 500000.0);
         const double turn = number("turn", 0.0, -360.0, 360.0);
+        const double rx = number("rx", 0.0, -360.0, 360.0);
+        const double ry = number("ry", 0.0, -360.0, 360.0);
         if (const json::Value* colour = entry.get("colour")) {
             if (colour->size() == 3) {
                 for (size_t k = 0; k < 3; ++k) {
@@ -697,7 +699,7 @@ std::vector<PlacedPiece> parse_pieces(std::string_view text) {
             if (const json::Value* round = walk->get("round")) way.round = round->type == json::Value::Type::Bool && round->boolean;
             if (usable_walk(way)) placed.walk = way;    // otherwise it stands where it is put
         }
-        placed.world = piece_place(x, y, z, turn);
+        placed.world = piece_place(x, y, z, turn, rx, ry);
         out.push_back(std::move(placed));
     }
     return out;
@@ -709,13 +711,13 @@ std::string pieces_path(std::string_view mvr_path) {
     return path + ".pieces.json";
 }
 
-Transform piece_place(double x, double y, double z, double turn_degrees) {
-    const double angle = turn_degrees * 3.14159265358979323846 / 180.0;
+Transform piece_place(double x, double y, double z, double turn_degrees, double rx, double ry) {
     Transform place;
-    place.u[0] = std::cos(angle) + 0.0;    // + 0.0: never a negative zero in a written matrix
-    place.u[1] = std::sin(angle) + 0.0;
-    place.v[0] = -std::sin(angle) + 0.0;
-    place.v[1] = std::cos(angle) + 0.0;
+    const double degrees[3] = {rx, ry, turn_degrees};
+    set_turn_angles(place, degrees);
+    for (double* axis : {place.u, place.v, place.w}) {
+        for (int k = 0; k < 3; ++k) axis[k] += 0.0;    // never a negative zero in a written matrix
+    }
     place.o[0] = x;
     place.o[1] = y;
     place.o[2] = z;

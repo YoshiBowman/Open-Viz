@@ -64,11 +64,15 @@ function stagePanel(row) {
   const through = (m, p) => [m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12], m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13], m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14]];
   const along = (m, p) => [m[0] * p[0] + m[4] * p[1] + m[8] * p[2], m[1] * p[0] + m[5] * p[1] + m[9] * p[2], m[2] * p[0] + m[6] * p[1] + m[10] * p[2]];
   const column = (m, k) => [m[k * 4], m[k * 4 + 1], m[k * 4 + 2]];
-  const spun = (m, degrees, about, by) => {    // the same thing turned about the vertical through `about`, then shifted
-    const c = Math.cos(degrees * Math.PI / 180), s = Math.sin(degrees * Math.PI / 180);
-    const x = m[12] - about[0], y = m[13] - about[1];
-    return [c * m[0] - s * m[1], s * m[0] + c * m[1], m[2], 0, c * m[4] - s * m[5], s * m[4] + c * m[5], m[6], 0, c * m[8] - s * m[9], s * m[8] + c * m[9], m[10], 0,
-      about[0] + c * x - s * y + by[0], about[1] + s * x + c * y + by[1], m[14] + by[2], 1];
+  const turnedAbout = (v, axis, degrees) => {    // a direction turned about a line one long, right-handed
+    const c = Math.cos(degrees * Math.PI / 180), s = Math.sin(degrees * Math.PI / 180), much = dot(axis, v) * (1 - c);
+    return [c * v[0] + s * (axis[1] * v[2] - axis[2] * v[1]) + much * axis[0], c * v[1] + s * (axis[2] * v[0] - axis[0] * v[2]) + much * axis[1], c * v[2] + s * (axis[0] * v[1] - axis[1] * v[0]) + much * axis[2]];
+  };
+  const UPWARD = [0, 0, 1];
+  const spun = (m, degrees, about, by, axis = UPWARD) => {    // the same thing turned about a line through `about` (the vertical unless given), then shifted
+    if (!degrees) return [...m.slice(0, 12), m[12] + by[0], m[13] + by[1], m[14] + by[2], 1];
+    const middle = [about[0], about[1], about[2] || 0], away = turnedAbout([m[12] - middle[0], m[13] - middle[1], m[14] - middle[2]], axis, degrees);
+    return [0, 1, 2].flatMap((k) => [...turnedAbout([m[k * 4], m[k * 4 + 1], m[k * 4 + 2]], axis, degrees), 0]).concat(away.map((part, k) => middle[k] + part + by[k]), 1);
   };
   // Its rotation as three angles, as the core reads one: about the world's X, then Y, then Z.
   const angles = (m) => {
@@ -101,6 +105,7 @@ function stagePanel(row) {
   let data = null, items = [], byKey = new Map();
   let chosen = new Set();         // keys of what is selected
   let loose = new Set();          // ids of selected fixtures that have no position yet
+  let overRing = -1;              // the ring under the pointer: 0, 1, 2 for X, Y, Z
   let hover = -1, drag = null, pointer = null, waiting = null, disposed = false, failed = null;
   let framed = !!kept.view;
 
@@ -110,7 +115,22 @@ function stagePanel(row) {
   const where = el("div", { class: "stage-where" });
   const hint = el("div", { class: "stage-hint" });
   const said = el("div", { class: "stage-said" });
-  const area = el("div", { class: "stage-area" }, scene, over, where, hint, said);
+  // For a trackpad, or a mouse with one button: what the right and middle buttons and the wheel do, as buttons to drag.
+  const puller = (name, title, what) => {
+    const button = el("button", { class: "icon-only", title, "aria-label": title, type: "button" }, icon(name));
+    let from = null, pulled = false;
+    button.addEventListener("pointerdown", (event) => { event.preventDefault(); button.setPointerCapture(event.pointerId); from = [event.clientX, event.clientY]; pulled = false; });
+    button.addEventListener("pointermove", (event) => { if (!from) return; const dx = event.clientX - from[0], dy = event.clientY - from[1]; if (!pulled && Math.hypot(dx, dy) < 3) return; pulled = true; from = [event.clientX, event.clientY]; what(dx * 1.6, dy * 1.6); });
+    for (const kind of ["pointerup", "pointercancel"]) button.addEventListener(kind, () => { from = null; });
+    button.addEventListener("click", () => { if (!pulled) what(name === "orbit" ? -43 : 0, 0); pulled = false; });    // pressed, not dragged: 15 degrees further round
+    return button;
+  };
+  const rounder = puller("orbit", "Look round: drag this button, or right-drag on the stage", (dx, dy) => lookRound(dx, dy));
+  const nav = el("div", { class: "stage-nav", role: "group", "aria-label": "Move the view" }, rounder,
+    puller("slide", "Slide the view: drag this button, or hold Space and drag on the stage", (dx, dy) => slide(dx, dy)),
+    el("button", { class: "icon-only", title: "Closer", "aria-label": "Closer", onclick: () => zoom(drawer.width / 2, drawer.height / 2, 0.8) }, icon("plus")),
+    el("button", { class: "icon-only", title: "Further away", "aria-label": "Further away", onclick: () => zoom(drawer.width / 2, drawer.height / 2, 1.25) }, icon("minus")));
+  const area = el("div", { class: "stage-area" }, scene, over, where, hint, nav, said);
   const bar = el("div", { class: "toolbar stage-bar" });
   const inspector = el("div", { class: "card stage-inspector" });
   const list = el("div", { class: "card stage-list" });
@@ -395,23 +415,23 @@ function stagePanel(row) {
   const withHung = (some) => {
     if (!kept.carry) return some;
     const out = new Set(some);
-    for (const truss of some.filter(isRigging)) {
-      const [low, high] = boxOf(truss);
+    for (const truss of some.filter(isRigging)) {    // in the truss's own directions, however it is turned or tipped
+      const [low, high] = ownBox(truss), sizes = [0, 1, 2].map((k) => long(column(truss.m, k)) || 1), start = truss.m.slice(12, 15);
       for (const item of items) {
         if (item.kind !== "fixture" || out.has(item)) continue;
-        const at = item.m.slice(12, 15);
-        if (at[0] > low[0] - 0.3 && at[0] < high[0] + 0.3 && at[1] > low[1] - 0.3 && at[1] < high[1] + 0.3 && at[2] > low[2] - 0.5 && at[2] < high[2] + 0.3) out.add(item);
+        const away = sub(item.m.slice(12, 15), start), at = [0, 1, 2].map((k) => dot(away, column(truss.m, k)) / (sizes[k] * sizes[k]));
+        if ([0, 1, 2].every((k) => at[k] > low[k] - (k === 2 ? 0.5 : 0.3) / sizes[k] && at[k] < high[k] + 0.3 / sizes[k])) out.add(item);
       }
     }
     return [...out];
   };
   const mm = (value) => Math.round(value * 1e6) / 1000;    // metres to millimetres, to the micrometre
-  const shift = (some, by, turn = 0, about = [0, 0]) => {
+  const shift = (some, by, turn = 0, about = [0, 0], axis = UPWARD) => {
     const moving = withHung(some.filter(movable));
     if (!moving.length) { say("The MVR gives these no identity of their own, so they cannot be moved here.", "error"); return Promise.resolve(); }
-    for (const item of moving) place(item, spun(item.m, turn, about, by));
+    for (const item of moving) place(item, spun(item.m, turn, about, by, axis));
     drawer.touch(); dress(); wake();
-    return change("/api/stage/move", { moves: [{ items: refs(moving), by: by.map(mm), turn: Math.round(turn * 1000) / 1000, about: about.map(mm) }] });
+    return change("/api/stage/move", { moves: [{ items: refs(moving), by: by.map(mm), turn: Math.round(turn * 1000) / 1000, about: about.map(mm), axis }] });
   };
   const remove = () => { const some = picked(); if (some.length) change("/api/stage/remove", { items: refs(some) }); };
   const copyable = (item) => item.kind !== "object" && item.kind !== "focus" && (item.kind !== "screen" || (item.added && !item.screen.replaces.length));
@@ -491,6 +511,7 @@ function stagePanel(row) {
     view.span = span;
     wake();
   };
+  const lookRound = (dx, dy) => { drawer.view.yaw -= dx * 0.35; drawer.view.pitch = Math.max(-10, Math.min(89, drawer.view.pitch + dy * 0.35)); wake(); };
   const slide = (dx, dy) => { const { right, up } = drawer.axes(), scale = drawer.scale(); drawer.view.centre = drawer.view.centre.map((part, k) => part - right[k] * dx * scale + up[k] * dy * scale); wake(); };
 
   // The things to take hold of round a selection: arrows along the stage's axes, a ring to rotate by, and
@@ -507,9 +528,19 @@ function stagePanel(row) {
     }
     return [];
   };
+  // The lines a selection is rotated about. Several things: the stage's own. One thing: the three its angles are about,
+  // so that each ring changes one of the numbers in the inspector.
+  const turnAxes = (some) => {
+    if (some.length !== 1) return [[1, 0, 0], [0, 1, 0], UPWARD];
+    const item = some[0], own = column(item.m, 0), size = long(own) || 1, z = angles(item.m)[2] * Math.PI / 180;
+    if (item.kind === "projector") { const x = item.projector.tilt * Math.PI / 180; return [times(own, 1 / size), [-Math.sin(z) * Math.cos(x), Math.cos(z) * Math.cos(x), Math.sin(x)], UPWARD]; }    // up and down, about its beam, and round
+    return [times(own, 1 / size), [-Math.sin(z), Math.cos(z), 0], UPWARD];
+  };
+  const RINGS = ["#f2675c", "#45c486", "#6aa5ff"];
   const handles = () => {
-    const some = picked();
-    if (!drawer || !some.length || (drag && drag.what !== "size")) return { squares: [], arrows: [], ring: null };
+    const some = picked(), none = { squares: [], arrows: [], rings: [] };
+    if (!drawer || !some.length || (drag && drag.what !== "size" && drag.what !== "turn")) return none;
+    if (drag && drag.what === "turn") return { ...none, rings: drag.rings };
     const { out } = drawer.axes(), squares = [], arrows = [];
     if (some.length === 1) {
       const item = some[0], [low, high] = ownBox(item), middle = times(add(low, high), 0.5);
@@ -526,7 +557,7 @@ function stagePanel(row) {
       }
     }
     const centre = pivot(), at = drawer.project(centre), pixel = drawer.scale();
-    if (!at || !some.some(movable)) return { squares, arrows, ring: null };
+    if (!at || !some.some(movable)) return { ...none, squares };
     [[1, 0, 0], [0, 1, 0], [0, 0, 1]].forEach((axis, k) => {
       if (Math.abs(dot(axis, out)) > 0.92) return;
       const tip = drawer.project(add(centre, times(axis, pixel * 100)));
@@ -534,14 +565,24 @@ function stagePanel(row) {
       const size = Math.hypot(tip[0] - at[0], tip[1] - at[1]) || 1, way = [(tip[0] - at[0]) / size, (tip[1] - at[1]) / size];
       arrows.push({ axis: k, from: at, way, tip: [at[0] + way[0] * 58, at[1] + way[1] * 58], colour: ["#f2675c", "#45c486", "#6aa5ff"][k] });
     });
-    let ring = null;
-    if (Math.abs(out[2]) > 0.2) {
-      ring = [];
-      for (let n = 0; n <= 72; n += 1) { const a = n * Math.PI / 36; ring.push(drawer.project(add(centre, [Math.cos(a) * pixel * 82, Math.sin(a) * pixel * 82, 0]))); }
-      if (ring.some((spot) => !spot)) ring = null;
-    }
-    return { squares, arrows, ring, at };
+    // A ring for each line it can be rotated about. From one side only the one that is seen round; in 3D all three, the
+    // half behind drawn faintly.
+    const rings = [];
+    if (some.some((item) => item.kind !== "focus") || some.length > 1) turnAxes(some).forEach((axis, k) => {
+      const facing = Math.abs(dot(axis, out));
+      if (drawer.flat() ? facing < 0.5 : facing < 0.06) return;
+      const first = Math.abs(axis[2]) > 0.9 ? [1, 0, 0] : UPWARD, a = unitOf(sub(first, times(axis, dot(first, axis)))), b = [axis[1] * a[2] - axis[2] * a[1], axis[2] * a[0] - axis[0] * a[2], axis[0] * a[1] - axis[1] * a[0]];
+      const points = [];
+      for (let n = 0; n <= 72; n += 1) {
+        const angle = n * Math.PI / 36, away = add(times(a, Math.cos(angle)), times(b, Math.sin(angle))), spot = drawer.project(add(centre, times(away, pixel * 82)));
+        if (!spot) return;
+        points.push({ spot, near: dot(away, out) > -0.02 });
+      }
+      rings.push({ axis, k, a, b, points, facing });
+    });
+    return { squares, arrows, rings, at };
   };
+  const unitOf = (v) => times(v, 1 / (long(v) || 1));
   const nearSegment = (p, a, b) => { const dx = b[0] - a[0], dy = b[1] - a[1], t = Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (dx * dx + dy * dy || 1))); return Math.hypot(p[0] - a[0] - dx * t, p[1] - a[1] - dy * t); };
   const grip = (x, y) => {    // which of them is at a pixel
     const have = handles();
@@ -549,8 +590,27 @@ function stagePanel(row) {
     if (square) return { what: "size", ...square };
     const arrow = have.arrows.find((one) => nearSegment([x, y], [one.from[0] + one.way[0] * 14, one.from[1] + one.way[1] * 14], [one.tip[0] + one.way[0] * 6, one.tip[1] + one.way[1] * 6]) <= 6);
     if (arrow) return { what: "axis", ...arrow };
-    if (have.ring && have.ring.some((spot, n) => n && nearSegment([x, y], have.ring[n - 1], spot) <= 5)) return { what: "turn" };
-    return null;
+    let best = null;
+    for (const ring of have.rings) for (let n = 1; n < ring.points.length; n += 1) {
+      const one = ring.points[n - 1], two = ring.points[n], far = nearSegment([x, y], one.spot, two.spot) + (one.near && two.near ? 0 : 2.5);    // the half in front comes first
+      if (far <= 6 && (!best || far < best.far)) best = { far, ring, n };
+    }
+    return best ? { what: "turn", k: best.ring.k, ring: best.ring, n: best.n, rings: have.rings } : null;
+  };
+
+  // Where round its ring the pointer is, in degrees: where it meets the ring's plane, or, where that is seen from the
+  // edge, how far it has gone along the ring from where it was taken hold of.
+  const ringAngle = (x, y) => {
+    const { ring, n, centre } = drag;
+    if (ring.facing > 0.25) {
+      const point = drawer.meet(x, y, centre, ring.axis);
+      if (!point) return null;
+      const away = sub(point, centre);
+      return Math.atan2(dot(away, ring.b), dot(away, ring.a)) * 180 / Math.PI;
+    }
+    const from = ring.points[Math.max(0, n - 2)].spot, to = ring.points[Math.min(72, n + 1)].spot, steps = Math.min(72, n + 1) - Math.max(0, n - 2);
+    const way = [to[0] - from[0], to[1] - from[1]], size = way[0] ** 2 + way[1] ** 2 || 1;
+    return ((x - drag.x) * way[0] + (y - drag.y) * way[1]) / size * steps * 5;
   };
 
   // --------------------------------------------------------------------------- snapping
@@ -599,7 +659,8 @@ function stagePanel(row) {
     const [x, y] = spot(event);
     scene.setPointerCapture(event.pointerId);
     const more = event.shiftKey || event.metaKey || event.ctrlKey;
-    if (event.button === 1 || event.button === 2) { drag = { what: event.button === 2 && !drawer.flat() ? "orbit" : "slide", x, y }; return; }
+    // The right button looks round in 3D (with Shift it slides) and slides in the flat views; the middle one, and Space with the left, slide.
+    if (event.button === 1 || event.button === 2 || (event.button === 0 && spaced)) { drag = { what: event.button === 2 && !drawer.flat() && !event.shiftKey ? "orbit" : "slide", x, y }; return; }
     if (event.button !== 0) return;
     if (aiming && lamps().length) { drag = { what: "aim", x, y, started: true }; aimFrom(x, y); return; }
     if (measuring) { drag = { what: "measure", x, y, to: [x, y], started: false }; return; }
@@ -609,7 +670,7 @@ function stagePanel(row) {
     if (held) {
       const moving = withHung(picked().filter(movable));
       drag = { ...held, x, y, started: false, moving, item: moving[0], starts: moving.map((item) => item.m), centre: pivot() };
-      if (held.what === "turn") { const point = drawer.meet(x, y, drag.centre, [0, 0, 1]); drag.first = point ? Math.atan2(point[1] - drag.centre[1], point[0] - drag.centre[0]) : 0; }
+      if (held.what === "turn") drag.first = ringAngle(x, y);
       return;
     }
     const index = at(x, y), item = index >= 0 ? shown[index] : null;
@@ -628,6 +689,7 @@ function stagePanel(row) {
       if (walking) { walking.next = steps(x, y, event.altKey); scene.style.cursor = "crosshair"; wake(); return; }
       if (aiming && lamps().length) { scene.style.cursor = "crosshair"; wake(); return; }
       if (measuring) { scene.style.cursor = "crosshair"; wake(); return; }
+      overRing = held && held.what === "turn" ? held.k : -1;
       const index = held ? -1 : at(x, y);
       scene.style.cursor = held ? (held.what === "turn" ? "grab" : held.what === "size" ? "pointer" : "move") : index >= 0 ? "pointer" : "default";
       if (index !== hover) { hover = index; tint(); }
@@ -637,7 +699,7 @@ function stagePanel(row) {
     const dx = x - drag.x, dy = y - drag.y;
     if (drag.what === "slide" || drag.what === "orbit") {
       if (drag.what === "slide") slide(dx, dy);
-      else { drawer.view.yaw -= dx * 0.35; drawer.view.pitch = Math.max(-10, Math.min(89, drawer.view.pitch + dy * 0.35)); wake(); }
+      else lookRound(dx, dy);
       drag.x = x; drag.y = y;
       return;
     }
@@ -679,14 +741,14 @@ function stagePanel(row) {
       drag.told = by.map((part, k) => Math.abs(part) > 1e-6 ? `${"XYZ"[k]} ${part > 0 ? "+" : "−"}${say2(Math.abs(part))}` : null).filter(Boolean).join("   ");
       drawer.touch(); dress();
     } else if (drag.what === "turn") {
-      const point = drawer.meet(x, y, drag.centre, [0, 0, 1]);
-      if (!point) return;
-      let turn = (Math.atan2(point[1] - drag.centre[1], point[0] - drag.centre[0]) - drag.first) * 180 / Math.PI;
+      const now = ringAngle(x, y);
+      if (now === null || drag.first === null) return;
+      let turn = now - drag.first;
       turn = ((turn + 540) % 360) - 180;
       if (!free) turn = round(turn, event.shiftKey ? 45 : 5);
       drag.done = turn;
-      drag.moving.forEach((item, n) => place(item, spun(drag.starts[n], turn, drag.centre, [0, 0, 0])));
-      drag.told = `${turn > 0 ? "+" : ""}${Math.round(turn * 10) / 10}°`;
+      drag.moving.forEach((item, n) => place(item, spun(drag.starts[n], turn, drag.centre, [0, 0, 0], drag.ring.axis)));
+      drag.told = `${"XYZ"[drag.k]} ${turn > 0 ? "+" : ""}${Math.round(turn * 10) / 10}°${drag.moving.length === 1 && drag.moving[0].kind !== "projector" ? `   now ${angles(drag.moving[0].m)[drag.k]}°` : ""}`;
       drawer.touch(); dress();
     } else if (drag.what === "size") {
       const { item, measure, side, way } = drag, scale = drawer.scale();
@@ -765,7 +827,7 @@ function stagePanel(row) {
       }
     } else if (was.what === "move" && !was.started) { if (was.was && chosen.size > 1) choose([was.item.key], false); }
     else if (was.started && was.done) {
-      if (was.what === "turn") { if (was.done) change("/api/stage/move", { moves: [{ items: refs(was.moving), turn: was.done, about: was.centre.slice(0, 2).map(mm) }] }); }
+      if (was.what === "turn") { if (was.done) change("/api/stage/move", { moves: [{ items: refs(was.moving), turn: was.done, about: was.centre.map(mm), axis: was.ring.axis }] }); }
       else if (was.what === "size") sized(was);
       else if (long(was.done) > 1e-6) change("/api/stage/move", { moves: [{ items: refs(was.moving), by: was.done.map(mm) }] });
       waiting = null;
@@ -807,6 +869,15 @@ function stagePanel(row) {
     zoom(x, y, Math.exp((event.ctrlKey ? 6 : 1) * (event.deltaMode ? event.deltaY * 18 : event.deltaY) * 0.0016));
   }, { passive: false });
 
+  let spaced = false;    // Space is held: dragging slides the view
+  const space = (event) => {
+    if (event.key !== " " || (event.type === "keydown" && document.activeElement !== scene)) return;
+    spaced = event.type === "keydown";
+    event.preventDefault();
+    if (!drag) scene.style.cursor = spaced ? "grab" : "default";
+  };
+  scene.addEventListener("keydown", space);
+  document.addEventListener("keyup", space);
   const keys = (event) => {
     if (!panel.isConnected || $("view-show").hidden || document.querySelector("dialog[open]")) return;
     if (/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement && document.activeElement.tagName)) return;
@@ -935,7 +1006,20 @@ function stagePanel(row) {
     if (kept.labels) for (const item of shown) if ((item.kind === "fixture" || item.kind === "focus") && !(chosen.has(item.key) && chosen.size <= 3)) write(item, false);
     // Handles.
     const have = handles();
-    if (have.ring) { pen.strokeStyle = "rgba(242,169,59,0.85)"; pen.lineWidth = 1.5; pen.beginPath(); have.ring.forEach((p, n) => n ? pen.lineTo(...p) : pen.moveTo(...p)); pen.stroke(); }
+    for (const ring of have.rings) {
+      if (drag && drag.what === "turn" && drag.k !== ring.k) continue;
+      const held = (drag && drag.what === "turn") || overRing === ring.k;
+      pen.strokeStyle = RINGS[ring.k]; pen.lineWidth = held ? 3 : 1.75;
+      for (const near of [false, true]) {
+        pen.globalAlpha = near ? 0.95 : 0.22;
+        pen.beginPath();
+        let drawing = false;
+        ring.points.forEach((point, n) => { const on = n > 0 && point.near === near && ring.points[n - 1].near === near; if (on && !drawing) pen.moveTo(...ring.points[n - 1].spot); if (on) pen.lineTo(...point.spot); drawing = on; });
+        pen.stroke();
+      }
+      pen.globalAlpha = 1;
+      if (held && !drag) { const spot = ring.points[9].near ? ring.points[9].spot : ring.points[45].spot; pen.save(); pen.font = "600 12px -apple-system, 'Segoe UI', sans-serif"; pen.textAlign = "center"; pen.lineWidth = 3; pen.strokeStyle = "rgba(12,13,16,0.85)"; pen.fillStyle = RINGS[ring.k]; pen.strokeText(`Rotate ${"XYZ"[ring.k]}`, spot[0], spot[1] - 13); pen.fillText(`Rotate ${"XYZ"[ring.k]}`, spot[0], spot[1] - 13); pen.restore(); }
+    }
     for (const arrow of have.arrows) {
       const [x, y] = arrow.tip, [wx, wy] = arrow.way;
       pen.strokeStyle = pen.fillStyle = arrow.colour; pen.lineWidth = 2;
@@ -985,7 +1069,7 @@ function stagePanel(row) {
       else { const p = drawer.meet(pointer[0], pointer[1], [0, 0, 0], [0, 0, 1]); if (p && Math.hypot(p[0], p[1]) < 300) told = `X ${say2(p[0])}   Y ${say2(p[1])}   on the floor`; }
     }
     where.textContent = told;
-    hint.textContent = !drag ? "" : drag.what === "move" ? "Shift: one direction   Option: no snapping" : drag.what === "turn" ? "Shift: 45° steps   Option: free" : drag.what === "size" || drag.what === "axis" ? "Option: no snapping" : "";
+    hint.textContent = !drag ? "" : drag.what === "move" ? "Shift: one direction   Option: no snapping" : drag.what === "turn" ? "Steps of 5°   Shift: 45°   Option: free" : drag.what === "size" || drag.what === "axis" ? "Option: no snapping" : "";
     if (!onMac()) hint.textContent = hint.textContent.replace("Option", "Alt");
   };
 
@@ -1009,6 +1093,7 @@ function stagePanel(row) {
     const flip = (key, value) => { kept[key] = value; dress(); drawBar(); wake(); };
     const lock = (key) => { kept.locked[key] = !kept.locked[key]; drawBar(); };
     const mode = drawer ? drawer.view.mode : "plan";
+    rounder.hidden = mode !== "orbit";
     const ticked = (on, label) => `${on ? "✓ " : "   "}${label}`;
     put(bar,
       el("div", { class: "seg", role: "group", "aria-label": "View" }, [["plan", "Plan", 1], ["front", "Front", 2], ["side", "Side", 3], ["orbit", "3D", 4]].map(([key, label, number]) =>
@@ -1042,8 +1127,8 @@ function stagePanel(row) {
   const helpDialog = () => dialog("Mouse and Keys", (close) => {
     const command = onMac() ? "⌘" : "Ctrl+", option = onMac() ? "Option" : "Alt", rows = [
       ["Click", "Select. Shift or " + (onMac() ? "Command" : "Control") + " adds and takes away"], ["Double-click", "Select everything of its kind that touches it: an LED wall, a run of truss"], ["Drag over empty floor", "Select what is inside. With Shift, also from on top of something"],
-      ["Drag", "Move. Shift keeps to one direction, " + option + " switches snapping off"], ["Arrows on a selection", "Move along one axis of the stage: the one way to change height in 3D"], ["Ring", "Rotate, in steps of 5°; Shift 45°, " + option + " freely"], ["Squares", "Size: truss, decks, drapes, LED walls (by whole panels) and scenery from the MVR"],
-      ["Scroll", "Zoom"], ["Right-drag", "Slide the view; in 3D, look round (the middle button slides)"], ["1  2  3  4", "Plan, front, side, 3D"], ["F", "Frame what is selected, or everything"], ["A", "While a look is built: aim the selected fixtures by clicking or dragging on the stage"], ["M", "Measure: drag from one thing to another; Shift for straight along or up"], ["Arrow keys", "Move by one snap step; Shift by a metre"], [command + "D", "Duplicate"], ["Delete", "Remove"], [command + "Z", "Undo; with Shift, redo"], [command + "A", "Select everything that is not locked"], ["Esc", "Select nothing"]];
+      ["Drag", "Move. Shift keeps to one direction, " + option + " switches snapping off"], ["Arrows on a selection", "Move along one axis of the stage: the one way to change height in 3D"], ["Rings", "Rotate about X (red), Y (green) or Z (blue), in steps of 5°; Shift 45°, " + option + " freely. The flat views have the one they see round"], ["Squares", "Size: truss, decks, drapes, LED walls (by whole panels) and scenery from the MVR"],
+      ["Scroll", "Zoom"], ["Right-drag", "In 3D, look round; in the flat views, slide"], ["Space and drag", "Slide the view; so do the middle button and, in 3D, Shift with right-drag"], ["Buttons on the stage", "Look round and slide, by dragging them, and zoom: for a trackpad"], ["1  2  3  4", "Plan, front, side, 3D"], ["F", "Frame what is selected, or everything"], ["A", "While a look is built: aim the selected fixtures by clicking or dragging on the stage"], ["M", "Measure: drag from one thing to another; Shift for straight along or up"], ["Arrow keys", "Move by one snap step; Shift by a metre"], [command + "D", "Duplicate"], ["Delete", "Remove"], [command + "Z", "Undo; with Shift, redo"], [command + "A", "Select everything that is not locked"], ["Esc", "Select nothing"]];
     return [[el("table", {}, el("tbody", {}, rows.map(([key, what]) => el("tr", {}, el("td", {}, el("b", {}, key)), el("td", {}, what))))),
       el("p", { class: "help" }, "Moving truss takes the fixtures hanging on it along, unless that is switched off under View Options. An open show follows every change within half a second.")], [el("button", { class: "primary", onclick: close }, "Close")]];
   }, { wide: true });
@@ -1095,7 +1180,7 @@ function stagePanel(row) {
       choose(made, false);
     }, told));
     return [[labelled("Type", profile), lengths, el("div", { class: "grid2" }, labelled(`Length (${U()})`, length), labelled(`Height, Underside (${U()})`, height)), el("div", { class: "grid2" }, labelled("Quantity", count), between), labelled("Name", named),
-      el("p", { class: "help" }, "Afterwards draw it out by its ends, rotate it by the ring, and hang fixtures on it: select them and choose it under Hang On."), told], [el("button", { onclick: close }, "Cancel"), go]];
+      el("p", { class: "help" }, "Afterwards draw it out by its ends, rotate it by the rings, and hang fixtures on it: select them and choose it under Hang On."), told], [el("button", { onclick: close }, "Cancel"), go]];
   });
   const addItems = () => {
     const kinds = data.kinds.filter((entry) => entry.kind !== "model"), label = (kind) => capital((kinds.find((entry) => entry.kind === kind) || { label: kind }).label);
@@ -1151,7 +1236,7 @@ function stagePanel(row) {
       for (let n = out.length - 1; n >= 0; n -= 1) {
         const other = out[n], unit = times(sub(now.to, now.from), 1 / now.length);
         const ends = [other.from, other.to].map((p) => { const away = sub(p, now.from), t = dot(away, unit); return { p, t, off: long(sub(away, times(unit, t))) }; });
-        if (Math.abs(now.foot - other.foot) > 0.05 || ends.some((end) => end.off > 0.06)) continue;
+        if (now.raked || other.raked || Math.abs(now.foot - other.foot) > 0.05 || ends.some((end) => end.off > 0.06)) continue;
         const [low, high] = [Math.min(ends[0].t, ends[1].t), Math.max(ends[0].t, ends[1].t)];
         if (low > now.length + 0.08 || high < -0.08) continue;
         const from = Math.min(0, low), to = Math.max(now.length, high);
@@ -1173,14 +1258,14 @@ function stagePanel(row) {
     const middle = times(add(low, high), 0.5), from = middle.slice(), to = middle.slice();
     from[axis] = low[axis]; to[axis] = high[axis];
     const a = through(item.m, from), b = through(item.m, to), way = sub(b, a);
-    return { items: [item], from: a, to: b, foot: boxOf(item)[0][2], length: long(way), turn: 0, level: Math.abs(way[2]) < 0.2 * long(way) && sizes[2] < sizes[axis] };
+    return { items: [item], from: a, to: b, foot: boxOf(item)[0][2], length: long(way), turn: 0, raked: Math.abs(way[2]) > 0.01 * long(way), under: sizes[2] / 2 / Math.max(0.2, Math.hypot(way[0], way[1]) / (long(way) || 1)), level: Math.abs(way[2]) < 0.94 * long(way) && sizes[2] < sizes[axis] };
   }).filter((run) => run.length > 0.3 && run.level);
   const hangOn = (uuids, run) => {
     const count = uuids.length, spacing = run.length / count, unit = times(sub(run.to, run.from), 1 / run.length), first = add(run.from, times(unit, spacing / 2));
     // Those that stood on the floor, upside down to the rig, hang the right way up.
     const stood = uuids.filter((id) => { const item = byKey.get(`fixture|${id}`); return item && item.m[10] < 0; });
     if (stood.length) change("/api/show/set", { uuids: stood, changes: { rx: 0, ry: 0 } });
-    return change("/api/show/set", { uuids, changes: { x: mm(first[0]), y: mm(first[1]), z: mm(run.foot), stepx: mm(unit[0] * spacing), stepy: mm(unit[1] * spacing), rz: Math.round(run.turn * 100) / 100 } });
+    return change("/api/show/set", { uuids, changes: { x: mm(first[0]), y: mm(first[1]), z: mm(run.raked ? first[2] - run.under : run.foot), stepx: mm(unit[0] * spacing), stepy: mm(unit[1] * spacing), ...(run.raked ? { stepz: mm(unit[2] * spacing) } : {}), rz: Math.round(run.turn * 100) / 100 } });
   };
   const rowOf = (uuids, spacing, z) => { const [x, y] = here(); return change("/api/show/set", { uuids, changes: { x: x - mm(spacing) * (uuids.length - 1) / 2, y, z: mm(z), stepx: mm(spacing) } }); };
   const runPicker = (first) => { const all = runs(); return [all, el("select", { "aria-label": "Position", class: "wide" }, first ? el("option", { value: "" }, first) : null, all.map((run, n) => el("option", { value: String(n), selected: run.items.some((item) => chosen.has(item.key)) }, `${nameOf(run.items[0])} (${say2(run.length)}, ${say2(run.foot)} high)`)))]; };
@@ -1241,8 +1326,8 @@ function stagePanel(row) {
     if (loose.size) return drawLoose();
     if (!some.length) {
       put(inspector, el("div", { class: "card-body" }, el("div", { class: "placeholder" }, icon("pointer"), el("b", {}, "Nothing selected"),
-        el("p", { class: "help" }, "Click something on the stage or in the list; drag over several to select them. Drag to move, use the ring to rotate and the squares to size."),
-        el("p", { class: "help" }, "Scroll to zoom, right-drag to slide (in 3D: to look round), F to frame."))));
+        el("p", { class: "help" }, "Click something on the stage or in the list; drag over several to select them. Drag to move, use the rings to rotate and the squares to size."),
+        el("p", { class: "help" }, "Scroll to zoom. In 3D, right-drag to look round; hold Space and drag to slide. The buttons on the stage do the same. F frames everything."))));
       return;
     }
     const one = some.length === 1 ? some[0] : null;
@@ -1336,8 +1421,9 @@ function stagePanel(row) {
         const send = setter("/api/piece/set"), sizes = measuresOf(one.what);
         body.push(text("Name", one.name, (value) => send({ name: value })),
           sizes.length ? [el("h4", {}, `Size (${U()})`), el("div", { class: "grid3" }, sizes.map(([key, label]) => length(label, one.piece[key] / 1000, (value) => send({ [key]: mm(value) }), label, 0.001, 100)))] : null,
-          position((axis, value) => send({ [axis]: value })), el("div", { class: "grid3" }, number("Rotation (°)", degrees(one.piece.turn), (value) => send({ turn: value }), "Rotation", -360, 360),
-            one.what === "mirror" ? number("Tilt (°)", degrees(one.piece.tilt), (value) => send({ tilt: value }), "Tilt", -90, 90) : one.what === "ball" ? number("Speed (rpm)", degrees(one.piece.spin), (value) => send({ spin: value }), "Speed", -60, 60) : null));
+          position((axis, value) => send({ [axis]: value })), el("h4", {}, "Rotation (°)"), three(["X", "Y", "Z"], (label, k) => number(label, degrees(one.piece[["rx", "ry", "turn"][k]] || 0), (value) => send({ [["rx", "ry", "turn"][k]]: value }), `Rotation ${label}`, -360, 360)),
+          one.piece.rx || one.piece.ry ? el("p", { class: "help" }, el("button", { class: "link", onclick: () => send({ rx: 0, ry: 0 }) }, "Stand it upright")) : null,
+          el("div", { class: "grid3" }, one.what === "mirror" ? number("Tilt (°)", degrees(one.piece.tilt), (value) => send({ tilt: value }), "Tilt", -90, 90) : one.what === "ball" ? number("Speed (rpm)", degrees(one.piece.spin), (value) => send({ spin: value }), "Speed", -60, 60) : null));
         const choice = (label, key, options) => { const box = el("select", { "aria-label": label }, options.map(([value, words]) => el("option", { selected: (one.piece[key] ?? options[0][0]) === value }, words))); box.addEventListener("change", () => send({ [key]: options[box.selectedIndex][0] })); return labelled(label, box); };
         const tone = (value) => value ? `Clothed, Skin Tone ${value}` : "Plain Figure";
         if (one.what === "person") body.push(el("div", { class: "grid2" }, one.piece.skin ? choice("Pose", "pose", data.poses.map((each) => [each.pose, each.label])) : null, choice("Figure", "skin", [0, 1, 2, 3, 4, 5, 6].map((value) => [value, tone(value)]))));
@@ -1393,10 +1479,11 @@ function stagePanel(row) {
       for (const item of some) counts[item.kind] = (counts[item.kind] || 0) + 1;
       body.push(el("div", { class: "sub" }, Object.entries(counts).map(([kind, count]) => plural(count, TITLES[kind].toLowerCase(), kind === "object" ? "pieces of MVR scenery" : undefined).replace(/mvr/g, "MVR")).join(", ")));
       const by = ["X", "Y", "Z"].map((axis) => small(`Move by ${axis}`, "", { placeholder: "0" })), turned = small("Rotate by, degrees", "", { placeholder: "0" });
+      const about = el("select", { "aria-label": "Rotate about" }, [["Z", "Z, Vertical"], ["X", "X, Across"], ["Y", "Y, Upstage"]].map(([value, label]) => el("option", { value }, label)));
       const apply = el("button", {}, "Apply");
-      apply.addEventListener("click", () => { try { const m = by.map((box, k) => box.value.trim() ? readLength(box, `Move ${"XYZ"[k]}`, -500, 500) : 0), turn = turned.value.trim() ? read(turned, "Rotation", -360, 360) : 0; if (m.some(Boolean) || turn) shift(some, m, turn, pivot().slice(0, 2)); } catch (error) { say(error.message, "error"); } });
+      apply.addEventListener("click", () => { try { const m = by.map((box, k) => box.value.trim() ? readLength(box, `Move ${"XYZ"[k]}`, -500, 500) : 0), turn = turned.value.trim() ? read(turned, "Rotation", -360, 360) : 0; if (m.some(Boolean) || turn) shift(some, m, turn, pivot(), { X: [1, 0, 0], Y: [0, 1, 0], Z: UPWARD }[about.value]); } catch (error) { say(error.message, "error"); } });
       for (const box of [...by, turned]) box.addEventListener("keydown", (event) => { if (event.key === "Enter") apply.click(); });
-      body.push(el("h4", {}, "Move and Rotate By"), el("div", { class: "grid4" }, by.map((box, k) => labelled(`${"XYZ"[k]} (${U()})`, box)), labelled("Rotate (°)", turned)), el("div", {}, apply));
+      body.push(el("h4", {}, "Move and Rotate By"), el("div", { class: "grid4" }, by.map((box, k) => labelled(`${"XYZ"[k]} (${U()})`, box)), labelled("Rotate (°)", turned)), el("div", { class: "fields tight" }, labelled("Rotate about", about), apply));
       const fixtures = some.filter((item) => item.kind === "fixture");
       if (fixtures.length === some.length) {
         const [all, on] = runPicker("Choose a truss or pipe…");
@@ -1478,7 +1565,7 @@ function stagePanel(row) {
   panel.classList.toggle("full", kept.wide);
   const watcher = new ResizeObserver(() => { if (!framed && items.length) frameAll(); wake(); });
   watcher.observe(area);
-  Object.assign(stageKept, { name, panel, refresh, look: (mode) => { if (drawer) look(mode); }, dispose: () => { disposed = true; watcher.disconnect(); document.removeEventListener("keydown", keys); if (drawer) drawer.dispose(); stageKept.name = stageKept.panel = null; } });
+  Object.assign(stageKept, { name, panel, refresh, look: (mode) => { if (drawer) look(mode); }, dispose: () => { disposed = true; watcher.disconnect(); document.removeEventListener("keydown", keys); document.removeEventListener("keyup", space); if (drawer) drawer.dispose(); stageKept.name = stageKept.panel = null; } });
   put(inspector, el("div", { class: "card-body" }, el("p", { class: "muted" }, "Loading stage…")));
   gather(refresh());
   return panel;

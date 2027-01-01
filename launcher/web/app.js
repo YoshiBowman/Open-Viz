@@ -45,6 +45,9 @@ const ICONS = {
   undo: [["path", { d: "M9 14 4 9l5-5" }], ["path", { d: "M4 9h10.5a5.5 5.5 0 0 1 0 11H11" }]],
   redo: [["path", { d: "M15 14l5-5-5-5" }], ["path", { d: "M20 9H9.5a5.5 5.5 0 0 0 0 11H13" }]],
   plus: [["path", { d: "M12 5v14M5 12h14" }]],
+  minus: [["path", { d: "M5 12h14" }]],
+  orbit: [["path", { d: "M20 12.5a8 8 0 1 1-2.5-6.3" }], ["path", { d: "M20.5 3.5v4.7h-4.7" }]],
+  slide: [["path", { d: "M12 3v18M3 12h18" }], ["path", { d: "M9.5 5.5 12 3l2.5 2.5M9.5 18.5 12 21l2.5-2.5M5.5 9.5 3 12l2.5 2.5M18.5 9.5 21 12l-2.5 2.5" }]],
   download: [["path", { d: "M12 4v11M7 10l5 5 5-5M5 20h14" }]],
   upload: [["path", { d: "M12 16V5M7 10l5-5 5 5M5 20h14" }]],
   folder: [["path", { d: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" }]],
@@ -294,7 +297,7 @@ let pendingDownload = null;     // a revision to fetch once logged in
 const newShow = () => dialog("New Show", (close) => {
   const named = el("input", { type: "text", class: "wide", "aria-label": "Show name", placeholder: "New Show", autocomplete: "off", autofocus: true }), told = el("div");
   const make = el("button", { class: "primary" }, "Create Show");
-  make.addEventListener("click", busy(make, async () => { const made = await api("/api/shows/new", { json: { name: named.value } }); close(); go("show", { show: made.name, tab: "stage" }); }, told));
+  make.addEventListener("click", busy(make, async () => { const made = await api("/api/shows/new", { json: { name: named.value } }); close(); editStage(made.name); }, told));
   named.addEventListener("keydown", (event) => { if (event.key === "Enter") make.click(); });
   return [[el("label", { class: "field" }, el("span", {}, "Name"), named),
     el("p", { class: "help" }, "Starts empty. Add truss, decks, screens and fixtures from your Fixture Library on its Stage; Export MVR hands the rig to a console or to Vectorworks."), told], [el("button", { onclick: close }, "Cancel"), make]];
@@ -2118,7 +2121,7 @@ function piecesPanel(name) {
       const named = el("input", { type: "text", class: "mid", value: piece.name, "aria-label": "Name", autocomplete: "off" });
       named.addEventListener("change", () => send({ name: named.value.trim() }, named));
       const number = (key, label, unit) => {
-        const box = el("input", { type: "text", class: "narrow", value: degrees(piece[key]), "aria-label": `${piece.name}: ${label.toLowerCase()}, ${unit}`, autocomplete: "off" });
+        const box = el("input", { type: "text", class: "narrow", value: degrees(piece[key] || 0), "aria-label": `${piece.name}: ${label.toLowerCase()}, ${unit}`, autocomplete: "off" });
         box.addEventListener("change", () => {
           const value = Number(box.value.trim().replace(",", "."));
           if (!box.value.trim() || !Number.isFinite(value)) { said.replaceChildren(notice(`${label} is a number of ${unit}.`, "error")); return; }
@@ -2126,7 +2129,7 @@ function piecesPanel(name) {
         });
         return box;
       };
-      const turn = number("turn", "Rotation", "degrees");
+      const turns = [["rx", "X"], ["ry", "Y"], ["turn", "Z"]].map(([key, axis]) => field(`Rotation ${axis} (°)`, number(key, `Rotation ${axis}`, "degrees")));
       // A mirror leans back; a mirror ball turns.
       const moves = piece.kind === "mirror" ? field("Tilt (°)", number("tilt", "Tilt", "degrees")) : piece.kind === "ball" ? field("Speed (rpm)", number("spin", "Speed", "turns a minute")) : null;
       const colour = el("input", { type: "color", value: toHex(piece.colour), "aria-label": `${piece.name}: colour` });
@@ -2174,7 +2177,7 @@ function piecesPanel(name) {
           el("button", { class: "small", title: "Adds a copy beside it", onclick: () => act("/api/piece/remove", { id: piece.id, copy: true }) }, "Duplicate"),
           el("button", { class: "small subtle danger", onclick: () => act("/api/piece/remove", { id: piece.id }) }, icon("trash"), "Remove")),
         el("div", { class: "fields" }, field("Name", named), model, (MEASURES[piece.kind] || [["width", "Width"], ["depth", "Depth"], ["height", "Height"]]).map(([key, label]) => length(key, inUnits(`${label} (m)`))),
-          length("x", inUnits("X (m)")), length("y", inUnits("Y (m)")), length("z", inUnits("Z (m)")), field("Rotation (°)", turn), moves,
+          length("x", inUnits("X (m)")), length("y", inUnits("Y (m)")), length("z", inUnits("Z (m)")), turns, moves,
           piece.kind === "person" && piece.skin ? choose("pose", answer.poses.map((one) => [one.pose, one.label]), "Pose") : null,
           piece.kind === "person" ? figure : null,
           piece.kind === "model" ? null : field(piece.kind === "person" && piece.skin ? "Top" : "Colour", colour), piece.kind === "person" && piece.skin ? field("Trousers", trousers) : null, piece.kind === "model" || piece.kind === "mirror" || piece.kind === "ball" ? null : choose("finish", FINISHES, "Finish"),
@@ -5600,6 +5603,37 @@ function renderVisualizer() {
 
 let setupTimer = 0;
 
+// The Unreal Engines there are to choose from, on the System page; drawn again by themselves when a build begins or ends.
+function engineSettings() {
+  const building = state.run && state.run.building && state.run.building.running ? state.run.building : null;
+  return (state.engines || []).map((engine) => {
+    const now = building && building.engine === engine.version;
+    return setting(`Unreal Engine ${engine.version}`, el("span", {},
+      el("span", {}, engine.default ? "The default: opens every show that has no other version chosen beside Watch Live." : "Opens the shows it is chosen for, beside Watch Live."),
+      el("span", {}, now ? "Being built now" : engineState(engine), " · ", el("code", {}, engine.folder))),
+      [now ? el("span", { class: "badge info" }, "Building…") : engine.ready ? null : el("button", { disabled: !!building, title: building ? "Another build is under way" : "", onclick: async (event) => {
+        event.currentTarget.disabled = true;
+        try { renderRun(Object.assign({}, state.run, { building: await api("/api/build", { json: { engine: engine.version } }) })); pageNotice().replaceChildren(); pollRun(); }
+        catch (error) { pageNotice().replaceChildren(notice(error.message, "error")); }
+        drawEngines();
+      } }, "Build Now"),
+      engine.default ? el("span", { class: "badge good" }, icon("check"), "Default") : el("button", { onclick: async () => {
+        try { await api("/api/engines/default", { json: { version: engine.version } }); state = await api("/api/state"); renderSystem(); }
+        catch (error) { pageNotice().replaceChildren(notice(error.message, "error")); }
+      } }, "Make Default")]);
+  });
+}
+const drawEngines = () => { if ($("engines")) put($("engines"), engineSettings()); };
+
+// A build has ended: which engines are ready is asked afresh, and said wherever it shows.
+async function buildEnded(build) {
+  try { const fresh = await api("/api/state"); state = Object.assign(fresh, { run: state.run }); } catch (error) { return; }
+  drawEngines();
+  if (route.view !== "system") return;
+  loadSetup(true);
+  if (build && build.ok && !build.then) pageNotice().replaceChildren(notice(`The visualizer is built${build.engine ? ` for Unreal Engine ${build.engine}` : ""} and ready to use.`, "ok"));
+}
+
 function renderSystem() {
   const s = state.settings, s_engines = state.engines || [];
   put($("system"),
@@ -5618,17 +5652,7 @@ function renderSystem() {
         } }, [["auto", "As This Computer's Region"], ["metric", "Metres"], ["imperial", "Feet and Inches"]].map(([value, label]) => el("option", { value, selected: value === s.units }, label))))),
     el("h2", {}, "Engine and Files"),
     el("div", { class: "group" },
-      (s_engines.length > 1 ? s_engines : []).map((engine) => setting(`Unreal Engine ${engine.version}`, el("span", {},
-        el("span", {}, engine.default ? "The default: opens every show that has no other version chosen beside Watch Live." : "Opens the shows it is chosen for, beside Watch Live."),
-        el("span", {}, engineState(engine), " · ", el("code", {}, engine.folder))),
-        [engine.ready ? null : el("button", { onclick: async () => {
-          try { await api("/api/build", { json: { engine: engine.version } }); pollRun(); pageNotice().replaceChildren(notice(`The visualizer is being built for Unreal Engine ${engine.version}. Progress is shown at the foot of the window.`, "ok")); }
-          catch (error) { pageNotice().replaceChildren(notice(error.message, "error")); }
-        } }, "Build Now"),
-        engine.default ? el("span", { class: "badge good" }, icon("check"), "Default") : el("button", { onclick: async () => {
-          try { await api("/api/engines/default", { json: { version: engine.version } }); state = await api("/api/state"); renderSystem(); }
-          catch (error) { pageNotice().replaceChildren(notice(error.message, "error")); }
-        } }, "Make Default")])),
+      s_engines.length > 1 ? el("div", { id: "engines" }, engineSettings()) : null,
       setting("Unreal Engine Folder", s_engines.length > 1 ? "The default engine's folder. Openviz finds the ones the Epic Games Launcher has installed by itself." : "Where Unreal Engine is installed. Openviz finds it by itself wherever the Epic Games Launcher has put it.",
         el("input", { type: "text", value: s.engine, spellcheck: "false", "aria-label": "Unreal Engine folder",
                       onchange: (event) => save({ engine: event.target.value }, renderSystem) })),
@@ -5749,7 +5773,7 @@ function renderSetup(answer) {
         onclick: async (event) => {
           const button = event.currentTarget;
           button.disabled = true;
-          try { renderSetup(await api("/api/setup/act", { json: { key: item.key } })); clearTimeout(setupTimer); setupTimer = setTimeout(loadSetup, 2000); }
+          try { renderSetup(await api("/api/setup/act", { json: { key: item.key } })); clearTimeout(setupTimer); setupTimer = setTimeout(loadSetup, 2000); if (item.key === "visualizer") await refreshRun(), drawEngines(); }
           catch (error) { pageNotice().replaceChildren(notice(error.message, "error")); button.disabled = false; }
         } }, item.action.label);
     } else control = el("span", { class: "badge warn" }, "Missing");
@@ -5830,9 +5854,10 @@ function renderRun(run) {
     const b = run.building;
     bar.hidden = false;
     bar.className = b.running ? "running" : "trouble";
-    const title = b.running ? `Building the visualizer${b.then ? ` before opening ${bare(b.then)}` : ""}` : "The visualizer could not be built";
+    const title = b.running ? `Building the visualizer${b.engine && (state.engines || []).length > 1 ? ` for Unreal Engine ${b.engine}` : ""}${b.then ? ` before opening ${bare(b.then)}` : ""}` : "The visualizer could not be built";
     const lines = b.running
-      ? [el("div", {}, `${(b.reason || "").endsWith(".") ? b.reason : `Its code changed since the last build (${b.reason || "an update"}).`} This takes a few minutes; it opens automatically when done.`),
+      ? [el("div", {}, [b.reason === "asked" ? "" : (b.reason || "").endsWith(".") ? b.reason : `Its code changed since the last build (${b.reason || "an update"}).`,
+           b.then ? "This takes a few minutes; it opens automatically when done." : "This takes a few minutes."].filter(Boolean).join(" ")),
          b.step ? el("div", { class: "faint" }, b.step) : null]
       : [el("div", { class: "note" }, b.error)];
     put(bar, el("span", { class: "dot" }), el("div", { class: "body" }, el("div", { class: "title" }, title), el("div", { class: "lines" }, lines)),
@@ -5940,7 +5965,10 @@ function pollRun() {
   clearTimeout(runTimer);
   runTimer = setTimeout(async () => {
     const busyNow = () => state.run && (state.run.running || (state.run.building && state.run.building.running)), was = busyNow();
+    const built = state.run && state.run.building && state.run.building.running;
     try { renderRun(await api("/api/run")); } catch (error) { return; }
+    if (built && !(state.run.building && state.run.building.running)) await buildEnded(state.run.building);
+    else if (!built && state.run.building && state.run.building.running) drawEngines();
     if (busyNow() || (state.run.output && state.run.output.on)) pollRun();
     if (was && !busyNow()) loadShows();    // Unreal has closed: show what it changed
   }, document.hidden ? 5000 : 1500);    // behind other windows there is nobody to show it to: less often

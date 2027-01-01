@@ -210,6 +210,8 @@ private:
 		bool bHeight = false;        // its height too; otherwise it keeps its own
 		double Z = 0.0;              // its own height and turn, in the rig file's terms
 		double Turn = 0.0;
+		double RotationX = 0.0;
+		double RotationY = 0.0;
 		FString Name;
 		bool bSaid = false;          // logged once that it follows
 	};
@@ -226,6 +228,8 @@ private:
 		double Z = 0.0;
 		double Turn = 0.0;
 		double Facing = 0.0;         // the turn they have now
+		double RotationX = 0.0;      // a thing that moves tipped over stays so
+		double RotationY = 0.0;
 		double Height = 175.0;       // centimetres
 		bool bPerson = false;        // turns the way it walks; anything else is moved as it stands
 		bool bTracked = false;       // a tracking system moves it instead

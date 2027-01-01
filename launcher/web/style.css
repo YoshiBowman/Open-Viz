@@ -617,6 +617,8 @@ footer .lines .note { color: var(--warn); }
 .stage-area:has(.stage-scene:focus-visible) { border-color: var(--border-strong); }
 .stage-where, .stage-hint { position: absolute; top: 9px; font-size: 12px; color: var(--text-2); pointer-events: none; font-variant-numeric: tabular-nums; white-space: pre; }
 .stage-where { left: 44px; } .stage-hint { right: 12px; }
+.stage-nav { position: absolute; right: 12px; bottom: 28px; display: flex; flex-direction: column; gap: 6px; }
+.stage-nav button { background: rgba(28, 31, 37, 0.88); touch-action: none; }
 .stage-said { position: absolute; left: 12px; right: 12px; bottom: 26px; display: flex; justify-content: center; pointer-events: none; }
 .stage-said .notice { margin: 0; pointer-events: auto; box-shadow: var(--shadow); background-color: var(--surface-2); max-width: 720px; }
 .stage-said .notice .text { display: flex; align-items: center; gap: 10px; }

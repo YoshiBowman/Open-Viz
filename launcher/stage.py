@@ -36,10 +36,39 @@ def turned(vector, degrees):
     return [c * vector[0] - s * vector[1], s * vector[0] + c * vector[1], vector[2]]
 
 
+def spun(vector, axis, degrees):
+    """A direction turned about `axis` (one long), right-handed: about the vertical, anticlockwise seen from above."""
+    c, s = math.cos(math.radians(degrees)), math.sin(math.radians(degrees))
+    along = sum(a * v for a, v in zip(axis, vector)) * (1.0 - c)
+    cross = (axis[1] * vector[2] - axis[2] * vector[1], axis[2] * vector[0] - axis[0] * vector[2], axis[0] * vector[1] - axis[1] * vector[0])
+    return [c * v + s * x + along * a for v, x, a in zip(vector, cross, axis)]
+
+
 def moved(point, move):
-    """A place after a move: turned about the vertical through `about`, then shifted by `by`."""
-    away = turned([point[0] - move["about"][0], point[1] - move["about"][1], point[2]], move["turn"])
-    return [round(move["about"][0] + away[0] + move["by"][0], 3), round(move["about"][1] + away[1] + move["by"][1], 3), round(away[2] + move["by"][2], 3)]
+    """A place after a move: turned about the line along `axis` through `about`, then shifted by `by`."""
+    away = spun([part - middle for part, middle in zip(point, move["about"])], move["axis"], move["turn"])
+    return [round(middle + part + by, 3) for middle, part, by in zip(move["about"], away, move["by"])]
+
+
+def axes_of(rx, ry, rz):
+    """The three directions of something rotated by three angles: about the stage's X, then its Y, then the vertical.
+    The same three the core has (turn_angles and set_turn_angles in vizcore/types.h)."""
+    (sx, cx), (sy, cy), (sz, cz) = ((math.sin(math.radians(angle)), math.cos(math.radians(angle))) for angle in (rx, ry, rz))
+    return [[cz * cy, sz * cy, -sy], [cz * sy * sx - sz * cx, sz * sy * sx + cz * cx, cy * sx], [cz * sy * cx + sz * sx, sz * sy * cx - cz * sx, cy * cx]]
+
+
+def angles_of(axes):
+    """The other way: three angles from -180 to 180 that give these directions, the smaller of the two there are."""
+    u, v, w = axes
+    ry = math.asin(max(-1.0, min(1.0, -u[2])))
+    if abs(u[2]) > 0.9999999:    # straight up or down: X and Z are then about one line, and it is all said by Z
+        rx, rz = 0.0, math.atan2(-v[0], v[1])
+    else:
+        rx, rz = math.atan2(v[2], w[2]), math.atan2(u[1], u[0])
+    first = [math.degrees(rx), math.degrees(ry), math.degrees(rz)]
+    other = [within(first[0] + 180.0), within(180.0 - first[1]), within(first[2] + 180.0)]
+    best = min((first, other), key=lambda angles: round(sum(abs(angle) for angle in angles), 6))
+    return [within(angle) + 0.0 for angle in best]
 
 
 def upright(x, y, z, turn):
@@ -49,8 +78,18 @@ def upright(x, y, z, turn):
 
 
 def within(degrees):
-    """The same direction as an angle from -180 to 180."""
-    return round((degrees + 180.0) % 360.0 - 180.0, 3)
+    """The same direction as an angle from above -180 to 180."""
+    angle = round((degrees + 180.0) % 360.0 - 180.0, 3)
+    return 180.0 if angle == -180.0 else angle
+
+
+def tip(row, axes):
+    """Gives a set piece these directions: `turn`, and `rx` and `ry` where it does not stand upright."""
+    rx, ry, row["turn"] = angles_of(axes)
+    for key, angle in (("rx", rx), ("ry", ry)):
+        row.pop(key, None)
+        if angle:
+            row[key] = angle
 
 
 class Stage:
@@ -176,8 +215,9 @@ class Stage:
 
     def stage_move(self, name, moves):
         """Moves things of every kind. `moves` is a list of {"items": [{"kind", "id"}], "by": [dx, dy, dz],
-        "turn": degrees, "about": [x, y]}: everything in one is turned about the vertical through `about`,
-        then shifted. A screen that stands in for fixtures takes them along, and they it."""
+        "turn": degrees, "about": [x, y] or [x, y, z], "axis": [x, y, z]}: everything in one is turned about the line
+        along `axis` (the vertical unless given) through `about`, then shifted. A screen that stands in for fixtures takes
+        them along, and they it."""
         path = self._show_path(name)
         if not isinstance(moves, list) or not moves or len(moves) > MOST:
             raise Problem("Specify what to move and where.")
@@ -185,11 +225,15 @@ class Stage:
         for move in moves:
             if not isinstance(move, dict):
                 raise Problem("Specify what to move and where.")
-            by, turn, about = move.get("by", [0, 0, 0]), move.get("turn", 0), move.get("about", [0, 0])
-            values = [*by, turn, *about] if isinstance(by, list) and isinstance(about, list) and len(by) == 3 and len(about) == 2 else [None]
+            by, turn, about, axis = move.get("by", [0, 0, 0]), move.get("turn", 0), move.get("about", [0, 0]), move.get("axis", [0, 0, 1])
+            values = [*by, turn, *about, *axis] if all(isinstance(part, list) for part in (by, about, axis)) and len(by) == len(axis) == 3 and len(about) in (2, 3) else [None]
             if any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or abs(value) > 1_000_000 for value in values):
                 raise Problem("Things on stage move within a kilometre.")
-            checked.append({"items": self._stage_items(move.get("items")), "by": [float(value) for value in by], "turn": float(turn) % 360.0, "about": [float(value) for value in about]})
+            long = math.sqrt(sum(part * part for part in axis))
+            if long < 1e-6:
+                raise Problem("A rotation needs an axis.")
+            checked.append({"items": self._stage_items(move.get("items")), "by": [float(value) for value in by], "turn": float(turn) % 360.0,
+                            "about": [float(value) for value in (*about, 0.0)][:3], "axis": [part / long for part in axis]})
         with self._lock:
             screens = self._screen_settings(path)
             pieces, projectors, points = self._piece_list(path), self._projector_list(path), self._focus_list(path)
@@ -207,7 +251,7 @@ class Stage:
                     elif all(uuid.casefold() in fixtures for uuid in row["replaces"]):
                         named.add(("screen", row["id"]))
                 def line(kind, ident):
-                    return "\t".join([kind, ident, *(f"{value:.6f}" for value in (*move["by"], move["turn"], *move["about"]))])
+                    return "\t".join([kind, ident, *(f"{value:.6f}" for value in (*move["by"], move["turn"], *move["about"])), *(f"{value:.9f}" for value in move["axis"])])
                 lines += [line("fixture", ident) for ident in fixtures.values()]
                 for kind, ident in sorted(named - {("fixture", ident) for ident in fixtures.values()}):
                     if kind == "object" or (kind == "screen" and ident not in mine):
@@ -223,8 +267,10 @@ class Stage:
                         row["x"], row["y"], row["z"] = moved([row["x"], row["y"], row["z"]], move)
                         if kind == "piece" and row.get("walk"):    # the path goes with whoever walks it
                             row["walk"]["points"] = [[round(part, 1) for part in moved([*point, 0.0], move)[:2]] for point in row["walk"]["points"]]
-                        if kind != "focus" and move["turn"]:
-                            row["turn"] = within(row["turn"] + move["turn"])
+                        if kind == "piece" and move["turn"]:
+                            tip(row, [spun(axis, move["axis"], move["turn"]) for axis in axes_of(row.get("rx", 0.0), row.get("ry", 0.0), row["turn"])])
+                        elif kind == "projector" and move["turn"]:
+                            self._turn_projector(row, move)
                         wrote.add(kind)
             # The core's part first: it can refuse, and then nothing has moved.
             if lines:
@@ -240,13 +286,36 @@ class Stage:
         return self.stage(name)
 
     @staticmethod
+    def _turn_projector(row, move):
+        """A projector's turn, tilt and roll after a move: where it throws, and which way is up in its picture."""
+        # As paperwork.projector_box has them: right, where it throws, up; its right side goes down as it rolls.
+        right, throw, up = axes_of(row["tilt"], 0.0, row["turn"])
+        right, up = [spun(way, throw, row["roll"]) for way in (right, up)]
+        right, throw, up = [spun(way, move["axis"], move["turn"]) for way in (right, throw, up)]
+        tilt = math.degrees(math.asin(max(-1.0, min(1.0, throw[2]))))
+        turn = row["turn"] + (move["turn"] * move["axis"][2] if abs(throw[2]) > 0.999999 else 0.0)
+        if abs(throw[2]) <= 0.999999:    # straight up or down, which way it is turned is kept, and the rest is roll
+            turn = math.degrees(math.atan2(-throw[0], throw[1]))
+        level, _, above = axes_of(tilt, 0.0, turn)
+        roll = math.degrees(math.atan2(-sum(a * b for a, b in zip(right, above)), sum(a * b for a, b in zip(right, level))))
+        row.update(turn=within(turn), tilt=round(tilt, 3) + 0.0, roll=within(roll))
+
+    @staticmethod
     def _move_screen(row, move):
         """Moves an added screen: where it stands, and its face where it lies otherwise than upright."""
+        face = row.get("face")
+        if move["turn"] and not face and abs(move["axis"][2]) < 0.9999999:    # upright until now
+            u, out = turned([1.0, 0.0, 0.0], row["turn"]), turned([0.0, -1.0, 0.0], row["turn"])
+            face = [*u, 0.0, 0.0, 1.0, *out, row["x"], row["y"], row["z"] + row["height"] / 2.0]
         row["x"], row["y"], row["z"] = moved([row["x"], row["y"], row["z"]], move)
-        row["turn"] = within(row["turn"] + move["turn"]) if move["turn"] else row["turn"]
-        if row.get("face"):
-            face = row["face"]
-            row["face"] = [round(number, 7) for start in (0, 3, 6) for number in turned(face[start:start + 3], move["turn"])] + moved(face[9:12], move)
+        if face:
+            right, up, out = [spun(face[start:start + 3], move["axis"], move["turn"]) for start in (0, 3, 6)]
+            row["face"] = [round(number, 7) for way in (right, up, out) for number in way] + moved(face[9:12], move)
+            row["turn"] = angles_of([right, [-part for part in out], up])[2]
+            if up[2] > 0.9999999 and not row.get("replaces"):    # standing upright again
+                row["face"] = None
+        elif move["turn"]:
+            row["turn"] = within(row["turn"] + move["turn"])
 
     def stage_view(self, name, number, eye, way):
         """Stores a view under a number, as the number keys in the visualizer do: where the camera is, in
@@ -308,7 +377,7 @@ class Stage:
         by = by if by is not None else [0, 0, 0] if mirror else [500, 0, 0]
         if not isinstance(by, list) or len(by) != 3 or any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or abs(value) > 1_000_000 for value in by):
             raise Problem("A copy stands within a kilometre of the first.")
-        move = {"by": [float(value) for value in by], "turn": 0.0, "about": [0.0, 0.0]}
+        move = {"by": [float(value) for value in by], "turn": 0.0, "about": [0.0, 0.0, 0.0], "axis": [0.0, 0.0, 1.0]}
         copied, imported = [], []
         with self._lock:
             screens = self._screen_settings(path)
@@ -328,7 +397,12 @@ class Stage:
                     if row:
                         twin = {key: value for key, value in row.items() if key not in ("id", "name", "tracker", "follow_height")}
                         if mirror:    # a corner's arms run along its own X and Y: mirrored, along Y and the other way
-                            twin.update(x=-row["x"], turn=within((90.0 if row["kind"] == "corner" else 0.0) - row["turn"]))
+                            axes = [[-part[0], part[1], part[2]] for part in axes_of(row.get("rx", 0.0), row.get("ry", 0.0), row["turn"])]
+                            axes[0] = [-part for part in axes[0]]
+                            if row["kind"] == "corner":
+                                axes = [axes[1], [-part for part in axes[0]], axes[2]]
+                            tip(twin, axes)
+                            twin["x"] = -row["x"]
                         twin["x"], twin["y"], twin["z"] = moved([twin["x"], twin["y"], twin["z"]], move)
                         if twin.get("walk"):
                             points = [[-x if mirror else x, y] for x, y in twin["walk"]["points"]]

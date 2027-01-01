@@ -521,16 +521,8 @@ TArray<ALvSceneryActor*> LvRig::SpawnPieces(UWorld& World, const TArray<FLvPiece
 		{
 			continue;
 		}
-		// Turned about the vertical, anticlockwise seen from above as the rig file's angles run, and set down at its place.
-		viz::Transform Place;
-		const double Angle = FMath::DegreesToRadians(Setting.Turn);
-		Place.u[0] = FMath::Cos(Angle);
-		Place.u[1] = FMath::Sin(Angle);
-		Place.v[0] = -FMath::Sin(Angle);
-		Place.v[1] = FMath::Cos(Angle);
-		Place.o[0] = Setting.X;
-		Place.o[1] = Setting.Y;
-		Place.o[2] = Setting.Z;
+		// Turned and tipped as the rig file's angles run, and set down at its place: the core's own reading of it.
+		const viz::Transform Place = viz::piece_place(Setting.X, Setting.Y, Setting.Z, Setting.Turn, Setting.RotationX, Setting.RotationY);
 		ALvSceneryActor* Actor = World.SpawnActor<ALvSceneryActor>(ALvSceneryActor::StaticClass(), LvCoordinates::FromMvr(Place), Spawn);
 		if (!Actor)
 		{

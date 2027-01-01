@@ -153,6 +153,9 @@ struct LVFIXTURES_API FLvPieceSetting
 	double Y = 0.0;
 	double Z = 0.0;
 	double Turn = 0.0;
+	/** One that does not stand upright: degrees about X and then Y, before it is turned (viz::piece_place). */
+	double RotationX = 0.0;
+	double RotationY = 0.0;
 	double Width = 1000.0;
 	double Depth = 1000.0;
 	double Height = 1000.0;

@@ -1679,9 +1679,11 @@ int shift(const std::string& path, const std::string& library_dir) {
             parts.push_back(line.substr(start, end - start));
             start = end + 1;
         }
-        double numbers[6] = {0, 0, 0, 0, 0, 0};
-        bool good = parts.size() == 8 && (parts[0] == "fixture" || parts[0] == "object");
-        for (size_t k = 0; good && k < 6; ++k) {
+        // How far along X, Y and Z, and before that by how many degrees about a point on the floor, or, with four numbers
+        // more, about a line through that point at a height: its height, and the way the line runs.
+        double numbers[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+        bool good = (parts.size() == 8 || parts.size() == 12) && (parts[0] == "fixture" || parts[0] == "object");
+        for (size_t k = 0; good && k + 2 < parts.size(); ++k) {
             char* end = nullptr;
             numbers[k] = std::strtod(parts[k + 2].c_str(), &end);
             good = !parts[k + 2].empty() && *end == '\0' && std::isfinite(numbers[k]) && std::fabs(numbers[k]) <= 5e6;
@@ -1691,16 +1693,24 @@ int shift(const std::string& path, const std::string& library_dir) {
             return 1;
         }
         const double c = std::cos(numbers[3] * 3.14159265358979323846 / 180.0), sine = std::sin(numbers[3] * 3.14159265358979323846 / 180.0);
+        const double long_way = std::sqrt(numbers[7] * numbers[7] + numbers[8] * numbers[8] + numbers[9] * numbers[9]);
+        if (long_way < 1e-9) {
+            std::printf("error\ta rotation needs an axis\n");
+            return 1;
+        }
+        const double way[3] = {numbers[7] / long_way, numbers[8] / long_way, numbers[9] / long_way};
+        // Right-handed about `way` (Rodrigues): about the vertical, anticlockwise seen from above.
+        auto turn = [&](double p[3]) {
+            const double along = (way[0] * p[0] + way[1] * p[1] + way[2] * p[2]) * (1.0 - c);
+            const double cross[3] = {way[1] * p[2] - way[2] * p[1], way[2] * p[0] - way[0] * p[2], way[0] * p[1] - way[1] * p[0]};
+            for (int k = 0; k < 3; ++k) p[k] = c * p[k] + sine * cross[k] + along * way[k];
+        };
         auto move = [&](Transform& at) {
             if (numbers[3] != 0.0) {
-                for (double* axis : {at.u, at.v, at.w}) {
-                    const double x = axis[0], y = axis[1];
-                    axis[0] = c * x - sine * y;
-                    axis[1] = sine * x + c * y;
-                }
-                const double x = at.o[0] - numbers[4], y = at.o[1] - numbers[5];
-                at.o[0] = numbers[4] + c * x - sine * y;
-                at.o[1] = numbers[5] + sine * x + c * y;
+                for (double* axis : {at.u, at.v, at.w}) turn(axis);
+                double away[3] = {at.o[0] - numbers[4], at.o[1] - numbers[5], at.o[2] - numbers[6]};
+                turn(away);
+                for (int k = 0; k < 3; ++k) at.o[k] = numbers[4 + k] + away[k];
             }
             for (int k = 0; k < 3; ++k) at.o[k] += numbers[k];
         };

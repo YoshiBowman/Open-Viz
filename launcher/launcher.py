@@ -1394,6 +1394,10 @@ class Launcher(stage.Stage, presentation.Presentation):
         for key, otherwise in zip(("x", "y", "z"), usual["at"]):
             out[key] = number(key, otherwise, -500000, 500000, "A set piece stands within 500 metres of the middle of the stage.")
         out["turn"] = number("turn", 0.0, -360, 360, "A set piece is turned by between -360 and 360 degrees.")
+        for key in ("rx", "ry"):    # one that does not stand upright: about X, then Y, before it is turned
+            angle = number(key, 0.0, -360, 360, "A set piece is rotated by between -360 and 360 degrees.")
+            if angle:
+                out[key] = angle
         if kind == "drape":
             out["fullness"] = number("fullness", usual["fullness"], 0, 1, "A drape's fullness is between 0% (flat) and 100% (twice as much cloth as width).")
         if kind == "deck":
@@ -1653,7 +1657,7 @@ class Launcher(stage.Stage, presentation.Presentation):
     def set_piece(self, name, piece_id, changes):
         """Changes a set piece of a show: its name, its measures, where it stands, how it is turned, its colour."""
         path = self._show_path(name)
-        if not isinstance(changes, dict) or not changes or any(key not in ("name", "width", "depth", "height", "x", "y", "z", "turn", "colour", "file", "units", "up", "picture", "tracker", "follow_height", "tilt", "spin", "fullness", "legs", "finish", "walk", "skin", "pose", "lower") for key in changes):
+        if not isinstance(changes, dict) or not changes or any(key not in ("name", "width", "depth", "height", "x", "y", "z", "turn", "rx", "ry", "colour", "file", "units", "up", "picture", "tracker", "follow_height", "tilt", "spin", "fullness", "legs", "finish", "walk", "skin", "pose", "lower") for key in changes):
             raise Problem("Set pieces have a name, size, position, rotation, colour and a tracker to follow; models also have a file, units and an up axis.")
         with self._lock:
             rows = self._piece_list(path)
@@ -1665,7 +1669,7 @@ class Launcher(stage.Stage, presentation.Presentation):
                 raise Problem(f"{row['file']} is not in your 3D models.")
             if changes.get("picture") and not os.path.isfile(changes["picture"]):
                 raise Problem("That picture file could not be found.")
-            for key in ("picture", "legs", "finish", "walk"):
+            for key in ("picture", "legs", "finish", "walk", "rx", "ry"):
                 if key in changes and not changes[key]:
                     row.pop(key, None)
             if row["kind"] == "person" and "skin" in changes and not changes["skin"]:    # a plain figure wears nothing and does nothing
@@ -1692,9 +1696,9 @@ class Launcher(stage.Stage, presentation.Presentation):
                 self._write_pieces(path, rows)
                 return self.pieces(name)
         # Beside it: one width further along its own length, whichever way it is turned.
-        angle = math.radians(row["turn"])
+        along = stage.axes_of(row.get("rx", 0.0), row.get("ry", 0.0), row["turn"])[0]
         twin = {key: value for key, value in row.items() if key not in ("id", "name")}
-        twin.update(x=round(row["x"] + row["width"] * math.cos(angle), 3), y=round(row["y"] + row["width"] * math.sin(angle), 3))
+        twin.update({key: round(row[key] + row["width"] * way, 3) for key, way in zip(("x", "y", "z"), along)})
         if twin.get("walk"):
             twin["walk"] = dict(twin["walk"], points=[[x + twin["x"] - row["x"], y + twin["y"] - row["y"]] for x, y in twin["walk"]["points"]])
         return self.add_piece(name, row["kind"], twin)
@@ -4701,7 +4705,9 @@ class Launcher(stage.Stage, presentation.Presentation):
             if "_crash" not in run:
                 run["_crash"] = self._crash(run)    # read once: the log of a run that has ended says no more
             crash = run["_crash"]
-        return {"crash": crash, "output": output, "engine": run.get("engine", ""), "running": code is None, "exit_code": code, "kind": run["kind"], "name": run["name"],
+        # A build made since this run began is said too: one that failed had nothing to say so once a show had been open.
+        since = {"building": building} if building and building["started"] >= int(run["started"]) else {}
+        return {**since, "crash": crash, "output": output, "engine": run.get("engine", ""), "running": code is None, "exit_code": code, "kind": run["kind"], "name": run["name"],
                 "editor": run["editor"], "started": int(run["started"]), "lines": lines[-60:],
                 "stopped": bool(run.get("stopped")), "views": self.stored_views(run["name"]) if run["kind"] == "show" else [],
                 "filming": filming and code is None, "metering": metering and code is None, "orthographic": orthographic and code is None, "following": log["following"] if code is None else "",
@@ -4843,6 +4849,7 @@ class Launcher(stage.Stage, presentation.Presentation):
             os.makedirs(self.logs_dir, exist_ok=True)
             log = os.path.join(self.logs_dir, "build.log")
             self._build = {"running": True, "ok": None, "error": "", "started": int(time.time()), "reason": reason, "log": log,
+                           "engine": setup_check.engine_version(self._setup_system, engine),
                            "then": (then or {}).get("name", "")}
             build = self._build
         threading.Thread(target=self._run_build, args=(build, command, then), daemon=True).start()
@@ -4932,7 +4939,7 @@ class Launcher(stage.Stage, presentation.Presentation):
             job.start()
         elif key == "visualizer":
             try:
-                self.build_visualizer(reason="asked for under System, Setup")
+                self.build_visualizer(reason="asked")
             except Problem as refused:
                 self._build = {"running": False, "ok": False, "error": str(refused), "started": int(time.time()), "reason": "", "log": "", "then": ""}
                 raise
@@ -5044,7 +5051,7 @@ class Launcher(stage.Stage, presentation.Presentation):
             step = steps[-1] if steps else ""
         except OSError:
             pass
-        return {key: build.get(key) for key in ("running", "ok", "error", "started", "finished", "reason", "then")} | {"step": step}
+        return {key: build.get(key) for key in ("running", "ok", "error", "started", "finished", "reason", "then", "engine")} | {"step": step}
 
     # ----------------------------------------------------------------------------------- crashes
 
@@ -8211,7 +8218,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 engine = launcher.engines().get(body["engine"])
                 if not engine:
                     raise Problem("That Unreal Engine is not on this computer, or Openviz does not work with it.")
-            return launcher.build_visualizer(reason="asked for", engine=engine)
+            return launcher.build_visualizer(reason="asked", engine=engine)
         if path == "/api/engines/default":
             return {"engines": launcher.set_default_engine(body.get("version"))}
         if path == "/api/shows/engine":

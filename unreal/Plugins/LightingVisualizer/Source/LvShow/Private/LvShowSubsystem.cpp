@@ -100,6 +100,8 @@ namespace
 			(*Object)->TryGetNumberField(TEXT("y"), Setting.Y);
 			(*Object)->TryGetNumberField(TEXT("z"), Setting.Z);
 			(*Object)->TryGetNumberField(TEXT("turn"), Setting.Turn);
+			(*Object)->TryGetNumberField(TEXT("rx"), Setting.RotationX);
+			(*Object)->TryGetNumberField(TEXT("ry"), Setting.RotationY);
 			(*Object)->TryGetNumberField(TEXT("width"), Setting.Width);
 			(*Object)->TryGetNumberField(TEXT("depth"), Setting.Depth);
 			(*Object)->TryGetNumberField(TEXT("height"), Setting.Height);
@@ -1018,6 +1020,8 @@ void ULvShowSubsystem::SpawnPieces(UWorld& World)
 			Performer.Y = Setting->Y;
 			Performer.Z = Setting->Z;
 			Performer.Turn = Performer.Facing = Setting->Turn;
+			Performer.RotationX = Setting->RotationX;
+			Performer.RotationY = Setting->RotationY;
 			Performer.Height = Setting->Height / 10.0;
 			Performer.bPerson = Setting->Kind == TEXT("person");
 			Performer.bTracked = Setting->Tracker > 0;
@@ -1040,6 +1044,8 @@ void ULvShowSubsystem::SpawnPieces(UWorld& World)
 			Follower.bHeight = Setting->bFollowHeight;
 			Follower.Z = Setting->Z;
 			Follower.Turn = Setting->Turn;
+			Follower.RotationX = Setting->RotationX;
+			Follower.RotationY = Setting->RotationY;
 			Follower.Name = Setting->Name;
 		}
 	}
@@ -1094,7 +1100,7 @@ void ULvShowSubsystem::WalkPerformers(double Seconds, double DeltaTime)
 			const double Wanted = There.heading ? *There.heading + 90.0 : One.Turn;
 			One.Facing += FMath::FindDeltaAngleDegrees(One.Facing, Wanted) * (1.0 - FMath::Exp(-DeltaTime / 0.12));
 		}
-		One.Actor->SetActorTransform(LvCoordinates::FromMvr(viz::piece_place(There.at[0], There.at[1], One.Z, One.Facing)));
+		One.Actor->SetActorTransform(LvCoordinates::FromMvr(viz::piece_place(There.at[0], There.at[1], One.Z, One.Facing, One.RotationX, One.RotationY)));
 		if (One.Steps.Num() > 1)
 		{
 			// Their steps go with the way they have come, so that a foot that stands does not slide.
@@ -1397,7 +1403,7 @@ void ULvShowSubsystem::FollowTrackers()
 			continue;
 		}
 		// The rig file's terms, as the piece was placed: across the floor to the tracker, its own height unless it follows that too.
-		const viz::Transform Place = viz::piece_place(At->X, At->Y, Follower.bHeight ? At->Z : Follower.Z, Follower.Turn);
+		const viz::Transform Place = viz::piece_place(At->X, At->Y, Follower.bHeight ? At->Z : Follower.Z, Follower.Turn, Follower.RotationX, Follower.RotationY);
 		Follower.Actor->SetActorTransform(LvCoordinates::FromMvr(Place));
 		if (!Follower.bSaid)
 		{
