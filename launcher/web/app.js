@@ -248,12 +248,16 @@ function menuButton(label, items, options = {}) {
     if (!menu) return;
     menu.remove();
     menu = null;
+    goOn();
     button.setAttribute("aria-expanded", "false");
     document.removeEventListener("mousedown", outside, true);
     document.removeEventListener("keydown", escape, true);
+    document.removeEventListener("scroll", moved, true);
+    window.removeEventListener("resize", close);
   };
+  const moved = (event) => { if (menu && !menu.contains(event.target)) close(); };    // what its button stands in was scrolled away from under it
   const outside = (event) => { if (!wrap.contains(event.target)) close(); };
-  const escape = (event) => { if (event.key === "Escape") { close(); button.focus(); } };
+  const escape = (event) => { if (event.key === "Escape") { event.stopPropagation(); close(); button.focus({ preventScroll: true }); } };    // the menu's alone: what is selected stays selected
   button.addEventListener("click", () => {
     if (menu) return close();
     menu = el("div", { class: options.wide ? "menu wide" : "menu", role: "menu" }, items.filter(Boolean).map((item) => item === "-" ? el("hr") :
@@ -261,17 +265,20 @@ function menuButton(label, items, options = {}) {
         onclick: (event) => { close(); item.run(event); } }, item.icon ? icon(item.icon) : null,
         el("span", {}, item.label, item.hint ? el("span", { class: "hint" }, item.hint) : null))));
     wrap.append(menu);
-    // Opens toward the side with room: under the button's right edge, or its left edge near the page's left.
-    const area = (wrap.closest("main") || document.body).getBoundingClientRect();
-    if (menu.getBoundingClientRect().left < area.left + 8) { menu.style.right = "auto"; menu.style.left = "0"; }
-    // And upward when there is more room above than below and it would not fit below.
-    const placed = menu.getBoundingClientRect(), under = wrap.getBoundingClientRect();
-    if (placed.bottom > window.innerHeight - 8 && under.top > window.innerHeight - under.bottom) { menu.style.top = "auto"; menu.style.bottom = "calc(100% + 6px)"; }
+    // Placed in the window, not in the card or list its button stands in, which would cut it off: under the button where it
+    // fits, else above it, else as far up as it takes; only a window lower than the menu has it scroll. Its right edge is the
+    // button's, or its left edge near the page's left.
+    const at = button.getBoundingClientRect(), edge = 8, high = Math.min(menu.offsetHeight, window.innerHeight - 2 * edge), wide = menu.offsetWidth;
+    const area = (wrap.closest("main") || document.body).getBoundingClientRect(), left = at.right - wide < area.left + edge ? at.left : at.right - wide;
+    menu.style.left = `${Math.max(edge, Math.min(window.innerWidth - wide - edge, left))}px`;
+    menu.style.top = `${at.bottom + 6 + high <= window.innerHeight - edge ? at.bottom + 6 : at.top - 6 - high >= edge ? at.top - 6 - high : window.innerHeight - edge - high}px`;
     button.setAttribute("aria-expanded", "true");
     document.addEventListener("mousedown", outside, true);
     document.addEventListener("keydown", escape, true);
+    document.addEventListener("scroll", moved, true);
+    window.addEventListener("resize", close);
     const first = menu.querySelector("button:not(:disabled)");
-    if (first) first.focus();
+    if (first) first.focus({ preventScroll: true });
   });
   wrap.append(button);
   return wrap;
@@ -316,13 +323,16 @@ const drawn = () => { if (!building) for (const restore of afterDraw.splice(0)) 
 const gather = (loading) => { if (gathering) gathering.push(loading); return loading; };
 
 // While the mouse button is held on something, a page is not swapped for a new one under it: clicking
-// into the window from another program draws the page again, and would take away what is being dragged.
+// into the window from another program draws the page again, and would take away what is being dragged, or the
+// menu that was just opened: so while one is open likewise.
 let held = false;
 const letGo = [];
+const inHand = () => held || !!document.querySelector(".menu");
+const goOn = () => setTimeout(() => { if (!inHand()) for (const go of letGo.splice(0)) go(); }, 0);
 document.addEventListener("pointerdown", () => { held = true; }, true);
-for (const kind of ["pointerup", "pointercancel"]) window.addEventListener(kind, () => { held = false; setTimeout(() => { for (const go of letGo.splice(0)) go(); }, 0); }, true);
-window.addEventListener("blur", () => { held = false; for (const go of letGo.splice(0)) go(); });
-const released = () => held ? new Promise((resolve) => letGo.push(resolve)) : Promise.resolve();
+for (const kind of ["pointerup", "pointercancel"]) window.addEventListener(kind, () => { held = false; goOn(); }, true);
+window.addEventListener("blur", () => { held = false; goOn(); });
+const released = () => inHand() ? new Promise((resolve) => letGo.push(resolve)) : Promise.resolve();
 
 async function launch(kind, name, extra, button) {
   button.disabled = true;
@@ -546,7 +556,9 @@ async function drawShowPage() {
 // Only what stands over a show's tabs (what Undo would do, what needs attention), after a change made in one of them.
 async function refreshShowTop(name) {
   try {
-    const row = (await api("/api/shows")).shows.find((entry) => entry.name === name), now = $("show-page").querySelector(":scope > .show-top");
+    const row = (await api("/api/shows")).shows.find((entry) => entry.name === name);
+    await released();
+    const now = $("show-page").querySelector(":scope > .show-top");
     if (row && now && route.show === name && !$("view-show").hidden) now.replaceWith(showTop(row, route.tab));
   } catch (error) { /* said when the page is next drawn */ }
 }

@@ -461,10 +461,14 @@ function stagePanel(row) {
     const some = picked().filter(movable), first = some.length ? middleOf(some[0])[axis] : 0;
     arrange(some.map((item) => ({ item, by: [0, 1, 2].map((k) => k === axis ? first - middleOf(item)[axis] : 0) })));
   };
+  // Evenly spaced between the two outermost: along one axis of the stage, or (null) on the straight line from one to the other.
   const spread = (axis) => {
-    const some = picked().filter(movable).sort((a, b) => middleOf(a)[axis] - middleOf(b)[axis]);
-    const from = middleOf(some[0])[axis], to = middleOf(some[some.length - 1])[axis];
-    arrange(some.map((item, n) => ({ item, by: [0, 1, 2].map((k) => k === axis ? from + (to - from) * n / (some.length - 1) - middleOf(item)[axis] : 0) })));
+    const some = picked().filter(movable), places = some.map(middleOf);
+    if (some.length < 3) return;
+    const along = axis ?? [0, 1, 2].map((k) => Math.max(...places.map((p) => p[k])) - Math.min(...places.map((p) => p[k]))).reduce((best, size, k, sizes) => size > sizes[best] + 1e-6 ? k : best, 0);
+    some.sort((a, b) => middleOf(a)[along] - middleOf(b)[along]);
+    const from = middleOf(some[0]), to = middleOf(some[some.length - 1]);
+    arrange(some.map((item, n) => ({ item, by: [0, 1, 2].map((k) => axis === null || k === axis ? from[k] + (to[k] - from[k]) * n / (some.length - 1) - middleOf(item)[k] : 0) })));
   };
 
   // --------------------------------------------------------------------------- looking
@@ -806,7 +810,7 @@ function stagePanel(row) {
     // flat views; the middle one slides. Shift has the hand turn and the others slide.
     const deep = !drawer.flat(), other = { slide: deep ? "orbit" : "slide", orbit: "slide" };
     const way = event.button === 1 || (event.button === 0 && spaced) ? "slide" : event.button === 2 ? (deep ? (event.shiftKey ? "slide" : "orbit") : "slide") : event.button === 0 && tool ? (event.shiftKey ? other[tool] : tool) : null;
-    if (way) { drag = { what: way, x, y, grain: way === "slide" ? grain(x, y) : 0, about: null }; pointerShape(); wake(); return; }
+    if (way) { drag = { what: way, x, y, grain: way === "slide" ? grain(x, y) : 0, about: null, click: event.button === 0 && !spaced && !more ? [x, y] : null }; pointerShape(); wake(); return; }
     if (event.button !== 0) return;
     if (aiming && lamps().length) { drag = { what: "aim", x, y, started: true }; aimFrom(x, y); return; }
     if (measuring) { drag = { what: "measure", x, y, to: [x, y], started: false }; return; }
@@ -845,6 +849,7 @@ function stagePanel(row) {
     }
     const dx = x - drag.x, dy = y - drag.y;
     if (drag.what === "slide" || drag.what === "orbit") {
+      if (drag.click && Math.hypot(x - drag.click[0], y - drag.click[1]) >= 4) drag.click = null;
       if (drag.what === "slide") slide(dx, dy, drag.grain);
       else {
         if (!drag.about) { if (Math.hypot(dx, dy) < 2) return; intoDepth(); drag.about = turnAbout(); }
@@ -964,7 +969,10 @@ function stagePanel(row) {
     const was = drag;
     drag = null;
     if (!was) return;
-    if (was.what === "slide" || was.what === "orbit") pointerShape();
+    if (was.what === "slide" || was.what === "orbit") {
+      pointerShape();
+      if (!cancelled && was.click && (chosen.size || loose.size) && at(...was.click) < 0) choose([], false);    // pressed, not dragged, on nothing: as without the hand
+    }
     const back = () => { if (was.starts) was.moving.forEach((item, n) => place(item, was.starts[n])); if (was.m) place(was.item, was.m); dress(); wake(); };
     if (cancelled) { back(); if (waiting) take(waiting); waiting = null; return; }
     if (was.what === "aim") { wake(); return; }
@@ -1039,7 +1047,7 @@ function stagePanel(row) {
     if (command && key === "d") { event.preventDefault(); duplicate(); return; }
     if (command || event.altKey) return;
     if (walking && (key === "enter" || key === "backspace" || key === "delete")) { event.preventDefault(); if (key === "enter") walkMode(null, true); else { walking.points.pop(); drawInspector(); wake(); } return; }
-    if (key === "escape") { if (drag) letGoOf(true); else if (tool) takeTool(null); else if (walking) walkMode(null); else if (aiming) aimMode(false); else if (measuring) measureMode(false); else if (chosen.size || loose.size) choose([], false); else if (kept.wide) widen(false); return; }
+    if (key === "escape") { if (drag) letGoOf(true); else if (tool) { takeTool(null); if (chosen.size || loose.size) choose([], false); } else if (walking) walkMode(null); else if (aiming) aimMode(false); else if (measuring) measureMode(false); else if (chosen.size || loose.size) choose([], false); else if (kept.wide) widen(false); return; }
     if (key === "delete" || key === "backspace") { event.preventDefault(); remove(); return; }
     if (key === "f") return frameChosen();
     if (key === "h" || key === "o") { const wanted = key === "h" ? "slide" : "orbit"; if (!event.repeat) takeTool(tool === wanted ? null : wanted); return; }
@@ -1056,6 +1064,17 @@ function stagePanel(row) {
     }
   };
   document.addEventListener("keydown", keys);
+  // Esc in a field beside the stage: what was typed is given up, and with nothing typed nothing is selected any more.
+  inspector.addEventListener("focusin", (event) => { if (event.target.tagName === "INPUT") event.target.dataset.was = event.target.value; });
+  inspector.addEventListener("keydown", (event) => {
+    const box = event.target;
+    if (event.key !== "Escape" || !/^(INPUT|SELECT)$/.test(box.tagName) || inspector.querySelector(".menu")) return;
+    event.preventDefault(); event.stopPropagation();
+    const typed = !!box.dataset.typing;
+    if (typed) { box.value = box.dataset.was; delete box.dataset.typing; }
+    scene.focus({ preventScroll: true });
+    if (!typed) choose([], false);
+  });
 
   // --------------------------------------------------------------------------- drawing
   const gridStep = () => { const least = drawer.scale() * 26; for (const step of Lengths.feet ? [1 / 12, 0.25, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500].map((feet) => feet * 0.3048) : [0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 50, 100]) if (step >= least) return step; return 200; };
@@ -1282,7 +1301,7 @@ function stagePanel(row) {
     const command = onMac() ? "⌘" : "Ctrl+", option = onMac() ? "Option" : "Alt", rows = [
       ["Click", "Select. Shift or " + (onMac() ? "Command" : "Control") + " adds and takes away"], ["Double-click", "Select everything of its kind that touches it: an LED wall, a run of truss"], ["Drag over empty floor", "Select what is inside. With Shift, also from on top of something"],
       ["Drag", "Move. Shift keeps to one direction, " + option + " switches snapping off"], ["Arrows on a selection", "Move along one axis of the stage: the one way to change height in 3D"], ["Rings", "Rotate about X (red), Y (green) or Z (blue), in steps of 5°; Shift 45°, " + option + " freely. The flat views have the one they see round"], ["Squares", "Size: truss, decks, drapes, LED walls (by whole panels) and scenery from the MVR"],
-      ["View cube", "Drag it to turn the view, up and down as well as round. Click a side, an edge or a corner to look from there"], ["H", "Hand: drag the stage to move around; with Shift, to turn it. H again, X or Esc to select things"], ["O", "Orbit: drag the stage to turn it any way; with Shift, to slide"], ["Scroll", "Zoom in on the pointer, and out"], ["Right-drag", "In 3D, turn the view; in the flat views, slide"], ["Space and drag", "Slide the view; so do the middle button and, in 3D, Shift with right-drag"], ["1  2  3  4", "Plan, front, side, 3D"], ["F", "Frame what is selected, or everything"], ["A", "While a look is built: aim the selected fixtures by clicking or dragging on the stage"], ["M", "Measure: drag from one thing to another; Shift for straight along or up"], ["Arrow keys", "Move by one snap step; Shift by a metre"], [command + "D", "Duplicate"], ["Delete", "Remove"], [command + "Z", "Undo; with Shift, redo"], [command + "A", "Select everything that is not locked"], ["Esc", "Select nothing"]];
+      ["View cube", "Drag it to turn the view, up and down as well as round. Click a side, an edge or a corner to look from there"], ["H", "Hand: drag the stage to move around; with Shift, to turn it. H again, X or Esc to select things"], ["O", "Orbit: drag the stage to turn it any way; with Shift, to slide"], ["Scroll", "Zoom in on the pointer, and out"], ["Right-drag", "In 3D, turn the view; in the flat views, slide"], ["Space and drag", "Slide the view; so do the middle button and, in 3D, Shift with right-drag"], ["1  2  3  4", "Plan, front, side, 3D"], ["F", "Frame what is selected, or everything"], ["A", "While a look is built: aim the selected fixtures by clicking or dragging on the stage"], ["M", "Measure: drag from one thing to another; Shift for straight along or up"], ["Arrow keys", "Move by one snap step; Shift by a metre"], [command + "D", "Duplicate"], ["Delete", "Remove"], [command + "Z", "Undo; with Shift, redo"], [command + "A", "Select everything that is not locked"], ["Esc, or a click on nothing", "Select nothing"]];
     return [[el("table", {}, el("tbody", {}, rows.map(([key, what]) => el("tr", {}, el("td", {}, el("b", {}, key)), el("td", {}, what))))),
       el("p", { class: "help" }, "Moving truss takes the fixtures hanging on it along, unless that is switched off under View Options. An open show follows every change within half a second.")], [el("button", { class: "primary", onclick: close }, "Close")]];
   }, { wide: true });
@@ -1473,8 +1492,13 @@ function stagePanel(row) {
   // --------------------------------------------------------------------------- beside the stage: what is selected
   const drawSide = () => { drawInspector(); drawList(); };
   const TITLES = { fixture: "Fixture", object: "MVR Scenery", piece: "Set Piece", screen: "Screen", projector: "Projector", focus: "Focus Point" };
+  let later = false;
   const drawInspector = () => {
     if (!data) return;
+    if (inspector.querySelector(".menu")) {    // a menu of it is open: drawn once that is closed
+      if (!later) { later = true; released().then(() => { later = false; if (!disposed) drawInspector(); }); }
+      return;
+    }
     if (inspector.contains(document.activeElement) && document.activeElement.tagName === "INPUT" && document.activeElement.dataset.typing) return;    // being typed in: drawn once it is left
     const some = picked();
     if (loose.size) return drawLoose();
@@ -1554,8 +1578,9 @@ function stagePanel(row) {
         one.kind === "fixture" ? { label: "Select All of This Type", run: () => choose(shown.filter((item) => item.type === one.type).map((item) => item.key), false) } : null] : [
         { label: "Duplicate Mirrored", hint: "On the other side of the centre line", disabled: !some.every(copyable), run: () => duplicate(true) },
         panels ? { label: "Show Pictures on These Panels", hint: "Puts a screen in the place of the LED wall", run: () => screenOver(some) } : null, "-",
-        { label: "Line Up Left to Right", hint: "All at the first one's X", run: () => lineUp(0) }, { label: "Line Up Upstage", hint: "All at the first one's Y", run: () => lineUp(1) }, { label: "Same Height", hint: "All at the first one's Z", run: () => lineUp(2) }, "-",
-        { label: "Space Evenly across the Stage", disabled: some.length < 3, run: () => spread(0) }, { label: "Space Evenly Upstage", disabled: some.length < 3, run: () => spread(1) }, { label: "Space Evenly in Height", disabled: some.length < 3, run: () => spread(2) }], { wide: true }),
+        { label: "Line Up Left to Right", hint: "All at the first one's X", run: () => lineUp(0) }, { label: "Line Up Upstage", hint: "All at the first one's Y", run: () => lineUp(1) }, { label: "Same Height", hint: "All at the first one's Z", run: () => lineUp(2) }], { wide: true }),
+      some.length < 2 ? null : menuButton("Distribute", [["Across the Stage", "Evenly from left to right", 0], ["Upstage", "Evenly from front to back", 1], ["In Height", "Evenly from the lowest to the highest", 2], ["Along a Straight Line", "Evenly from one end to the other, also on an angled or sloped truss", null]].map(([label, hint, axis]) =>
+        ({ label, hint, disabled: some.filter(movable).length < 3, run: () => spread(axis) })), { wide: true, title: some.filter(movable).length < 3 ? "Select three or more things to space them out evenly" : "Spaces what is selected evenly; the two at the ends stay where they are" }),
       one && connected(one).length > 1 ? el("button", { title: "Everything of its kind that touches it: an LED wall, a run of truss (double-click)", onclick: () => choose(connected(one).map((item) => item.key), false) }, "Select Connected") : null,
       el("button", { class: "danger", title: "Delete", onclick: remove }, icon("trash"), "Remove"));
     const body = [];
@@ -1674,7 +1699,7 @@ function stagePanel(row) {
   };
 
   // --------------------------------------------------------------------------- everything there is, as a list
-  let filter = "", last = null;
+  let filter = "", last = null, lettingGo = null;
   const find = el("input", { type: "search", class: "wide", placeholder: "Find on stage…", "aria-label": "Find on stage", autocomplete: "off" });
   find.addEventListener("input", () => { filter = find.value.trim().toLowerCase(); drawList(); });
   const rows = el("div", { class: "stage-rows" });
@@ -1695,10 +1720,15 @@ function stagePanel(row) {
         order.push(item.key);
         const on = chosen.has(item.key);
         return el("button", { class: `stage-row${on ? " on" : ""}${item.hidden ? " dim" : ""}`, "aria-pressed": String(on), "data-key": item.key, onclick: (event) => {
+          const plain = !event.shiftKey && !event.metaKey && !event.ctrlKey;
+          clearTimeout(lettingGo);
+          // Pressed twice: the one pressed first, as the card above may have grown or shrunk and moved the list from under the pointer.
+          if (plain && event.detail > 1) { if (event.detail === 2 && byKey.has(last)) { choose([last], false); frameChosen(); } return; }
           if (event.shiftKey && last && order.includes(last)) { const [a, b] = [order.indexOf(last), order.indexOf(item.key)].sort((x, y) => x - y); choose([...new Set([...chosen, ...order.slice(a, b + 1)])], false); }
+          else if (plain && on && chosen.size === 1) lettingGo = setTimeout(() => choose([], false), 280);    // pressed again: none, as on the Patch tab, unless it is pressed twice
           else choose([item.key], event.metaKey || event.ctrlKey);
           last = item.key;
-        }, ondblclick: () => frameChosen() }, item.number ? el("span", { class: "num" }, item.number) : null, el("span", { class: "grow" }, nameOf(item)), item.hidden ? el("span", { class: "faint" }, "hidden") : item.kind === "fixture" ? el("span", { class: "faint" }, typeName(item.type)) : null);
+        } }, item.number ? el("span", { class: "num" }, item.number) : null, el("span", { class: "grow" }, nameOf(item)), item.hidden ? el("span", { class: "faint" }, "hidden") : item.kind === "fixture" ? el("span", { class: "faint" }, typeName(item.type)) : null);
       }), title === "Fixtures"));
     }
     const lost = data.unplaced.filter((entry) => matches([entry.name, entry.number, typeName(entry.type)]));
