@@ -1068,7 +1068,7 @@ function stagePanel(row) {
   inspector.addEventListener("focusin", (event) => { if (event.target.tagName === "INPUT") event.target.dataset.was = event.target.value; });
   inspector.addEventListener("keydown", (event) => {
     const box = event.target;
-    if (event.key !== "Escape" || !/^(INPUT|SELECT)$/.test(box.tagName) || inspector.querySelector(".menu")) return;
+    if (event.key !== "Escape" || !/^(INPUT|SELECT)$/.test(box.tagName) || inspector.querySelector("[aria-expanded='true']")) return;
     event.preventDefault(); event.stopPropagation();
     const typed = !!box.dataset.typing;
     if (typed) { box.value = box.dataset.was; delete box.dataset.typing; }
@@ -1495,7 +1495,7 @@ function stagePanel(row) {
   let later = false;
   const drawInspector = () => {
     if (!data) return;
-    if (inspector.querySelector(".menu")) {    // a menu of it is open: drawn once that is closed
+    if (inspector.querySelector("[aria-expanded='true']")) {    // a menu of it is open: drawn once that is closed
       if (!later) { later = true; released().then(() => { later = false; if (!disposed) drawInspector(); }); }
       return;
     }

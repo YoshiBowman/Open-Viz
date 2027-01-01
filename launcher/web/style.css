@@ -645,7 +645,7 @@ footer .lines .note { color: var(--warn); }
 .stage-inspector .placeholder { color: var(--text-3); text-align: center; padding: 10px 6px; }
 .stage-inspector .placeholder svg { width: 24px; height: 24px; display: block; margin: 0 auto 8px; opacity: 0.6; }
 .stage-inspector .button-row { position: sticky; bottom: 0; z-index: 1; margin: 4px -14px -12px; padding: 9px 14px 10px; gap: 4px; background: var(--surface); border-top: 1px solid var(--border); }    /* in sight however far the card is scrolled */
-.stage-inspector .button-row button:not(.menu button) { height: 29px; padding: 0 6px; font-size: 12.5px; }
+.stage-inspector .button-row button { height: 29px; padding: 0 6px; font-size: 12.5px; }
 .stage-inspector .button-row > button svg { display: none; }    /* so that all of them fit beside each other */
 .stage-list { flex: 1 1 160px; min-height: 160px; display: flex; flex-direction: column; overflow: hidden; }
 .stage-find { padding: 10px 12px; border-bottom: 1px solid var(--border); } .stage-find input { width: 100%; }

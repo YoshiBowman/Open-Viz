@@ -256,17 +256,19 @@ function menuButton(label, items, options = {}) {
     window.removeEventListener("resize", close);
   };
   const moved = (event) => { if (menu && !menu.contains(event.target)) close(); };    // what its button stands in was scrolled away from under it
-  const outside = (event) => { if (!wrap.contains(event.target)) close(); };
-  const escape = (event) => { if (event.key === "Escape") { event.stopPropagation(); close(); button.focus({ preventScroll: true }); } };    // the menu's alone: what is selected stays selected
+  const outside = (event) => { if (!wrap.contains(event.target) && !menu.contains(event.target)) close(); };
+  const escape = (event) => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(); button.focus({ preventScroll: true }); } };    // the menu's alone: what is selected stays selected, and a dialog open
   button.addEventListener("click", () => {
     if (menu) return close();
     menu = el("div", { class: options.wide ? "menu wide" : "menu", role: "menu" }, items.filter(Boolean).map((item) => item === "-" ? el("hr") :
       el("button", { role: "menuitem", class: item.danger ? "danger" : "", disabled: !!item.disabled, title: item.title || "",
         onclick: (event) => { close(); item.run(event); } }, item.icon ? icon(item.icon) : null,
         el("span", {}, item.label, item.hint ? el("span", { class: "hint" }, item.hint) : null))));
-    wrap.append(menu);
-    // Placed in the window, not in the card or list its button stands in, which would cut it off: under the button where it
-    // fits, else above it, else as far up as it takes; only a window lower than the menu has it scroll. Its right edge is the
+    // Laid over the window (over the dialog, where its button is in one), not put into the card or list its button stands in:
+    // that cuts it off in Safari's engine, which Openviz's window has, even where it is placed in the window by its style.
+    menu.button = button;
+    (wrap.closest("dialog") || document.body).append(menu);
+    // Under the button where it fits, else above it, else as far up as it takes; only a window lower than the menu has it scroll. Its right edge is the
     // button's, or its left edge near the page's left.
     const at = button.getBoundingClientRect(), edge = 8, high = Math.min(menu.offsetHeight, window.innerHeight - 2 * edge), wide = menu.offsetWidth;
     const area = (wrap.closest("main") || document.body).getBoundingClientRect(), left = at.right - wide < area.left + edge ? at.left : at.right - wide;
@@ -327,7 +329,7 @@ const gather = (loading) => { if (gathering) gathering.push(loading); return loa
 // menu that was just opened: so while one is open likewise.
 let held = false;
 const letGo = [];
-const inHand = () => held || !!document.querySelector(".menu");
+const inHand = () => held || [...document.querySelectorAll(".menu")].some((menu) => menu.button.isConnected || menu.remove());    // one whose button has gone goes too
 const goOn = () => setTimeout(() => { if (!inHand()) for (const go of letGo.splice(0)) go(); }, 0);
 document.addEventListener("pointerdown", () => { held = true; }, true);
 for (const kind of ["pointerup", "pointercancel"]) window.addEventListener(kind, () => { held = false; goOn(); }, true);
