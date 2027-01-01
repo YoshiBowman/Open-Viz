@@ -115,21 +115,15 @@ function stagePanel(row) {
   const where = el("div", { class: "stage-where" });
   const hint = el("div", { class: "stage-hint" });
   const said = el("div", { class: "stage-said" });
-  // For a trackpad, or a mouse with one button: what the right and middle buttons and the wheel do, as buttons to drag.
-  const puller = (name, title, what) => {
-    const button = el("button", { class: "icon-only", title, "aria-label": title, type: "button" }, icon(name));
-    let from = null, pulled = false;
-    button.addEventListener("pointerdown", (event) => { event.preventDefault(); button.setPointerCapture(event.pointerId); from = [event.clientX, event.clientY]; pulled = false; });
-    button.addEventListener("pointermove", (event) => { if (!from) return; const dx = event.clientX - from[0], dy = event.clientY - from[1]; if (!pulled && Math.hypot(dx, dy) < 3) return; pulled = true; from = [event.clientX, event.clientY]; what(dx * 1.6, dy * 1.6); });
-    for (const kind of ["pointerup", "pointercancel"]) button.addEventListener(kind, () => { from = null; });
-    button.addEventListener("click", () => { if (!pulled) what(name === "orbit" ? -43 : 0, 0); pulled = false; });    // pressed, not dragged: 15 degrees further round
-    return button;
-  };
-  const rounder = puller("orbit", "Look round: drag this button, or right-drag on the stage", (dx, dy) => lookRound(dx, dy));
-  const nav = el("div", { class: "stage-nav", role: "group", "aria-label": "Move the view" }, rounder,
-    puller("slide", "Slide the view: drag this button, or hold Space and drag on the stage", (dx, dy) => slide(dx, dy)),
-    el("button", { class: "icon-only", title: "Closer", "aria-label": "Closer", onclick: () => zoom(drawer.width / 2, drawer.height / 2, 0.8) }, icon("plus")),
-    el("button", { class: "icon-only", title: "Further away", "aria-label": "Further away", onclick: () => zoom(drawer.width / 2, drawer.height / 2, 1.25) }, icon("minus")));
+  // The box in the corner. A cube that shows from where the stage is seen: dragged, it turns the view any way; a press on
+  // one of its sides, edges or corners looks from there. Under it, what dragging on the stage itself does.
+  const cube = el("canvas", { class: "stage-cube", tabindex: "0", role: "group", "aria-label": "View cube: drag it to turn the view, press a side to look from there, or use the arrow keys" });
+  const TOOLS = { select: ["pointer", "Select and move things (X)"], slide: ["hand", "Hand: drag the stage to move around (H)"], orbit: ["orbit", "Orbit: drag the stage to turn it, up and down too (O)"] };
+  const toolButtons = Object.entries(TOOLS).map(([key, [drawn, title]]) => [key, el("button", { class: "icon-only", title, "aria-label": title, type: "button", onclick: (event) => { takeTool(key === tool ? null : key === "select" ? null : key); if (event.detail) scene.focus({ preventScroll: true }); } }, icon(drawn))]);
+  const nav = el("div", { class: "stage-nav", role: "group", "aria-label": "Move the view" }, cube,
+    el("div", { class: "stage-tools" }, toolButtons.map(([, button]) => button),
+      el("button", { class: "icon-only", title: "Further away", "aria-label": "Further away", type: "button", onclick: () => zoom(drawer.width / 2, drawer.height / 2, 1.25) }, icon("minus")),
+      el("button", { class: "icon-only", title: "Closer", "aria-label": "Closer", type: "button", onclick: () => zoom(drawer.width / 2, drawer.height / 2, 0.8) }, icon("plus"))));
   const area = el("div", { class: "stage-area" }, scene, over, where, hint, nav, said);
   const bar = el("div", { class: "toolbar stage-bar" });
   const inspector = el("div", { class: "card stage-inspector" });
@@ -305,7 +299,7 @@ function stagePanel(row) {
     asking = false;
     grant();
   };
-  const aimMode = (on) => { aiming = on && !!building; aimedAt = null; scene.style.cursor = aiming ? "crosshair" : "default"; drawInspector(); wake(); };
+  const aimMode = (on) => { if (on) takeTool(null); aiming = on && !!building; aimedAt = null; scene.style.cursor = aiming ? "crosshair" : "default"; drawInspector(); wake(); };
   const aimFrom = (x, y) => {    // what is under the pointer: the top of what stands there, or the floor
     const index = drawer.pick(x, y), item = index >= 0 && index < shown.length && shown[index].kind !== "fixture" ? shown[index] : null;
     let point = null;
@@ -352,12 +346,12 @@ function stagePanel(row) {
     drawer.setLook({ lamps, exposure: light.exposure, haze: drawer.flat() ? 0.012 : 0.019, ambient: 0.16, bright: 1.1, most: 1 });
   };
   // What is drawn: everything but what is hidden (unless asked for), in the colours of how it stands.
-  let shown = [];
+  let shown = [], beneath = false;    // beneath: seen from under the floor, which is then left out of a lit rig
   const dress = () => {
     if (!drawer) return;
     shown = items.filter((item) => !item.hidden || kept.showHidden);
     tint();
-    drawer.setItems(light ? [...shown, { parts: [{ shape: "#floor", matrix: matrixOf(PLAIN) }] }] : shown);    // the floor last: what is picked of it is nothing
+    drawer.setItems(light && !beneath ? [...shown, { parts: [{ shape: "#floor", matrix: matrixOf(PLAIN) }] }] : shown);    // the floor last: what is picked of it is nothing
   };
   const tint = () => {
     shown.forEach((item, index) => {
@@ -475,11 +469,12 @@ function stagePanel(row) {
 
   // --------------------------------------------------------------------------- looking
   const frameAll = () => { const seen = shown.filter((item) => !(item.kind === "piece" && item.what === "crowd")); if (!seen.length || !drawer) return; drawer.resize(); framed = true; drawer.frame(...boxAll(seen)); drawer.view.span = Math.max(drawer.view.span, 12); wake(); };    // never closer than a small stage: the first deck of a new show is not the whole window
-  const frameChosen = () => { const some = picked(); if (some.length) { drawer.frame(...boxAll(some)); drawer.view.span = Math.max(drawer.view.span * 1.6, 3); wake(); } else frameAll(); };
+  const frameChosen = () => { swinging = anchor = null; const some = picked(); if (some.length) { drawer.frame(...boxAll(some)); drawer.view.span = Math.max(drawer.view.span * 1.6, 3); wake(); } else frameAll(); };
   // The visualizer's camera sees 90 degrees across a 16:9 picture, this one less: a view is stored from nearer, or
   // seen here from farther, so that both show the same.
   const WIDE = 9 / 16;
   const goTo = (view) => {
+    swinging = anchor = null;
     const all = items.filter((item) => item.parts), out = view.way.map((part) => -part), [low, high] = all.length ? boxAll(all) : [[0, 0, 0], [0, 0, 3]];
     const deep = Math.max(2, Math.min(200, view.way.reduce((sum, part, k) => sum + part * ((low[k] + high[k]) / 2 - view.eye[k]), 0)));
     Object.assign(drawer.view, { mode: "orbit", centre: view.eye.map((part, k) => part + view.way[k] * deep), span: 2 * deep * WIDE,
@@ -501,18 +496,165 @@ function stagePanel(row) {
       [said, el("button", { onclick: close }, "Cancel"), store]];
   });
   const look = (mode) => { drawer.view.mode = mode; drawBar(); frameChosen(); };
-  const zoom = (x, y, factor) => {
+  // The place on stage that a pixel of the 3D view shows: on the thing seen there, else on the floor, else as far off as the
+  // view's middle. Nothing much farther than that middle counts, or the view would race along with the horizon.
+  const placeAt = (x, y, most = 4) => {
+    const { out } = drawer.axes(), eye = drawer.eye(), middle = drawer.view.centre, away = dot(sub(eye, middle), out);
+    const near = (place) => place && dot(sub(eye, place), out) < away * most && dot(sub(eye, place), out) > away * 0.02;
+    const thing = drawer.surface(x, y);
+    if (near(thing)) return thing;
+    const floor = eye[2] > 0 ? drawer.meet(x, y, [0, 0, 0], UPWARD) : null;
+    return near(floor) ? floor : drawer.meet(x, y, middle, out) || middle;
+  };
+  let anchor = null;    // the place being zoomed in on, for as long as the wheel turns
+  const zoom = (x, y, factor) => {    // about the pointer: what is under it stays there
     const { right, up } = drawer.axes(), view = drawer.view;
     const span = Math.max(0.3, Math.min(600, view.span * factor)), real = span / view.span;
-    if (drawer.flat()) {    // about the pointer
+    swinging = null;
+    if (drawer.flat()) {
       const a = (x / drawer.width - 0.5) * view.span * drawer.width / drawer.height, b = (0.5 - y / drawer.height) * view.span;
       view.centre = view.centre.map((part, k) => part + right[k] * a * (1 - real) + up[k] * b * (1 - real));
+    } else {
+      const now = performance.now();
+      if (!anchor || anchor.x !== x || anchor.y !== y || now - anchor.when > 400) anchor = { x, y, at: placeAt(x, y) };
+      anchor.when = now;
+      view.centre = view.centre.map((part, k) => anchor.at[k] + (part - anchor.at[k]) * real);
     }
     view.span = span;
     wake();
   };
-  const lookRound = (dx, dy) => { drawer.view.yaw -= dx * 0.35; drawer.view.pitch = Math.max(-10, Math.min(89, drawer.view.pitch + dy * 0.35)); wake(); };
-  const slide = (dx, dy) => { const { right, up } = drawer.axes(), scale = drawer.scale(); drawer.view.centre = drawer.view.centre.map((part, k) => part - right[k] * dx * scale + up[k] * dy * scale); wake(); };
+  // Turned about a place that stays where it is in the window: 90 looks straight down, -90 straight up.
+  const turnView = (yaw, pitch, about) => {
+    const view = drawer.view, was = drawer.axes(), off = sub(view.centre, about), parts = [dot(off, was.right), dot(off, was.up), dot(off, was.out)];
+    view.yaw = ((yaw + 180) % 360 + 360) % 360 - 180;
+    view.pitch = Math.max(-90, Math.min(90, pitch));
+    const now = drawer.axes();
+    view.centre = [0, 1, 2].map((k) => about[k] + now.right[k] * parts[0] + now.up[k] * parts[1] + now.out[k] * parts[2]);
+    anchor = null;
+    wake();
+  };
+  // What the view is turned about: what is selected, where it is in sight; else what is seen in the window's middle.
+  const turnAbout = () => {
+    const middle = drawer.view.centre, { out } = drawer.axes(), eye = drawer.eye(), away = dot(sub(eye, middle), out);
+    const thing = drawer.surface(drawer.width / 2, drawer.height / 2), held = pivot(), spotted = held && drawer.project(held);
+    if (spotted && spotted[0] > 0 && spotted[1] > 0 && spotted[0] < drawer.width && spotted[1] < drawer.height) return held;
+    const far = thing ? dot(sub(eye, thing), out) / away : 0;
+    return far > 0.3 && far < 1.3 ? thing : middle;
+  };
+  // A flat view turned becomes the 3D one, from the side it was seen from.
+  const FROM = { plan: [0, 90], front: [0, 0], side: [90, 0] };
+  const intoDepth = () => { const view = drawer.view; if (!drawer.flat()) return; [view.yaw, view.pitch] = FROM[view.mode]; view.mode = "orbit"; drawBar(); };
+  let swinging = null;    // on the way to where a press on the cube looks from
+  const swingTo = (yaw, pitch) => {
+    intoDepth();
+    const view = drawer.view, about = turnAbout(), from = [view.yaw, view.pitch], round = ((yaw - view.yaw + 540) % 360 + 360) % 360 - 180;
+    const long = matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 280, start = performance.now();
+    const step = (now) => {
+      if (swinging !== step || disposed) return;
+      const share = long ? Math.max(0, Math.min(1, (now - start) / long)) : 1, eased = share * share * (3 - 2 * share);
+      turnView(from[0] + round * eased, from[1] + (pitch - from[1]) * eased, about);
+      if (share < 1) requestAnimationFrame(step); else swinging = null;
+    };
+    swinging = step;
+    requestAnimationFrame(step);
+  };
+  const slide = (dx, dy, scale) => { const { right, up } = drawer.axes(); drawer.view.centre = drawer.view.centre.map((part, k) => part - right[k] * dx * scale + up[k] * dy * scale); anchor = null; wake(); };
+  // How much stage a pixel is, where the pointer takes hold: so what it took hold of stays under it.
+  const grain = (x, y) => drawer.flat() ? drawer.scale() : 2 * Math.tan(drawer.lens / 2) * dot(sub(drawer.eye(), placeAt(x, y)), drawer.axes().out) / drawer.height;
+
+  // What dragging with the left button does: null selects and moves things, "slide" is the hand, "orbit" turns the view.
+  let tool = null;
+  const pointerShape = (other) => { scene.style.cursor = drag && (drag.what === "slide" || drag.what === "orbit") ? "grabbing" : spaced || tool ? "grab" : walking || measuring || (aiming && lamps().length) ? "crosshair" : other || "default"; };
+  const takeTool = (wanted) => {
+    tool = wanted;
+    for (const [key, button] of toolButtons) { const on = key === (tool || "select"); button.classList.toggle("on", on); button.setAttribute("aria-pressed", String(on)); }
+    if (tool && hover >= 0) { hover = -1; tint(); }
+    overRing = -1;
+    pointerShape(); wake();
+  };
+
+  // The cube: each side's name, the way it looks out, and the ways its writing runs and stands.
+  const SIDES = [[["FRONT"], [0, -1, 0], [1, 0, 0], [0, 0, 1]], [["BACK"], [0, 1, 0], [-1, 0, 0], [0, 0, 1]], [["STAGE", "LEFT"], [1, 0, 0], [0, 1, 0], [0, 0, 1]],
+    [["STAGE", "RIGHT"], [-1, 0, 0], [0, -1, 0], [0, 0, 1]], [["TOP"], [0, 0, 1], [1, 0, 0], [0, 1, 0]], [["BELOW"], [0, 0, -1], [1, 0, 0], [0, -1, 0]]];
+  const CUBE = { wide: 124, high: 112, half: 33, rim: 0.56 };    // pixels; rim: where an edge or a corner begins, as a share of a side's half
+  let overCube = null;    // the way from the middle to the side, edge or corner under the pointer
+  const cubeAt = (x, y) => {
+    const { right, up, out } = drawer.axes(), sx = (x - CUBE.wide / 2) / CUBE.half, sy = (CUBE.high / 2 - y) / CUBE.half;
+    for (const [, way, a, b] of SIDES) {
+      if (dot(way, out) < 0.02) continue;
+      const ax = dot(a, right), ay = dot(a, up), bx = dot(b, right), by = dot(b, up), px = sx - dot(way, right), py = sy - dot(way, up), whole = ax * by - ay * bx;
+      const u = (px * by - py * bx) / whole, v = (ax * py - ay * px) / whole;
+      if (Math.abs(u) <= 1 && Math.abs(v) <= 1) { const [i, j] = [u, v].map((part) => Math.abs(part) > CUBE.rim ? Math.sign(part) : 0); return way.map((part, k) => part + a[k] * i + b[k] * j); }
+    }
+    return null;
+  };
+  const drawCube = () => {
+    const scale = Math.min(window.devicePixelRatio || 1, 2), { right, up, out } = drawer.axes(), { wide, high, half, rim } = CUBE;
+    if (cube.width !== wide * scale) { cube.width = wide * scale; cube.height = high * scale; }
+    const pen = cube.getContext("2d"), spot = (p) => [wide / 2 + dot(p, right) * half, high / 2 - dot(p, up) * half];
+    pen.setTransform(scale, 0, 0, scale, 0, 0);
+    pen.clearRect(0, 0, wide, high);
+    pen.lineJoin = "round"; pen.textAlign = "center"; pen.textBaseline = "middle";
+    for (const [name, way, a, b] of SIDES) {
+      const facing = dot(way, out);
+      if (facing < 0.02) continue;
+      const patch = (u0, v0, u1, v1) => { pen.beginPath(); [[u0, v0], [u1, v0], [u1, v1], [u0, v1]].forEach(([u, v], n) => pen[n ? "lineTo" : "moveTo"](...spot(way.map((part, k) => part + a[k] * u + b[k] * v)))); pen.closePath(); };
+      const light = Math.round(46 + 34 * facing + (way[2] > 0 ? 12 : 0));
+      patch(-1, -1, 1, 1);
+      pen.fillStyle = `rgb(${light},${light + 4},${light + 13})`; pen.fill();
+      if (overCube) {    // what a press would look from, on every side it reaches round to
+        const i = dot(overCube, a), j = dot(overCube, b), ends = (n) => n ? [n * rim, n] : [-rim, rim];
+        if (dot(overCube, way) > 0.5) { const [u, v] = [ends(i), ends(j)]; patch(u[0], v[0], u[1], v[1]); pen.fillStyle = "rgba(242,169,59,0.85)"; pen.fill(); }
+      }
+      patch(-1, -1, 1, 1);
+      pen.strokeStyle = "rgba(233,235,239,0.45)"; pen.lineWidth = 1; pen.stroke();
+      if (facing < 0.2) continue;    // too much from the side to be read
+      const at = spot(way);
+      pen.save();
+      pen.transform(dot(a, right), -dot(a, up), -dot(b, right), dot(b, up), at[0], at[1]);
+      pen.font = `700 ${name.length > 1 ? 13 : 16}px -apple-system, 'Segoe UI', sans-serif`;
+      pen.fillStyle = overCube && overCube.every((part, k) => part === way[k]) ? "#1b1405" : `rgba(233,235,239,${Math.min(1, 0.35 + facing)})`;
+      name.forEach((word, n) => pen.fillText(word, 0, (n - (name.length - 1) / 2) * 15));
+      pen.restore();
+    }
+  };
+  const cubeSpot = (event) => { const box = cube.getBoundingClientRect(); return cubeAt(event.clientX - box.left, event.clientY - box.top); };
+  let cubeDrag = null;
+  cube.addEventListener("mousedown", (event) => event.preventDefault());    // the keys stay with the stage
+  cube.addEventListener("contextmenu", (event) => event.preventDefault());
+  cube.addEventListener("pointerdown", (event) => { if (!data || cubeDrag) return; swinging = null; cube.setPointerCapture(event.pointerId); cubeDrag = { x: event.clientX, y: event.clientY, on: cubeSpot(event), about: null }; });
+  cube.addEventListener("pointermove", (event) => {
+    if (!data) return;
+    if (!cubeDrag) {
+      overCube = cubeSpot(event);
+      cube.title = overCube ? `Look from ${[overCube[1] < 0 ? "the house" : overCube[1] > 0 ? "upstage" : "", overCube[0] > 0 ? "stage left" : overCube[0] < 0 ? "stage right" : "", overCube[2] > 0 ? "above" : overCube[2] < 0 ? "below" : ""].filter(Boolean).join(", ")}. Drag to turn the view any way.` : "Drag to turn the view any way";
+      wake();
+      return;
+    }
+    const dx = event.clientX - cubeDrag.x, dy = event.clientY - cubeDrag.y;
+    if (!cubeDrag.about) { if (Math.hypot(dx, dy) < 3) return; intoDepth(); cubeDrag.about = turnAbout(); overCube = null; cube.classList.add("held"); }
+    turnView(drawer.view.yaw - dx * 0.8, drawer.view.pitch + dy * 0.8, cubeDrag.about);
+    cubeDrag.x = event.clientX; cubeDrag.y = event.clientY;
+  });
+  for (const kind of ["pointerup", "pointercancel"]) cube.addEventListener(kind, () => {
+    const was = cubeDrag;
+    cubeDrag = null; cube.classList.remove("held");
+    if (!was || was.about || !was.on || kind === "pointercancel") return;
+    const [x, y, z] = was.on, pitch = Math.atan2(z, Math.hypot(x, y)) * 180 / Math.PI;
+    if (drawer.flat() && FROM[drawer.view.mode][1] === pitch && (pitch === 90 || FROM[drawer.view.mode][0] === Math.atan2(x, -y) * 180 / Math.PI)) return;    // the side it is seen from already
+    swingTo(x || y ? Math.atan2(x, -y) * 180 / Math.PI : 0, pitch);
+  });
+  cube.addEventListener("pointerleave", () => { if (overCube) { overCube = null; wake(); } });
+  cube.addEventListener("keydown", (event) => {
+    const by = { ArrowLeft: [15, 0], ArrowRight: [-15, 0], ArrowUp: [0, -15], ArrowDown: [0, 15] }[event.key];
+    if (!by || !data) return;
+    event.preventDefault(); event.stopPropagation();
+    swinging = null;
+    intoDepth();
+    turnView(drawer.view.yaw + by[0], drawer.view.pitch + by[1], turnAbout());
+  });
+  nav.addEventListener("wheel", (event) => { event.preventDefault(); if (data) zoom(drawer.width / 2, drawer.height / 2, turned(event)); }, { passive: false });
+  const turned = (event) => Math.exp((event.ctrlKey ? 6 : 1) * (event.deltaMode ? event.deltaY * 18 : event.deltaY) * 0.0016);    // how much a wheel's turn zooms
 
   // The things to take hold of round a selection: arrows along the stage's axes, a ring to rotate by, and
   // squares on the sides of one thing that has a size.
@@ -539,7 +681,7 @@ function stagePanel(row) {
   const RINGS = ["#f2675c", "#45c486", "#6aa5ff"];
   const handles = () => {
     const some = picked(), none = { squares: [], arrows: [], rings: [] };
-    if (!drawer || !some.length || (drag && drag.what !== "size" && drag.what !== "turn")) return none;
+    if (!drawer || !some.length || tool || (drag && drag.what !== "size" && drag.what !== "turn")) return none;    // with the hand in use there is nothing to take hold of
     if (drag && drag.what === "turn") return { ...none, rings: drag.rings };
     const { out } = drawer.axes(), squares = [], arrows = [];
     if (some.length === 1) {
@@ -659,8 +801,12 @@ function stagePanel(row) {
     const [x, y] = spot(event);
     scene.setPointerCapture(event.pointerId);
     const more = event.shiftKey || event.metaKey || event.ctrlKey;
-    // The right button looks round in 3D (with Shift it slides) and slides in the flat views; the middle one, and Space with the left, slide.
-    if (event.button === 1 || event.button === 2 || (event.button === 0 && spaced)) { drag = { what: event.button === 2 && !drawer.flat() && !event.shiftKey ? "orbit" : "slide", x, y }; return; }
+    swinging = null;
+    // The left button does what the tool says, or slides while Space is held; the right one turns the view in 3D and slides in the
+    // flat views; the middle one slides. Shift has the hand turn and the others slide.
+    const deep = !drawer.flat(), other = { slide: deep ? "orbit" : "slide", orbit: "slide" };
+    const way = event.button === 1 || (event.button === 0 && spaced) ? "slide" : event.button === 2 ? (deep ? (event.shiftKey ? "slide" : "orbit") : "slide") : event.button === 0 && tool ? (event.shiftKey ? other[tool] : tool) : null;
+    if (way) { drag = { what: way, x, y, grain: way === "slide" ? grain(x, y) : 0, about: null }; pointerShape(); wake(); return; }
     if (event.button !== 0) return;
     if (aiming && lamps().length) { drag = { what: "aim", x, y, started: true }; aimFrom(x, y); return; }
     if (measuring) { drag = { what: "measure", x, y, to: [x, y], started: false }; return; }
@@ -685,6 +831,7 @@ function stagePanel(row) {
     pointer = [x, y];
     if (!drag) {
       if (!data) return;
+      if (tool || spaced) { if (hover >= 0) { hover = -1; tint(); } overRing = -1; pointerShape(); wake(); return; }
       const held = measuring || aiming || walking ? null : grip(x, y);
       if (walking) { walking.next = steps(x, y, event.altKey); scene.style.cursor = "crosshair"; wake(); return; }
       if (aiming && lamps().length) { scene.style.cursor = "crosshair"; wake(); return; }
@@ -698,8 +845,11 @@ function stagePanel(row) {
     }
     const dx = x - drag.x, dy = y - drag.y;
     if (drag.what === "slide" || drag.what === "orbit") {
-      if (drag.what === "slide") slide(dx, dy);
-      else lookRound(dx, dy);
+      if (drag.what === "slide") slide(dx, dy, drag.grain);
+      else {
+        if (!drag.about) { if (Math.hypot(dx, dy) < 2) return; intoDepth(); drag.about = turnAbout(); }
+        turnView(drawer.view.yaw - dx * 0.35, drawer.view.pitch + dy * 0.35, drag.about);
+      }
       drag.x = x; drag.y = y;
       return;
     }
@@ -801,7 +951,7 @@ function stagePanel(row) {
   const walkMode = (item, keep = false) => {
     const was = walking;
     walking = item ? { item, points: [], next: null } : null;
-    if (item) { measureMode(false); if (!["plan", "orbit"].includes(drawer.view.mode)) look("plan"); say(""); }
+    if (item) { takeTool(null); measureMode(false); if (!["plan", "orbit"].includes(drawer.view.mode)) look("plan"); say(""); }
     scene.style.cursor = walking ? "crosshair" : "default";
     if (was && keep && was.points.length) {
       const before = was.item.piece.walk || {};
@@ -809,11 +959,12 @@ function stagePanel(row) {
     }
     drawInspector(); wake();
   };
-  const measureMode = (on) => { measuring = on; if (!on) tape = null; scene.style.cursor = on ? "crosshair" : "default"; drawBar(); wake(); };
+  const measureMode = (on) => { if (on) takeTool(null); measuring = on; if (!on) tape = null; scene.style.cursor = on ? "crosshair" : "default"; drawBar(); wake(); };
   const letGoOf = (cancelled) => {
     const was = drag;
     drag = null;
     if (!was) return;
+    if (was.what === "slide" || was.what === "orbit") pointerShape();
     const back = () => { if (was.starts) was.moving.forEach((item, n) => place(item, was.starts[n])); if (was.m) place(was.item, was.m); dress(); wake(); };
     if (cancelled) { back(); if (waiting) take(waiting); waiting = null; return; }
     if (was.what === "aim") { wake(); return; }
@@ -849,7 +1000,7 @@ function stagePanel(row) {
   scene.addEventListener("pointercancel", () => letGoOf(true));
   scene.addEventListener("pointerleave", () => { pointer = null; if (hover >= 0 && !drag) { hover = -1; tint(); } wake(); });
   // Two clicks: everything of its kind that touches it, as the panels of an LED wall or a run of truss do.
-  scene.addEventListener("dblclick", (event) => { const index = at(...spot(event)); if (index >= 0) choose(connected(shown[index]).map((item) => item.key), false); });
+  scene.addEventListener("dblclick", (event) => { if (tool) return; const index = at(...spot(event)); if (index >= 0) choose(connected(shown[index]).map((item) => item.key), false); });
   const connected = (first) => {
     const alike = items.filter((item) => item.kind === first.kind && (item.kind !== "fixture" || item.type === first.type) && (first.kind === "fixture" || isRigging(item) === isRigging(first)));
     const out = new Set([first]), open = [first];
@@ -866,7 +1017,7 @@ function stagePanel(row) {
   scene.addEventListener("wheel", (event) => {
     event.preventDefault();
     const [x, y] = spot(event);
-    zoom(x, y, Math.exp((event.ctrlKey ? 6 : 1) * (event.deltaMode ? event.deltaY * 18 : event.deltaY) * 0.0016));
+    zoom(x, y, turned(event));
   }, { passive: false });
 
   let spaced = false;    // Space is held: dragging slides the view
@@ -874,7 +1025,7 @@ function stagePanel(row) {
     if (event.key !== " " || (event.type === "keydown" && document.activeElement !== scene)) return;
     spaced = event.type === "keydown";
     event.preventDefault();
-    if (!drag) scene.style.cursor = spaced ? "grab" : "default";
+    pointerShape();
   };
   scene.addEventListener("keydown", space);
   document.addEventListener("keyup", space);
@@ -888,9 +1039,11 @@ function stagePanel(row) {
     if (command && key === "d") { event.preventDefault(); duplicate(); return; }
     if (command || event.altKey) return;
     if (walking && (key === "enter" || key === "backspace" || key === "delete")) { event.preventDefault(); if (key === "enter") walkMode(null, true); else { walking.points.pop(); drawInspector(); wake(); } return; }
-    if (key === "escape") { if (drag) letGoOf(true); else if (walking) walkMode(null); else if (aiming) aimMode(false); else if (measuring) measureMode(false); else if (chosen.size || loose.size) choose([], false); else if (kept.wide) widen(false); return; }
+    if (key === "escape") { if (drag) letGoOf(true); else if (tool) takeTool(null); else if (walking) walkMode(null); else if (aiming) aimMode(false); else if (measuring) measureMode(false); else if (chosen.size || loose.size) choose([], false); else if (kept.wide) widen(false); return; }
     if (key === "delete" || key === "backspace") { event.preventDefault(); remove(); return; }
     if (key === "f") return frameChosen();
+    if (key === "h" || key === "o") { const wanted = key === "h" ? "slide" : "orbit"; if (!event.repeat) takeTool(tool === wanted ? null : wanted); return; }
+    if (key === "x") return takeTool(null);
     if (key === "m") return measureMode(!measuring);
     if (key === "a" && building && lamps().length) return aimMode(!aiming);
     const views = { 1: "plan", 2: "front", 3: "side", 4: "orbit" };
@@ -909,6 +1062,7 @@ function stagePanel(row) {
   const paint = () => {
     if (!drawer || !panel.isConnected || !area.clientWidth) return;
     drawer.resize();
+    if (beneath !== (!drawer.flat() && drawer.eye()[2] < 0)) { beneath = !beneath; if (light) dress(); }
     const { mode, centre, span } = drawer.view, { right, up } = drawer.axes(), step = gridStep(), lines = [];
     const grid = (a, b, from, to, fixed) => {    // lines along a at every step of b, and the other way
       const colour = (value) => Math.abs(value) < 1e-6 ? [1, 1, 1, 0.24] : Math.abs(value / (step * 5) - Math.round(value / (step * 5))) < 1e-6 ? [1, 1, 1, 0.1] : [1, 1, 1, 0.045];
@@ -962,6 +1116,7 @@ function stagePanel(row) {
     drawer.lines = !drawer.look ? lines : lines.map((line) => line.when === "over" ? line : Object.assign({}, line, { when: "on", colour: [...line.colour.slice(0, 3), line.colour[3] * 0.09] }));
     drawer.draw();
     overlay(step);
+    drawCube();
   };
 
   const mark2 = (value) => Lengths.feet ? (Math.abs(value) < 0.001 ? "0" : Lengths.field(Math.round(value / 0.0254) * 0.0254)) : String(Math.round(value * 100) / 100 + 0);
@@ -1069,7 +1224,7 @@ function stagePanel(row) {
       else { const p = drawer.meet(pointer[0], pointer[1], [0, 0, 0], [0, 0, 1]); if (p && Math.hypot(p[0], p[1]) < 300) told = `X ${say2(p[0])}   Y ${say2(p[1])}   on the floor`; }
     }
     where.textContent = told;
-    hint.textContent = !drag ? "" : drag.what === "move" ? "Shift: one direction   Option: no snapping" : drag.what === "turn" ? "Steps of 5°   Shift: 45°   Option: free" : drag.what === "size" || drag.what === "axis" ? "Option: no snapping" : "";
+    hint.textContent = tool && (!drag || drag.what === "slide" || drag.what === "orbit") ? (tool === "slide" ? `Hand: drag to move around   ${drawer.flat() ? "" : "Shift: turn   "}H or Esc when done` : "Orbit: drag to turn, up and down too   Shift: slide   O or Esc when done") : !drag ? "" : drag.what === "move" ? "Shift: one direction   Option: no snapping" : drag.what === "turn" ? "Steps of 5°   Shift: 45°   Option: free" : drag.what === "size" || drag.what === "axis" ? "Option: no snapping" : "";
     if (!onMac()) hint.textContent = hint.textContent.replace("Option", "Alt");
   };
 
@@ -1093,11 +1248,10 @@ function stagePanel(row) {
     const flip = (key, value) => { kept[key] = value; dress(); drawBar(); wake(); };
     const lock = (key) => { kept.locked[key] = !kept.locked[key]; drawBar(); };
     const mode = drawer ? drawer.view.mode : "plan";
-    rounder.hidden = mode !== "orbit";
     const ticked = (on, label) => `${on ? "✓ " : "   "}${label}`;
     put(bar,
       el("div", { class: "seg", role: "group", "aria-label": "View" }, [["plan", "Plan", 1], ["front", "Front", 2], ["side", "Side", 3], ["orbit", "3D", 4]].map(([key, label, number]) =>
-        el("button", { class: mode === key ? "on" : "", "aria-pressed": String(mode === key), title: `${{ plan: "From above", front: "From the house", side: "From stage left", orbit: "In perspective: right-drag to look round" }[key]} (${number})`, onclick: () => look(key) }, label))),
+        el("button", { class: mode === key ? "on" : "", "aria-pressed": String(mode === key), title: `${{ plan: "From above", front: "From the house", side: "From stage left", orbit: "In perspective: turn it with the cube in the corner, or by right-dragging" }[key]} (${number})`, onclick: () => look(key) }, label))),
       el("button", { title: "Show everything, or what is selected (F)", onclick: frameChosen }, "Frame"),
       el("button", { class: measuring ? "on-mark" : "", "aria-pressed": String(measuring), title: "Drag from one thing to another to measure between them (M)", onclick: () => measureMode(!measuring) }, "Measure"),
       el("label", { class: "stage-snap" }, el("span", {}, "Snap"), el("select", { "aria-label": "Snap to a grid of", onchange: (event) => { kept.snap = Number(event.target.value); } },
@@ -1128,7 +1282,7 @@ function stagePanel(row) {
     const command = onMac() ? "⌘" : "Ctrl+", option = onMac() ? "Option" : "Alt", rows = [
       ["Click", "Select. Shift or " + (onMac() ? "Command" : "Control") + " adds and takes away"], ["Double-click", "Select everything of its kind that touches it: an LED wall, a run of truss"], ["Drag over empty floor", "Select what is inside. With Shift, also from on top of something"],
       ["Drag", "Move. Shift keeps to one direction, " + option + " switches snapping off"], ["Arrows on a selection", "Move along one axis of the stage: the one way to change height in 3D"], ["Rings", "Rotate about X (red), Y (green) or Z (blue), in steps of 5°; Shift 45°, " + option + " freely. The flat views have the one they see round"], ["Squares", "Size: truss, decks, drapes, LED walls (by whole panels) and scenery from the MVR"],
-      ["Scroll", "Zoom"], ["Right-drag", "In 3D, look round; in the flat views, slide"], ["Space and drag", "Slide the view; so do the middle button and, in 3D, Shift with right-drag"], ["Buttons on the stage", "Look round and slide, by dragging them, and zoom: for a trackpad"], ["1  2  3  4", "Plan, front, side, 3D"], ["F", "Frame what is selected, or everything"], ["A", "While a look is built: aim the selected fixtures by clicking or dragging on the stage"], ["M", "Measure: drag from one thing to another; Shift for straight along or up"], ["Arrow keys", "Move by one snap step; Shift by a metre"], [command + "D", "Duplicate"], ["Delete", "Remove"], [command + "Z", "Undo; with Shift, redo"], [command + "A", "Select everything that is not locked"], ["Esc", "Select nothing"]];
+      ["View cube", "Drag it to turn the view, up and down as well as round. Click a side, an edge or a corner to look from there"], ["H", "Hand: drag the stage to move around; with Shift, to turn it. H again, X or Esc to select things"], ["O", "Orbit: drag the stage to turn it any way; with Shift, to slide"], ["Scroll", "Zoom in on the pointer, and out"], ["Right-drag", "In 3D, turn the view; in the flat views, slide"], ["Space and drag", "Slide the view; so do the middle button and, in 3D, Shift with right-drag"], ["1  2  3  4", "Plan, front, side, 3D"], ["F", "Frame what is selected, or everything"], ["A", "While a look is built: aim the selected fixtures by clicking or dragging on the stage"], ["M", "Measure: drag from one thing to another; Shift for straight along or up"], ["Arrow keys", "Move by one snap step; Shift by a metre"], [command + "D", "Duplicate"], ["Delete", "Remove"], [command + "Z", "Undo; with Shift, redo"], [command + "A", "Select everything that is not locked"], ["Esc", "Select nothing"]];
     return [[el("table", {}, el("tbody", {}, rows.map(([key, what]) => el("tr", {}, el("td", {}, el("b", {}, key)), el("td", {}, what))))),
       el("p", { class: "help" }, "Moving truss takes the fixtures hanging on it along, unless that is switched off under View Options. An open show follows every change within half a second.")], [el("button", { class: "primary", onclick: close }, "Close")]];
   }, { wide: true });
@@ -1327,7 +1481,7 @@ function stagePanel(row) {
     if (!some.length) {
       put(inspector, el("div", { class: "card-body" }, el("div", { class: "placeholder" }, icon("pointer"), el("b", {}, "Nothing selected"),
         el("p", { class: "help" }, "Click something on the stage or in the list; drag over several to select them. Drag to move, use the rings to rotate and the squares to size."),
-        el("p", { class: "help" }, "Scroll to zoom. In 3D, right-drag to look round; hold Space and drag to slide. The buttons on the stage do the same. F frames everything."))));
+        el("p", { class: "help" }, "To move around, take the hand (H) and drag, or drag the cube in the corner to turn the view. Scroll to zoom. F frames everything."))));
       return;
     }
     const one = some.length === 1 ? some[0] : null;
@@ -1567,6 +1721,8 @@ function stagePanel(row) {
   watcher.observe(area);
   Object.assign(stageKept, { name, panel, refresh, look: (mode) => { if (drawer) look(mode); }, dispose: () => { disposed = true; watcher.disconnect(); document.removeEventListener("keydown", keys); document.removeEventListener("keyup", space); if (drawer) drawer.dispose(); stageKept.name = stageKept.panel = null; } });
   put(inspector, el("div", { class: "card-body" }, el("p", { class: "muted" }, "Loading stage…")));
+  nav.hidden = !!failed;
+  takeTool(null);
   gather(refresh());
   return panel;
 }

@@ -610,15 +610,23 @@ footer .lines .note { color: var(--warn); }
 .stage-bar button.on-mark { border-color: var(--accent); color: var(--accent-hover); }
 .stage-snap { display: inline-flex; align-items: center; gap: 7px; color: var(--text-2); font-size: 13px; }
 .stage-body { display: grid; grid-template-columns: minmax(0, 1fr) 330px; gap: 14px; height: calc(100vh - 262px); min-height: 480px; }
-.stage-area { position: relative; background: #121418; border: 1px solid var(--border); border-radius: var(--radius-lg); overflow: hidden; min-height: 300px; }
+.stage-area { container: stage / inline-size; position: relative; background: #121418; border: 1px solid var(--border); border-radius: var(--radius-lg); overflow: hidden; min-height: 300px; }
 .stage-scene, .stage-over { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 .stage-scene { outline: none; touch-action: none; }
 .stage-over { pointer-events: none; }
 .stage-area:has(.stage-scene:focus-visible) { border-color: var(--border-strong); }
 .stage-where, .stage-hint { position: absolute; top: 9px; font-size: 12px; color: var(--text-2); pointer-events: none; font-variant-numeric: tabular-nums; white-space: pre; }
-.stage-where { left: 44px; } .stage-hint { right: 12px; }
-.stage-nav { position: absolute; right: 12px; bottom: 28px; display: flex; flex-direction: column; gap: 6px; }
-.stage-nav button { background: rgba(28, 31, 37, 0.88); touch-action: none; }
+.stage-where { left: 44px; } .stage-hint { left: 44px; top: 27px; }
+.stage-where:not(:empty), .stage-hint:not(:empty) { padding: 1px 7px; margin-left: -7px; border-radius: 5px; background: rgba(12, 13, 16, 0.72); }
+.stage-hint { color: var(--text); }
+.stage-nav { position: absolute; right: 10px; top: 10px; display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 4px 5px 5px; border-radius: var(--radius-lg); background: rgba(22, 24, 29, 0.86); border: 1px solid var(--border-strong); user-select: none; -webkit-user-select: none; }
+.stage-nav[hidden] { display: none; }
+.stage-cube { width: 124px; height: 112px; display: block; cursor: grab; touch-action: none; border-radius: var(--radius); }
+.stage-cube.held { cursor: grabbing; }
+.stage-tools { display: flex; gap: 2px; }
+.stage-tools button { width: 27px; height: 27px; border: 0; background: transparent; color: var(--text-2); border-radius: 5px; }
+.stage-tools button:hover:not(:disabled) { border: 0; background: var(--surface-3); color: var(--text); }
+.stage-tools button.on, .stage-tools button.on:hover { background: var(--accent); color: var(--accent-ink); }
 .stage-said { position: absolute; left: 12px; right: 12px; bottom: 26px; display: flex; justify-content: center; pointer-events: none; }
 .stage-said .notice { margin: 0; pointer-events: auto; box-shadow: var(--shadow); background-color: var(--surface-2); max-width: 720px; }
 .stage-said .notice .text { display: flex; align-items: center; gap: 10px; }
@@ -657,6 +665,11 @@ button.stage-row:hover { background: var(--surface-3); }
 
 /* Building a look on the Stage. */
 .stage-look { position: absolute; top: 8px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 8px; padding: 4px 5px 4px 14px; border-radius: 99px; background: rgba(28, 31, 37, 0.94); border: 1px solid var(--border-strong); color: var(--accent-hover); font-size: 13px; font-weight: 600; white-space: nowrap; }
+@container stage (max-width: 660px) {    /* no room beside each other: the box and what is written go under the strip */
+  .stage-area:has(.stage-look:not([hidden])) .stage-nav { top: 52px; }
+  .stage-area:has(.stage-look:not([hidden])) .stage-where { top: 52px; } .stage-area:has(.stage-look:not([hidden])) .stage-hint { top: 70px; }
+  .stage-hint { max-width: calc(100% - 220px); white-space: pre-wrap; }
+}
 .light-block { display: flex; flex-direction: column; gap: 9px; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
 .slide > span { display: flex; justify-content: space-between; } .slide output { color: var(--text); font-variant-numeric: tabular-nums; } .slide input { width: 100%; }
 .swatches { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }

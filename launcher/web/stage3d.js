@@ -47,9 +47,10 @@ class Stage3D {
       void main() { vec4 p = vec4(share, 1.0); at = vec3(dot(rowX, p), dot(rowY, p), dot(rowZ, p)); worn = colour; dyed = tint; named = number; lit = glow; gl_Position = toWindow * vec4(at, 1.0); }`,
       `#version 300 es
       precision highp float; in vec3 at; in vec4 worn; flat in vec4 dyed; flat in vec4 named; flat in vec4 lit;
-      uniform bool picking; uniform vec3 toEye; uniform int lamps; uniform highp sampler2D lampOf; uniform float ambient; uniform vec3 eye; uniform bool wide; out vec4 seen;
+      uniform int picking; uniform vec3 toEye; uniform int lamps; uniform highp sampler2D lampOf; uniform float ambient; uniform vec3 eye; uniform bool wide; out vec4 seen;
       void main() {
-        if (picking) { seen = named; return; }
+        if (picking == 1) { seen = named; return; }
+        if (picking == 2) { uint deep = uint(gl_FragCoord.z * 16777215.0); seen = vec4(float(deep & 255u), float((deep >> 8) & 255u), float((deep >> 16) & 255u), 255.0) / 255.0; return; }
         if (named.w < 0.75 && mod(floor(gl_FragCoord.x) + floor(gl_FragCoord.y), 2.0) < 0.5) discard;
         vec3 face = normalize(cross(dFdx(at), dFdy(at)));
         bool marked = dyed.a > 0.29 && dyed.r > 0.9;    // selected, or under the pointer: to be seen in a lit rig too
@@ -507,6 +508,7 @@ class Stage3D {
     const eye = this.eye(), lens = 1 / Math.tan(this.lens / 2), away = this.view.span / 2 * lens;
     const near = Math.max(0.05, away / 200), far = away + 1500;
     const a = lens * this.height / this.width, c = (far + near) / (near - far), d = 2 * far * near / (near - far);
+    this.deep = [c, d];
     const columns = [];
     for (let k = 0; k < 3; k += 1) columns.push(a * right[k], lens * up[k], c * out[k], -out[k]);
     columns.push(-a * dot(right, eye), -lens * dot(up, eye), -c * dot(out, eye) + d, dot(out, eye));
@@ -553,11 +555,11 @@ class Stage3D {
 
   // ---------------------------------------------------------------- drawing
 
-  _solids(picking) {
+  _solids(picking) {    // 0 as they look, 1 in their numbers' colours, 2 in how deep they are
     const gl = this.gl;
     gl.useProgram(this.solid);
     gl.uniformMatrix4fv(this.solidAt.toWindow, false, this.matrixNow);
-    gl.uniform1i(this.solidAt.picking, picking ? 1 : 0);
+    gl.uniform1i(this.solidAt.picking, picking);
     gl.uniform3fv(this.solidAt.toEye, this.axes().out);
     gl.uniform1i(this.solidAt.lamps, this.look && !picking ? this.lampCount : -1);
     if (this.look) {
@@ -619,7 +621,7 @@ class Stage3D {
     gl.clearColor(...this.background, 1);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     this._lines("under");
-    this._solids(false);
+    this._solids(0);
     this._sheets();
     this._lines("on");
     this._beams();
@@ -627,9 +629,10 @@ class Stage3D {
     this._lines("over");
   }
 
-  // Which of the items is at a pixel: its place in the list, or -1.
-  pick(x, y) {
-    if (this.lost || x < 0 || y < 0 || x >= this.width || y >= this.height) return -1;
+  // What is at a pixel, or three each way round it, so that a thin pipe need not be hit exactly: the nearest to it
+  // that something was drawn in, as three bytes; null where there is nothing. `how` as _solids has it.
+  _glimpse(x, y, how) {
+    if (this.lost || x < 0 || y < 0 || x >= this.width || y >= this.height) return null;
     const gl = this.gl, wide = this.canvas.width, high = this.canvas.height;
     if (!this.target || this.target.wide !== wide || this.target.high !== high) {
       if (this.target) { gl.deleteFramebuffer(this.target.frame); gl.deleteTexture(this.target.colour); gl.deleteRenderbuffer(this.target.depth); }
@@ -643,7 +646,6 @@ class Stage3D {
       gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
       this.target = { frame, colour, depth, wide, high };
     }
-    // Three pixels each way round the pointer, so that a thin pipe need not be hit exactly.
     const scale = wide / this.width, reach = 3, side = reach * 2 + 1;
     const px = Math.round(x * scale) - reach, py = Math.round((this.height - y) * scale) - reach;
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.target.frame);
@@ -654,20 +656,32 @@ class Stage3D {
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     this.matrixNow = this.matrix();
-    this._solids(true);
+    this._solids(how);
     const seen = new Uint8Array(side * side * 4);
     gl.readPixels(px, py, side, side, gl.RGBA, gl.UNSIGNED_BYTE, seen);
     gl.disable(gl.SCISSOR_TEST);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    let best = -1, near = Infinity;
+    let best = null, near = Infinity;
     for (let row = 0; row < side; row += 1) {
       for (let column = 0; column < side; column += 1) {
         const at = (row * side + column) * 4, number = seen[at] + (seen[at + 1] << 8) + (seen[at + 2] << 16);
         const away = Math.hypot(row - reach, column - reach);
-        if (number && away < near) { near = away; best = number - 1; }
+        if (number && away < near) { near = away; best = number; }
       }
     }
     return best;
+  }
+
+  // Which of the items is at a pixel: its place in the list, or -1.
+  pick(x, y) { return (this._glimpse(x, y, 1) || 0) - 1; }
+
+  // In perspective: where on stage the thing is that is seen at a pixel; null where there is none.
+  surface(x, y) {
+    const deep = this.flat() ? null : this._glimpse(x, y, 2);
+    if (!deep) return null;
+    const [c, d] = this.deep, far = d / (deep / 16777215 * 2 - 1 + c), { from, way } = this.ray(x, y), { out } = this.axes();
+    const straight = -(way[0] * out[0] + way[1] * out[1] + way[2] * out[2]);
+    return far > 0 && straight > 0 ? from.map((part, k) => part + way[k] * far / straight) : null;
   }
 
   // What a lux is worth, for a camera to have these lamps well exposed: by the brighter ones of those that land on something.
