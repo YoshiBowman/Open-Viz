@@ -327,6 +327,13 @@ def windows_command_line(arguments):
     return " ".join(parts)
 
 
+def without_pythons_sdk(environment):
+    """The environment without what Apple's python3 puts in it for itself and hands to everything it starts: the SDK of the
+    developer tools that were selected when Openviz was opened. Whoever then installs or selects an Xcode, as Setup asks,
+    has compilers looking in the old one's (2027-01-01). Without it each finds the SDK of the tools it belongs to."""
+    return {name: value for name, value in environment.items() if name not in ("SDKROOT", "CPATH", "LIBRARY_PATH")} if MAC else dict(environment)
+
+
 def start(arguments, **options):
     """Starts a program on its own, not ended with this one's terminal. On Windows the arguments are joined as Unreal needs them."""
     if WINDOWS:

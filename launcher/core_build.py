@@ -21,6 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 
+import built_from  # noqa: E402
 import oslayer  # noqa: E402
 
 
@@ -40,13 +41,14 @@ def recipe(core):
     return sources, defines.group(1).split()
 
 
-def direct_commands(core, out, compiler="clang++", c_compiler="clang"):
+def direct_commands(core, out, compiler="clang++", c_compiler="clang", sdk=""):
     """What compiling without CMake runs: one command a source file, then the link. Optimised with
     debugging information, as CMake's default here; C++17, no exceptions, no RTTI."""
     sources, defines = recipe(core)
     objects = os.path.join(out, "direct")
     includes = ["-I" + os.path.join(core, part) for part in ("include", "src", "third_party/pugixml", "third_party/miniz")]
-    flags = ["-O2", "-g", "-DNDEBUG"] + ["-D" + name for name in defines] + includes
+    of_sdk = ["-isysroot", sdk] if sdk else []
+    flags = [*of_sdk, "-O2", "-g", "-DNDEBUG"] + ["-D" + name for name in defines] + includes
     compile_steps = []
     for source in sources + ["tools/inspect.cpp"]:
         target = os.path.join(objects, source.replace("/", "_") + ".o")
@@ -55,12 +57,43 @@ def direct_commands(core, out, compiler="clang++", c_compiler="clang"):
         else:
             command = [compiler, "-c", "-std=c++17", "-fno-exceptions", "-fno-rtti", *flags, os.path.join(core, source), "-o", target]
         compile_steps.append(command)
-    link = [compiler, *[step[-1] for step in compile_steps], "-o", os.path.join(out, "vizcore_inspect")]
+    link = [compiler, *of_sdk, *[step[-1] for step in compile_steps], "-o", os.path.join(out, "vizcore_inspect")]
     return compile_steps, link
 
 
 def cmake_commands(core, out, cmake):
     return [[cmake, "-S", core, "-B", out, "-DVIZCORE_BUILD_TESTS=OFF"], [cmake, "--build", out, "-j", "--target", "vizcore_inspect"]]
+
+
+def sources(repo=REPO):
+    """What the inspector is built from: {name: path}."""
+    return built_from.files("core", os.path.join(repo, "core"), ("src", "include", "tools", "third_party"), (".c", ".cpp", ".h", ".hpp", ".inl", ".manifest"))
+
+
+def trouble(inspector, repo=REPO, run=None):
+    """Why the inspector there is cannot be relied on, or "": it is not there, does not run on this computer (damaged, or
+    made for another kind), or is older than its sources. `run` gives (exit code, what was said)."""
+    if not os.path.isfile(inspector):
+        return "Built here in a few seconds."
+    code, said = (run or _ask)([inspector])
+    if code is not None and "usage: vizcore_inspect" not in (said or ""):    # what it says when it is asked for nothing
+        return "The one there does not run on this computer: build it again, which takes a few seconds."
+    made = {os.path.basename(inspector): inspector}
+    listed = sources(repo)
+    out = os.path.join(repo, "core", "build")
+    changed = built_from.changed(out, listed, made) if os.path.realpath(inspector).startswith(os.path.realpath(out)) else None
+    if changed is None:    # not known what it was built from: by the dates
+        built = os.stat(inspector).st_mtime
+        changed = [name for name, path in listed.items() if os.stat(path).st_mtime > built + 1.0]
+    return f"Openviz's code has changed since it was built ({changed[0]}): build it again, which takes a few seconds." if changed else ""
+
+
+def _ask(command):
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=30, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return (None if isinstance(error, subprocess.TimeoutExpired) else 127), str(error)
+    return done.returncode, done.stdout + done.stderr
 
 
 def build(repo=REPO, log=None, cmake=None, run=None):
@@ -71,6 +104,9 @@ def build(repo=REPO, log=None, cmake=None, run=None):
     out = os.path.join(core, "build")
     os.makedirs(out, exist_ok=True)
     run = run or _run
+    made_from = built_from.marks(sources(repo))    # as they are when the build begins
+    there = oslayer.built_tool(out, "vizcore_inspect")
+    built_from.freshen(out, sources(repo), {os.path.basename(there): there})
     cmake = cmake if cmake is not None else oslayer.cmake_program()
     if cmake:
         for command in cmake_commands(core, out, cmake):
@@ -87,15 +123,16 @@ def build(repo=REPO, log=None, cmake=None, run=None):
     built = oslayer.built_tool(out, "vizcore_inspect")
     if not os.path.isfile(built):
         raise BuildFailed("the build ended, but no vizcore_inspect came out of it.")
+    built_from.write(out, made_from, {os.path.basename(built): built})
     return built
 
 
 def _apple_compilers(run, log):
-    """Apple's compilers, as xcrun finds them (in Xcode or in the Command Line Tools)."""
+    """Apple's compilers and the SDK that goes with them, as xcrun finds them (in Xcode or in the Command Line Tools)."""
     found = []
-    for name in ("clang++", "clang"):
+    for question in (["-f", "clang++"], ["-f", "clang"], ["--show-sdk-path"]):
         try:
-            path = subprocess.run(["xcrun", "-f", name], capture_output=True, text=True, timeout=30).stdout.strip()
+            path = subprocess.run(["xcrun", *question], capture_output=True, text=True, timeout=30, env=oslayer.without_pythons_sdk(os.environ)).stdout.strip()
         except (OSError, subprocess.TimeoutExpired):
             path = ""
         if not path:
@@ -107,7 +144,7 @@ def _apple_compilers(run, log):
 def _run(command, log):
     """Runs one step; `log`, a file opened for bytes, takes what it says."""
     try:
-        done = subprocess.run(command, stdout=log or subprocess.DEVNULL, stderr=subprocess.STDOUT if log else subprocess.DEVNULL)
+        done = subprocess.run(command, stdout=log or subprocess.DEVNULL, stderr=subprocess.STDOUT if log else subprocess.DEVNULL, env=oslayer.without_pythons_sdk(os.environ))
     except OSError as error:
         if log:
             log.write(f"{command[0]}: {error}\n".encode())

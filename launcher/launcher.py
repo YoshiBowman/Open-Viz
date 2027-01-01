@@ -74,6 +74,7 @@ import sun  # noqa: E402
 import timecode  # noqa: E402
 import timeline  # noqa: E402
 import ndi_find  # noqa: E402
+import built_from  # noqa: E402
 import core_build  # noqa: E402
 import error_reports  # noqa: E402
 import setup_check  # noqa: E402
@@ -456,6 +457,7 @@ class Launcher(stage.Stage, presentation.Presentation):
         self._setup_jobs = {}        # a step of the setup list whose action is running -> its process or thread
         self._setup_cache = None     # (when, the list as last looked at)
         self._core_error = ""        # why the core's last build here failed
+        self._setup_failed = set()   # the setup steps whose download ended without having worked
         # Updates (updater.py): the app an update replaces and its process, as Openviz.app says when it starts this.
         self.app_path = os.environ.get("OPENVIZ_APP", "")
         self.app_pid = 0
@@ -4407,7 +4409,18 @@ class Launcher(stage.Stage, presentation.Presentation):
         command += list(extra)
         return command, log
 
+    def _refuse_without(self, keys, what):
+        """Says what this Mac lacks before something that is sure to fail without it, in Openviz's words instead of Unreal's or
+        a compiler's. Only what was found not to work is held against it, not what could not be asked."""
+        if setup_check.kind_of() != "mac":
+            return    # on Windows these checks have not been tried on a PC yet: they inform, and refuse nothing
+        item = next((entry for entry in self.setup_state(fresh=True)["items"] if entry["key"] in keys and not entry["ok"] and not entry["unsure"]), None)
+        if item:
+            working = " It is being downloaded: try again once that has finished." if item["working"] else f" {item['detail']} Setup, under System, takes you through it."
+            raise Problem(f"{what}: {item['name']} is still to do.{working}", code="setup")
+
     def launch(self, kind, name, mode="", editor=False, extra=(), render=None):
+        self._refuse_without(("metal",), "Unreal cannot start on this Mac yet")    # said now, not after a build of half an hour
         if self.build_when_stale and not (self._build and self._build.get("running")):
             stale, changed = self.visualizer_stale(self.engine_for(kind, name))
             if stale:
@@ -4741,6 +4754,22 @@ class Launcher(stage.Stage, presentation.Presentation):
         kept = os.path.join(self._builds_dir(), wanted)
         return kept if oslayer.engine_build_id(os.path.join(kept, "Plugins", "LightingVisualizer")) == wanted else ""
 
+    def _visualizer_sources(self):
+        """Everything the visualizer is compiled from: {name: path}."""
+        project_dir = os.path.dirname(self.project)
+        return {**built_from.files("unreal", project_dir, ("Source", os.path.join("Plugins", "LightingVisualizer", "Source")), self.SOURCE_ENDINGS),
+                **built_from.files("core", os.path.join(REPO, "core"), ("src", "include", "third_party"), self.SOURCE_ENDINGS)}
+
+    def _visualizer_modules(self, place):
+        """What a build of the visualizer made, in `place`: the folder its modules are in, and {file name: path} of them (an empty file is none)."""
+        folder = os.path.join(place, "Plugins", "LightingVisualizer", "Binaries")
+        out = {}
+        for where, _, entries in os.walk(folder):
+            for entry in entries:
+                if re.fullmatch(r"(?:lib)?UnrealEditor-(\w+?)(?:-\w+-\w+)?\.(?:dylib|dll|so)", entry) and os.path.getsize(os.path.join(where, entry)):
+                    out[entry] = os.path.join(where, entry)
+        return folder, out
+
     def _bring_build(self, engine):
         """Unreal loads only what was built for its own version, and a build takes minutes. So the builds for the engines
         there are are kept side by side and changed over, which takes no time: the one in the project's folder is put
@@ -4774,8 +4803,9 @@ class Launcher(stage.Stage, presentation.Presentation):
             raise Problem(f"The visualizer's build could not be changed over to this Unreal Engine: {error}") from None
 
     def visualizer_stale(self, engine=None):
-        """Whether the visualizer's code is newer than its build for an engine (the default one unless given), (stale, the
-        file that changed last, or why). Module by module, as Unreal's build decides: each module's sources against its own
+        """Whether the visualizer's code is another than its build for an engine was made from (the default one unless given),
+        (stale, the file that changed last, or why). By what the files hold, where the build was Openviz's own (built_from.py);
+        else by their dates, module by module, as Unreal's build decides: each module's sources against its own
         built file (a module that did not change keeps its old file, so comparing everything with one
         module's file said "stale" for ever after a build: found 2026-10-27), and the core's sources
         against VizCore, which compiles them in."""
@@ -4786,15 +4816,17 @@ class Launcher(stage.Stage, presentation.Presentation):
         if not place:
             version = setup_check.engine_version(self._setup_system, engine)
             return True, f"It has not been built for Unreal Engine {version} yet." if version else "It was built with another version of Unreal Engine."
+        folder, made = self._visualizer_modules(place)
         built = {}    # module -> when its built file was written (the oldest, where there are several)
-        for folder, _, entries in os.walk(os.path.join(place, "Plugins", "LightingVisualizer", "Binaries")):
-            for entry in entries:
-                found = re.fullmatch(r"(?:lib)?UnrealEditor-(\w+?)(?:-\w+-\w+)?\.(?:dylib|dll|so)", entry)
-                if found:
-                    when = os.path.getmtime(os.path.join(folder, entry))
-                    built[found.group(1)] = min(built.get(found.group(1), when), when)
+        for entry, path in made.items():
+            module, when = re.fullmatch(r"(?:lib)?UnrealEditor-(\w+?)(?:-\w+-\w+)?\.\w+", entry).group(1), os.path.getmtime(path)
+            built[module] = min(built.get(module, when), when)
         if "LvShow" not in built:
             return True, "it has not been built"
+        sources = self._visualizer_sources()
+        names = built_from.changed(folder, sources, made)
+        if names is not None:
+            return (True, max(names, key=lambda name: os.path.getmtime(sources[name]) if name in sources else 0.0)) if names else (False, "")
 
         def newest(paths):
             best, best_at = None, 0.0
@@ -4831,6 +4863,10 @@ class Launcher(stage.Stage, presentation.Presentation):
         with self._lock:
             if self._build and self._build.get("running"):
                 return self.build_state()
+        self._refuse_without(("tools", "xcode", "selected", "first_launch"), "The visualizer cannot be built on this Mac yet")
+        with self._lock:
+            if self._build and self._build.get("running"):
+                return self.build_state()
             if self._run and self._run["process"].poll() is None:
                 raise Problem("Close the visualizer first: its files are in use while it runs.", code="running")
             if oslayer.project_open(self.project):
@@ -4846,16 +4882,19 @@ class Launcher(stage.Stage, presentation.Presentation):
             if not os.path.exists(command[0]):
                 raise Problem(f"The engine's build script is not at {command[0]}. Set the engine's folder under System.", code="no_engine")
             self._bring_build(engine)    # what there is for this engine is built on, and the other one's kept
+            sources = self._visualizer_sources()
+            made_from = built_from.marks(sources)    # as they are when the build begins
+            built_from.freshen(*(lambda folder, made: (folder, sources, made))(*self._visualizer_modules(os.path.dirname(self.project))))
             os.makedirs(self.logs_dir, exist_ok=True)
             log = os.path.join(self.logs_dir, "build.log")
             self._build = {"running": True, "ok": None, "error": "", "started": int(time.time()), "reason": reason, "log": log,
                            "engine": setup_check.engine_version(self._setup_system, engine),
                            "then": (then or {}).get("name", "")}
             build = self._build
-        threading.Thread(target=self._run_build, args=(build, command, then), daemon=True).start()
+        threading.Thread(target=self._run_build, args=(build, command, then, made_from), daemon=True).start()
         return self.build_state()
 
-    def _run_build(self, build, command, then):
+    def _run_build(self, build, command, then, made_from):
         try:
             with open(build["log"], "w") as out:
                 code = oslayer.start(command, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL).wait(timeout=3600)
@@ -4870,6 +4909,10 @@ class Launcher(stage.Stage, presentation.Presentation):
         if not ok and not build["error"]:
             first = next((line.strip() for line in text.splitlines() if re.search(r"\berror\b", line, re.IGNORECASE)), "")
             build["error"] = f"The build failed{': ' + first[:300] if first else ''}. The whole of it is in library/logs/build.log."
+        if ok:
+            folder, made = self._visualizer_modules(os.path.dirname(self.project))
+            if made:
+                built_from.write(folder, made_from, made)
         build.update(running=False, ok=ok, finished=int(time.time()))
         if ok and then:
             try:
@@ -4879,10 +4922,13 @@ class Launcher(stage.Stage, presentation.Presentation):
 
     # ---------------------------------------------------------------------------------- setup
 
-    def setup_state(self, fresh=False):
+    def setup_state(self, fresh=False, again=False):
         """The System page's setup list (setup_check.py): what this computer has of what Openviz
         needs, in the order it is to be done, each with what can be done about it from here, and
-        which of those are under way. Looked at again at most every few seconds."""
+        which of those are under way. Looked at again at most every few seconds; `again` also has
+        the compilers try themselves anew, which takes a second or two."""
+        if again:
+            setup_check.forget(self._setup_system)
         self._setup_finished()
         with self._lock:
             cached = self._setup_cache
@@ -4895,14 +4941,18 @@ class Launcher(stage.Stage, presentation.Presentation):
         if self._build and self._build.get("running"):
             working.add("visualizer")
         items = [dict(item, working=item["key"] in working) for item in cached[1]]
+        for item in items:
+            if item["key"] in self._setup_failed and not item["ok"] and not item["working"]:
+                item["detail"] = self.SETUP_FAILED[item["key"]]
         return {"kind": setup_check.kind_of(), "items": items, **setup_check.summary(items)}
 
     def _setup_facts(self, kind):
         built = self._visualizer_built()
-        core = self.inspector if os.path.exists(self.inspector) else ""
+        why = core_build.trouble(self.inspector, REPO, self._setup_system.run)
+        core = "" if why else self.inspector
         last = self._build or {}
         build_error = last.get("error", "") if not last.get("running") and last.get("ok") is False else ""
-        return {"core": core, "core_error": "" if core else self._core_error, "built": built, "build_error": build_error,
+        return {"core": core, "core_why": why, "core_error": "" if core else self._core_error, "repo": REPO, "built": built, "build_error": build_error,
                 "stale": list(self.visualizer_stale()) if built else [False, ""],
                 "git": os.path.isdir(os.path.join(REPO, ".git")), "epic_launcher": setup_check.epic_launcher(kind, self._setup_system),
                 "engines": sorted(oslayer.installed_engines(self._setup_system.read)), "arriving": sorted(oslayer.engines_arriving(self._setup_system.read)),
@@ -4916,6 +4966,12 @@ class Launcher(stage.Stage, presentation.Presentation):
                 if not alive:
                     del self._setup_jobs[key]
                     self._setup_cache = None
+                    if key in self.SETUP_FAILED and job.poll():
+                        self._setup_failed.add(key)
+
+    SETUP_FAILED = {
+        "metal": "The download from Apple did not finish. Check the network connection and try again. If it fails again, open Terminal and enter: xcodebuild -downloadComponent MetalToolchain. It says there what is wrong.",
+        "materials": "They could not be fetched. Check the network connection and try again, or enter in Terminal, in Openviz's folder: git lfs pull. It says there what is wrong."}
 
     SETUP_REFUSED = {
         "tools": "Apple's installer did not open, most often because macOS takes the tools to be there already. Look in System Settings, General, Software Update; if Xcode is on this Mac, open it once and agree to its licence.",
@@ -4964,6 +5020,7 @@ class Launcher(stage.Stage, presentation.Presentation):
         with self._lock:
             if job is not None:
                 self._setup_jobs[key] = job
+            self._setup_failed.discard(key)
             self._setup_cache = None
         return self.setup_state()
 
@@ -8070,7 +8127,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path == "/api/here":    # the page saying it is still open (see _exit_with_window)
                 return {"here": True}
             if path == "/api/setup":
-                return launcher.setup_state(fresh=query.get("fresh", [""])[0] == "1")
+                asked = query.get("fresh", [""])[0] == "1"
+                return launcher.setup_state(fresh=asked, again=asked)
             if path == "/api/reports":
                 return launcher.error_reports()
             if path == "/api/update":
@@ -8608,6 +8666,8 @@ def main(argv=None):
     p.add_argument("--no-sound", action="store_true", help="play timelines without their sound (for checks)")
     p.add_argument("--window", action="store_true", help="show the page in a window of its own and quit when it is closed (Windows: an Edge app window)")
     args = p.parse_args(argv)
+    for name in set(os.environ) - set(oslayer.without_pythons_sdk(os.environ)):
+        del os.environ[name]    # Unreal, its builds and everything else started from here find their own
     if sys.stdout is None or sys.stderr is None:
         # Started without a console (pythonw, from the Windows shortcut): what would have been
         # printed goes into a file, as the Mac app's does, and the programs Openviz runs do not

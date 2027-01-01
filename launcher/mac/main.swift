@@ -125,7 +125,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
     private func tools() -> Tools {
         let chosen = run(toolsFolder + "/xcode-select", ["-p"])
         guard chosen.code == 0 else { return .missing }    // asked first: without them the python3 of macOS puts up a window of its own
-        let python = run(toolsFolder + "/python3", ["-c", "pass"])
+        // One that runs and is too old is none: tools of some years ago bring Python 3.8, and the page would end in an error.
+        let python = run(toolsFolder + "/python3", ["-c", "import sys; sys.exit(0 if sys.version_info >= (3, 9) else 'This is Python ' + sys.version.split()[0] + '; Openviz needs 3.9 or newer, which newer tools bring.')"])
         if python.code == 0 { return .ready }
         let words = python.said.lowercased()
         if words.contains("license") || words.contains("licence") || words.contains("runfirstlaunch") || words.contains("first launch") {
@@ -181,7 +182,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
                         [("xcode?" + (xcode.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""), "Open Xcode")])
         case .broken(let said):
             showMessage("Apple's developer tools do not work on this Mac",
-                        "Openviz runs on the Python that comes with them, and that does not start. Installing the tools again usually puts it right.",
+                        "Openviz runs on the Python that comes with them, and that does not start or is too old. Installing the tools again, or updating them in Software Update, usually puts it right.",
                         [("install", "Install Again"), ("update", "Software Update"), ("website", "Apple's Website")], detail: said)
         }
     }
