@@ -148,6 +148,7 @@ struct BeamState {
     double iris_hz = 0.0;        // above 0 the iris pulses at this rate, between `iris` and open
     StrobeShape iris_shape = StrobeShape::Square;
     double frost = 0.0;          // 0 none to 1 full
+    double frost_degrees = kFrostDegrees;    // how wide full frost spreads the beam: a cone that adds to its own as two blurs do
     double frost_hz = 0.0;       // above 0 the frost pulses at this rate, between `frost` and full
     StrobeShape frost_shape = StrobeShape::RampUp;
     double defocus = 0.0;        // 0 sharp to 1 as soft as the focus channel makes it
@@ -238,7 +239,7 @@ struct RestBeam {
     double beam_angle = 0.0, field_angle = 0.0; // degrees, as the beam stands with zoom at its default
     double intensity = 0.0;                     // 0-1: what the shutter and the colour leave of the flux
 };
-VIZCORE_API std::vector<RestBeam> rest_beams(const FixtureType& fixture, size_t mode_index);
+VIZCORE_API std::vector<RestBeam> rest_beams(const FixtureType& fixture, size_t mode_index, const BeamSetup& beams = BeamSetup());
 
 // Turns a fixture placed at `world` (an MVR placing, millimetres) about its own origin, by the
 // least turn that does it, so that its beams at rest point at `target` (millimetres, the same
@@ -353,6 +354,10 @@ public:
     // up without a console: start from evaluator().default_frame() and call this.
     void set_dimmers(std::vector<uint8_t>& frame, double level) const;
 
+    // Whether a channel (an index into evaluator().channels()) is a dimmer that another one stands over: a cell's under
+    // the head's. What takes a fixture's light to a share of itself leaves those alone, or half would be a quarter.
+    bool dimmed_above(size_t channel_instance) const;
+
     // Has the fixture give light, `level` of it, with nobody at a console: its dimmers up, and where a beam then
     // is still dark because its colours all rest at nothing or its shutter rests shut (as many files have it), those colours
     // full and that shutter open. What a fixture shows at rest otherwise, its colour wheel, its zoom, stays.
@@ -368,7 +373,18 @@ public:
     // the target already in `out`, so pass the same FixtureState every frame. `curve` bends what
     // each dimmer channel gives (the model is shared by every fixture of its type, the curve is
     // the show's choice for the type).
-    void resolve(const std::vector<ChannelValue>& values, FixtureState& out, DimmerCurve curve = DimmerCurve::Linear) const;
+    // `beams` is what the show says of the type's zoom and frost where its file does not.
+    void resolve(const std::vector<ChannelValue>& values, FixtureState& out, DimmerCurve curve = DimmerCurve::Linear, const BeamSetup& beams = BeamSetup()) const;
+
+    // The luminous flux of a beam (by its geometry) with everything full: what its file states, or
+    // its part of what `beams` says the whole fixture gives. Some files give each of many cells the
+    // output of all of them together (Chauvet's Color STRIKE M: 54,381 lm for every one of the 28 cells
+    // of its tube). No fixture there is comes near what that adds up to, so where a fixture with parts
+    // used four times or more adds up to over kMostLumens, such parts are taken to share what is stated.
+    double lumens(int geometry, const BeamSetup& beams = BeamSetup()) const;
+    // The whole fixture's with everything full, as drawn; and what its file adds up to as it is written.
+    double full_lumens() const { return full_lumens_; }
+    double stated_lumens() const { return stated_lumens_; }
 
 private:
     enum class Kind {
@@ -412,10 +428,12 @@ private:
     };
 
     const FunctionInfo* active(int channel_instance, const ChannelValue& value) const;
+    bool is_dimmer(const ChannelInstance& instance) const;
     std::vector<Matrix4> rest_places() const;
     void find_clusters();
     void find_pixel_rows();
     void find_pixel_switches();
+    void find_lumens();
 
     // A channel set whose name asks for a pixel order setting.
     struct PixelSwitch {
@@ -436,7 +454,10 @@ private:
     std::vector<PixelRow> pixel_rows_;
     std::vector<PixelSwitch> pixel_switches_;
     int slot_count_ = 0;
+    std::vector<double> lumens_;    // per geometry
+    double full_lumens_ = 0.0, stated_lumens_ = 0.0;
 };
+constexpr double kMostLumens = 250000.0;
 
 // Speed- and acceleration-limited movement toward a target, for pan and tilt and for things that
 // travel (then read metres for degrees).

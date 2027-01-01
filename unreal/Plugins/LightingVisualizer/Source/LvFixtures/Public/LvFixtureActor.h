@@ -197,6 +197,8 @@ public:
 	double TiltOffset = 0.0;
 	/** How its type's dimmer level becomes light in this show: a viz::DimmerCurve (0 linear, as the file has it). */
 	uint8 TypeDimmerCurve = 0;
+	/** What the show says of its type's light output, zoom and frost where the file says nothing or says it wrong. */
+	viz::BeamSetup TypeBeams;
 
 	/**
 	 * How it orders its pixels, as its own menu would be set (vizcore PixelOrder: rows that run end

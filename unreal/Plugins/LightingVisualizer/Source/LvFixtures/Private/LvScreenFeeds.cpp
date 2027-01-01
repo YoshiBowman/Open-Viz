@@ -5,6 +5,7 @@
 #include "Engine/TextureRenderTarget2D.h"
 #include "Engine/World.h"
 #include "Kismet/KismetRenderingLibrary.h"
+#include "LvCoordinates.h"
 #include "LvFilmReader.h"
 #include "MediaPlayer.h"
 #include "MediaTexture.h"
@@ -273,8 +274,10 @@ bool ULvScreenFeeds::HasPlayingFilms() const
 
 bool ULvScreenFeeds::ReadView(const FString& Value, int32& OutView, float& OutLens)
 {
-	FString Number = Value, Lens;
-	Value.Split(TEXT("@"), &Number, &Lens);
+	FString Place = Value, Number, Lens;
+	Value.Split(TEXT(">"), &Place, nullptr);    // whom it follows comes after that
+	Number = Place;
+	Place.Split(TEXT("@"), &Number, &Lens);
 	OutView = Number.IsNumeric() ? FCString::Atoi(*Number) : 0;
 	OutLens = Lens.IsNumeric() ? FCString::Atof(*Lens) : 30.0f;
 	return OutView >= 1 && OutView <= 9 && OutLens >= 1.0f && OutLens <= 120.0f;
@@ -310,6 +313,14 @@ UTexture* ULvScreenFeeds::TakeView(const FString& Value)
 	Eye->TextureTarget = Made.Picture;
 	Eye->CaptureSource = ESceneCaptureSource::SCS_FinalColorLDR;
 	Eye->FOVAngle = Made.Lens;
+	FString Whom;
+	if (Value.Split(TEXT(">"), nullptr, &Whom))
+	{
+		if (const std::optional<viz::Follow> Told = viz::parse_follow(LvToStd(Whom)))
+		{
+			Made.Follow = *Told;
+		}
+	}
 	Eye->bCaptureEveryFrame = false;
 	Eye->bCaptureOnMovement = false;
 	Eye->bAlwaysPersistRenderingState = true;
@@ -336,6 +347,46 @@ void ULvScreenFeeds::SetView(int32 Number, bool bStored, const FVector& Location
 			UKismetRenderingLibrary::ClearRenderTarget2D(this, Entry.Value.Picture, FLinearColor::Black);
 		}
 	}
+}
+
+void ULvScreenFeeds::SetPerformer(const FString& Id, const FVector& Foot, double Height, const FVector& Home)
+{
+	Performers.Add(Id, FPerformer{Foot, Home, Height});
+}
+
+TArray<FString> ULvScreenFeeds::WantedPerformers() const
+{
+	TArray<FString> Ids;
+	for (const TPair<FString, FLvStageCamera>& Entry : Cameras)
+	{
+		if (Entry.Value.Follow.IsSet())
+		{
+			Ids.AddUnique(LvToFString(Entry.Value.Follow->who));
+		}
+	}
+	return Ids;
+}
+
+void ULvScreenFeeds::Point(const viz::Follow& Follow, viz::Hand& Hand, const FVector& Foot, double Height, const FVector& Home, double Aspect, double Seconds, FVector& From, FRotator& OutTurn, double& LensNow)
+{
+	const viz::Framing Framing = viz::framing_of(Follow.shot, {Foot.X, Foot.Y, Foot.Z}, Height);
+	const FVector Aim(Framing.aim[0], Framing.aim[1], Framing.aim[2]);
+	if (Follow.along)
+	{
+		// As far from them as it was from their own place: it goes where the hand goes, so that it is no more hurried than that.
+		const std::array<double, 3> At = Hand.step(Framing.aim, Seconds, Follow.pace, 0.0);
+		const FVector Held(At[0], At[1], At[2]);
+		From += FVector(Held.X - Home.X, Held.Y - Home.Y, Foot.Z - Home.Z);
+		OutTurn = (Held - From).Rotation();
+		LensNow = Framing.high > 0.0 ? viz::lens_for(Framing.high, FVector::Distance(Held, From), Aspect) : LensNow;
+		return;
+	}
+	const double Away = FVector::Distance(Aim, From);
+	const double Wide = Framing.high > 0.0 ? Framing.high * Aspect : 2.0 * Away * FMath::Tan(FMath::DegreesToRadians(LensNow * 0.5));
+	const std::array<double, 3> At = Hand.step(Framing.aim, Seconds, Follow.pace, Wide * 0.18);
+	const FVector Held(At[0], At[1], At[2]);
+	OutTurn = (Held - From).Rotation();
+	LensNow = Framing.high > 0.0 ? viz::lens_for(Framing.high, FVector::Distance(Held, From), Aspect) : LensNow;
 }
 
 void ULvScreenFeeds::StepCameras(float DeltaTime)
@@ -365,7 +416,16 @@ void ULvScreenFeeds::StepCameras(float DeltaTime)
 			continue;
 		}
 		const FPlace& Place = Places[One.View - 1];
-		One.Camera->SetActorLocationAndRotation(Place.Location, Place.Rotation);
+		FVector From = Place.Location;
+		FRotator Turn = Place.Rotation;
+		const FPerformer* Whom = One.Follow.IsSet() ? Performers.Find(LvToFString(One.Follow->who)) : nullptr;
+		if (Whom)
+		{
+			double Lens = One.Lens;
+			Point(*One.Follow, One.Hand, Whom->Foot, Whom->Height, Whom->Home, static_cast<double>(Size.X) / Size.Y, DeltaTime, From, Turn, Lens);
+			One.Camera->GetCaptureComponent2D()->FOVAngle = static_cast<float>(Lens);
+		}
+		One.Camera->SetActorLocationAndRotation(From, Turn);
 		if (One.Picture && (One.Picture->SizeX != Size.X || One.Picture->SizeY != Size.Y))
 		{
 			One.Picture->ResizeTarget(Size.X, Size.Y);

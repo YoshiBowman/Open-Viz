@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "vizcore/follow.h"
 
 class AActor;
 class ALvFixtureActor;
@@ -128,6 +129,9 @@ struct LVFIXTURES_API FLvScreenSetting
 	 */
 	int32 Columns = 0;
 	int32 Rows = 0;
+	/** How wide its columns and how high its rows are, in proportion; as many as there are, or empty: all alike (vizcore grid_edges). */
+	std::vector<double> Widths;
+	std::vector<double> Heights;
 	TArray<FLvScreenSection> Sections;
 	bool IsSplit() const { return Columns > 0 && Rows > 0 && Sections.Num() == Columns * Rows; }
 	/** The fixtures (by their ids) this screen stands in for: wherever it shows anything but "fixtures", they are left out. */
@@ -166,9 +170,15 @@ struct LVFIXTURES_API FLvPieceSetting
 	/** Kind "mirror": degrees it leans back. Kind "ball": turns a minute, anticlockwise seen from above. */
 	double Tilt = 0.0;
 	double Spin = 0.0;
+	/** Kind "person": 0 a plain figure, 1 to 6 somebody in clothes (vizcore/pieces.h), in what pose, and the colour of their trousers. */
+	int32 Skin = 0;
+	FString Pose;
+	FLinearColor Lower = FLinearColor(0.012f, 0.014f, 0.022f);
 	/** A PosiStageNet tracker it follows while a show is watched, 0 for none; and whether its height too, or only across the floor. */
 	int32 Tracker = 0;
 	bool bFollowHeight = false;
+	/** The path it walks from its own place while a show is watched, in millimetres and seconds; without points it stands. */
+	viz::WalkPath Walk;
 };
 
 /**
@@ -235,6 +245,8 @@ namespace LvRig
 	 * light and stop beams; like everything else of a show they are transient. A shape is built
 	 * once for every kind, size and colour, however many pieces have it.
 	 */
+	/** The mesh of a set piece, one for all that are alike. A person in clothes walking: `Stride` 0 to 1 through two steps (vizcore/pieces.h); below 0 as it stands. */
+	LVFIXTURES_API UStaticMesh* PieceMesh(const FLvPieceSetting& Setting, double Stride = -1.0);
 	LVFIXTURES_API TArray<ALvSceneryActor*> SpawnPieces(UWorld& World, const TArray<FLvPieceSetting>& Pieces);
 
 	/**

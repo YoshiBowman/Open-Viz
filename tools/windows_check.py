@@ -99,7 +99,7 @@ def the_tools():
 def the_engine():
     engine = oslayer.default_engine()
     editor = oslayer.editor_binary(engine)
-    say("ok" if os.path.exists(editor) else "NOT OK", f"Unreal Engine 5.8: {editor} {'is there' if os.path.exists(editor) else 'is not there (install it with the Epic Games Launcher, or set UE_ROOT)'}")
+    say("ok" if os.path.exists(editor) else "NOT OK", f"Unreal Engine {oslayer.ENGINES}: {editor} {'is there' if os.path.exists(editor) else 'is not there (install it with the Epic Games Launcher, or set UE_ROOT)'}")
     ndi = os.path.join(engine, "Engine", "Plugins", "Media", "NDIMedia", "Binaries", "ThirdParty")
     libraries = [os.path.join(root, name) for root, _, names in os.walk(ndi) for name in names if name.lower().endswith((".dll", ".dylib", ".so"))] if os.path.isdir(ndi) else []
     say("ok" if libraries else "note", f"the engine's NDI library: {libraries[0] if libraries else 'not found: screens will not show NDI streams'}")

@@ -134,7 +134,8 @@ class Stage:
             items.append({"kind": "focus", "id": point["id"], "name": point["name"], "added": True, "at": upright(point["x"], point["y"], point["z"], 0)})
         removed = [{"kind": "fixture", "id": row["uuid"], "name": row["name"], "number": row["id"]} for row in self._removed_fixtures(name)]
         return {"name": name, "items": items, "gone": removed + gone, "unplaced": unplaced, "views": self.stored_views(name), "view_places": self._present_views(self._show_path(name)), "history": self.history(name), "watching": self._watching() == name,
-                "kinds": [{"kind": kind, "label": usual["label"]} for kind, usual in self.PIECES.items()], "models": [entry["name"] for entry in self.models()],
+                "kinds": [{"kind": kind, "label": usual["label"], "group": usual.get("group", "")} for kind, usual in self.PIECES.items()],
+                "poses": [{"pose": pose, "label": label} for pose, label in self.POSES.items()], "models": [entry["name"] for entry in self.models()],
                 "edited": self._edited(path), "scenes": [{"id": scene["id"], "name": scene["name"]} for scene in self._cue_file(path)["scenes"]]}
 
     def _removed_fixtures(self, name):
@@ -220,6 +221,8 @@ class Stage:
                         if row is None:
                             raise Problem("Something that was to move is no longer on this stage.")
                         row["x"], row["y"], row["z"] = moved([row["x"], row["y"], row["z"]], move)
+                        if kind == "piece" and row.get("walk"):    # the path goes with whoever walks it
+                            row["walk"]["points"] = [[round(part, 1) for part in moved([*point, 0.0], move)[:2]] for point in row["walk"]["points"]]
                         if kind != "focus" and move["turn"]:
                             row["turn"] = within(row["turn"] + move["turn"])
                         wrote.add(kind)
@@ -327,6 +330,9 @@ class Stage:
                         if mirror:    # a corner's arms run along its own X and Y: mirrored, along Y and the other way
                             twin.update(x=-row["x"], turn=within((90.0 if row["kind"] == "corner" else 0.0) - row["turn"]))
                         twin["x"], twin["y"], twin["z"] = moved([twin["x"], twin["y"], twin["z"]], move)
+                        if twin.get("walk"):
+                            points = [[-x if mirror else x, y] for x, y in twin["walk"]["points"]]
+                            twin["walk"] = dict(twin["walk"], points=[[round(part, 1) for part in moved([*point, 0.0], move)[:2]] for point in points])
                         copied.append({"kind": "piece", "id": self.add_piece(name, row["kind"], twin)["added"]})
                 elif kind == "screen":
                     twin = dict(mine[ident], id="added-" + secrets.token_hex(8), name=self._next_name(mine[ident]["name"], [row["name"] for row in screens if row["added"]]))

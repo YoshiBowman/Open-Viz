@@ -109,6 +109,23 @@ VIZCORE_API double dimmer_curve(DimmerCurve curve, double level);
 VIZCORE_API const char* dimmer_curve_name(DimmerCurve curve);
 VIZCORE_API bool parse_dimmer_curve(std::string_view name, DimmerCurve& out);
 
+// What a show says of a type's beams where its file says nothing, or says it wrong: how much light
+// the whole fixture gives with everything full, how wide its zoom runs (the beam's full angle at the
+// zoom channel's lowest value and at its highest) and how wide full frost spreads a beam. 0 (both 0
+// for the zoom): as the file has it, and for frost, which no file says, kFrostDegrees.
+constexpr double kFrostDegrees = 20.0;
+struct BeamSetup {
+    double lumens = 0.0;
+    double zoom_from = 0.0, zoom_to = 0.0;    // degrees
+    double frost_degrees = 0.0;
+    bool zooms() const { return zoom_from > 0.0 && zoom_to > 0.0; }
+    bool empty() const { return lumens == 0.0 && !zooms() && frost_degrees == 0.0; }
+    bool operator==(const BeamSetup& other) const {
+        return lumens == other.lumens && zoom_from == other.zoom_from && zoom_to == other.zoom_to && frost_degrees == other.frost_degrees;
+    }
+    bool operator!=(const BeamSetup& other) const { return !(*this == other); }
+};
+
 // How a fixture made of rows of pixels orders them, as its own menu can set it: rows that run
 // end to end the other way, and the rows of one kind trading places (a Color STRIKE M's "Pixel
 // Invert" and "LED Array Swap"). The console addresses its pixels as always; the fixture shows

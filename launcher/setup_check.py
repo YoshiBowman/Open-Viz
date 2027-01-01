@@ -32,11 +32,12 @@ import shutil
 import subprocess
 import sys
 
+from oslayer import ENGINE_VERSIONS, ENGINES
+
 XCODE_STORE = "macappstore://apps.apple.com/app/id497799835"
 EPIC_DOWNLOAD = "https://store.epicgames.com/download"
 VISUAL_STUDIO_DOWNLOAD = "https://visualstudio.microsoft.com/downloads/"
 GIT_LFS = "https://git-lfs.com"
-ENGINE_VERSION = "5.8"
 
 
 class System:
@@ -108,7 +109,7 @@ def _mac(system, repo, engine, facts):
     fits = not (xcode and version and accepted) or accepted[0] <= _numbers(version) <= accepted[1]
     detail = f"{version or 'Xcode'} in {xcode}" if xcode else "From the App Store, with your Apple ID; it is large, so give it a while."
     if not fits:
-        detail = (f"This is {version}, and Unreal Engine {ENGINE_VERSION} accepts Xcode {_written(accepted[0])} to {_written(accepted[1])}: "
+        detail = (f"This is {version}, and Unreal Engine {engine_version(system, engine) or ENGINES} accepts Xcode {_written(accepted[0])} to {_written(accepted[1])}: "
                   "older versions are on developer.apple.com/download/all.")
     out.append(_item("xcode", "Xcode", "Unreal Engine builds the visualizer and its shaders with it.", xcode and fits, detail, ("Get Xcode", "open")))
 
@@ -145,6 +146,15 @@ def _written(numbers):
     return ".".join(str(part) for part in (numbers[:2] if numbers[2] == 0 else numbers))
 
 
+def engine_version(system, engine):
+    """"5.9" for the folder of an Unreal Engine 5.9, as it says in Engine/Build/Build.version, or "" if it does not say."""
+    try:
+        said = json.loads(system.read(os.path.join(engine, "Engine", "Build", "Build.version")))
+        return f"{int(said['MajorVersion'])}.{int(said['MinorVersion'])}"
+    except (ValueError, KeyError, TypeError):
+        return ""
+
+
 def xcode_range(system, engine):
     """The Xcode versions the engine accepts, as it says in Engine/Config/Apple/Apple_SDK.json: (lowest, highest), or None."""
     text = system.read(os.path.join(engine or "", "Engine", "Config", "Apple", "Apple_SDK.json")) if engine else ""
@@ -177,17 +187,20 @@ def _common(system, kind, repo, engine, facts, before):
     out = []
     editor = os.path.join(engine or "", "Engine", "Binaries", *(("Mac", "UnrealEditor.app", "Contents", "MacOS", "UnrealEditor") if kind == "mac"
                                                                  else ("Win64", "UnrealEditor.exe")))
-    has_engine = bool(engine) and system.exists(editor)
+    there = bool(engine) and system.exists(editor)
+    version = engine_version(system, engine) if there else ""
+    arriving = [name for name in facts.get("arriving", ()) if name in ENGINE_VERSIONS and version in ("", name)]
+    has_engine = there and version in ("", *ENGINE_VERSIONS) and not arriving
     epic = facts.get("epic_launcher", "")
-    others = sorted((version for version in facts.get("engines", ()) if version != ENGINE_VERSION), key=_numbers)
-    if epic:
-        detail = f"The Epic Games Launcher is installed. Under Unreal Engine in it, install version {ENGINE_VERSION}. It needs an Epic Games account."
-    else:
-        detail = ("It comes through the Epic Games Launcher, with an Epic Games account. If you have the launcher already, open it yourself and install "
-                  f"version {ENGINE_VERSION} there: this step is done once Unreal is found.")
-    if others:
-        detail += f" Version {others[-1]} is installed, and {ENGINE_VERSION} can be installed beside it."
-    out.append(_item("engine", f"Unreal Engine {ENGINE_VERSION}", "The visualizer runs in it.", has_engine, engine if has_engine else detail,
+    others = sorted({*facts.get("engines", ()), version} - {"", *ENGINE_VERSIONS}, key=_numbers)
+    # The launcher suggests the newest version there is, which need not be one that Openviz has been tried with: said which, and how.
+    detail = (f"Unreal Engine {others[-1]} is installed, but Openviz works with {ENGINES}; several can be installed at once. " if others else "")
+    detail += "The Epic Games Launcher is installed. " if epic else "It comes through the Epic Games Launcher; if you have that already, open it yourself. "
+    detail += (f"Under Unreal Engine in it, install version {ENGINES}: if the launcher suggests a newer one, choose it from the version menu. "
+               "It needs an Epic Games account.")
+    if arriving:
+        detail = f"The Epic Games Launcher is installing Unreal Engine {arriving[-1]}: this step is done once it has finished."
+    out.append(_item("engine", f"Unreal Engine {version if has_engine and version else ENGINES}", "The visualizer runs in it.", has_engine, engine if has_engine else detail,
                      ("Open Epic Games Launcher", "open") if epic else ("Get Epic Games Launcher", "open")))
     core = facts.get("core", "")
     out.append(_item("core", "Openviz Core", "Openviz reads shows and fixtures through it.", core,
@@ -195,7 +208,7 @@ def _common(system, kind, repo, engine, facts, before):
     built, stale = facts.get("built", False), facts.get("stale", [False, ""])
     current = built and not stale[0]
     tools_first = ["first_launch", "metal"] if kind == "mac" else ["visual_studio"]
-    detail = "Built and up to date." if current else (f"Its code has changed since it was built ({stale[1]})." if built
+    detail = "Built and up to date." if current else (stale[1] if built and stale[1].endswith(".") else f"Its code has changed since it was built ({stale[1]})." if built
                                                      else "Not built yet: ten minutes to half an hour, once everything above is done.")
     if not current and facts.get("build_error"):
         detail = facts["build_error"]
@@ -216,7 +229,7 @@ def items(system, kind, repo, engine, facts):
     """Everything to check, in the order it has to be done. `facts` comes from the launcher:
     core (the inspector's path, or ""), built, stale ([bool, why]), git (a Git checkout),
     epic_launcher (its path, or ""), engines (the versions of Unreal Engine that are installed),
-    visual_studio (its folder, or "")."""
+    arriving (those the launcher is still installing), visual_studio (its folder, or "")."""
     if kind == "mac":
         before = _mac(system, repo, engine, facts)
     elif kind == "windows":

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "vizcore/fixture_state.h"
@@ -35,5 +36,33 @@ using CannotDo = std::vector<std::string>;
 // nearest colour of its wheel. `options` are the show's corrections, so that it ends up pointing
 // where it is to be seen pointing.
 VIZCORE_API CannotDo grant(const FixtureModel& model, std::vector<uint8_t>& frame, const Wish& wish, const LookOptions& options);
+
+// A ready-made effect: something a fixture goes round and round in, starting from a look it has.
+struct Round {
+    enum class Kind {
+        Circle, Eight, Across, UpDown, Ballyhoo,    // where it points; `size`: how far to each side, degrees
+        Rainbow, Color,                             // round all hues, `size` their strength (0-1); to `color` and back, `size` of the way
+        Pulse, Chase, Sparkle,                      // its light; `size`: how far down it goes, 0-1
+        Zoom,                                       // narrower and wider, by `size` (0-1) of what its zoom can do
+    };
+    Kind kind = Kind::Circle;
+    double size = 0.0;
+    std::array<double, 3> color = {1, 1, 1};    // linear
+    bool mirrored = false;                      // sideways the other way: for the fixtures on one half of the stage
+};
+VIZCORE_API std::optional<Round::Kind> round_named(std::string_view name);    // "circle", "eight", "across", "updown", "ballyhoo", "rainbow", "color", "pulse", "chase", "sparkle", "zoom"
+
+// One channel of a fixture through one round: its level at moments that divide the round evenly, the first at its beginning.
+struct RoundTrack {
+    std::vector<int> offsets;         // its slots, from 1, most significant first
+    int geometry = -1;                // the part it belongs to (an index into model.geometry()): each pixel of a bar has its own
+    bool runs = true;                 // between two moments the level runs; false: it jumps (a colour wheel)
+    std::vector<uint32_t> values;
+};
+
+// What a round takes of a fixture that stands as `frame` has it; nothing for one that has nothing to do it with.
+// `turned` is how the fixture hangs on the stage (its rotation only counts): "across" is toward stage left and "up" is up
+// for every fixture, however each hangs, so that a row of them moves alike.
+VIZCORE_API std::vector<RoundTrack> round_of(const FixtureModel& model, const std::vector<uint8_t>& frame, const Round& round, const LookOptions& options, const Matrix4& turned);
 
 }  // namespace viz

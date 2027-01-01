@@ -120,6 +120,16 @@ Mesh curved_face(double width, double height, double curve) {
     return mesh;
 }
 
+std::vector<double> grid_edges(int count, const std::vector<double>& sizes) {
+    std::vector<double> edges(1, 0.0);
+    double whole = 0.0;
+    const bool given = count > 0 && sizes.size() == static_cast<size_t>(count) && std::all_of(sizes.begin(), sizes.end(), [](double size) { return std::isfinite(size) && size > 0.0; });
+    for (const double size : sizes) whole += given ? size : 0.0;
+    for (int k = 0; k < count; ++k) edges.push_back(given ? edges.back() + sizes[static_cast<size_t>(k)] / whole : static_cast<double>(k + 1) / count);
+    if (count > 0) edges.back() = 1.0;
+    return edges;
+}
+
 ScreenFace face_part(const ScreenFace& face, double curve, double left, double top, double right, double bottom) {
     ScreenFace part = face;
     part.width = face.width * (right - left);

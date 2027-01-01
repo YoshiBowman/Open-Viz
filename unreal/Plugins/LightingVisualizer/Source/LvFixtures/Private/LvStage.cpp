@@ -92,15 +92,21 @@ ACameraActor* LvStage::Build(UWorld& World, float ExposureCompensation)
 	// ones it seldom picks a larger weight in return. The engine caps that weight at 20 and leaves out what adds less than
 	// a thousandth. Where many coloured lights overlap both take from the dim-looking ones, and red and blue
 	// look dim beside green: a rainbow of 480 pixels, white together, made a green floor (2026-12-30, against
-	// the engine's exact calculation, -LvMegaLights=0). Costs nothing to be measured.
-	const TPair<const TCHAR*, float> Sampling[] = {{TEXT("r.MegaLights.MaxShadingWeight"), 1000.0f}, {TEXT("r.MegaLights.MinSampleWeight"), 1.0e-6f}};
-	for (const TPair<const TCHAR*, float>& One : Sampling)
+	// the engine's exact calculation, -LvMegaLights=0). Costs nothing to be measured. Unreal 5.9 has the second under a
+	// new name and takes the old one for a mistake, so whichever there is first is the one that is set.
+	const auto SetFirst = [](std::initializer_list<const TCHAR*> Names, float Value)
 	{
-		if (IConsoleVariable* Variable = IConsoleManager::Get().FindConsoleVariable(One.Key))
+		for (const TCHAR* Name : Names)
 		{
-			Variable->Set(One.Value, ECVF_SetByCode);
+			if (IConsoleVariable* Variable = IConsoleManager::Get().FindConsoleVariable(Name))
+			{
+				Variable->Set(Value, ECVF_SetByCode);
+				return;
+			}
 		}
-	}
+	};
+	SetFirst({TEXT("r.MegaLights.MaxShadingWeight")}, 1000.0f);
+	SetFirst({TEXT("r.LightCulling.MinSampleWeight"), TEXT("r.MegaLights.MinSampleWeight")}, 1.0e-6f);
 	float BeamResolution = 100.0f;
 	if (FParse::Value(FCommandLine::Get(), TEXT("LvBeamRes="), BeamResolution))
 	{

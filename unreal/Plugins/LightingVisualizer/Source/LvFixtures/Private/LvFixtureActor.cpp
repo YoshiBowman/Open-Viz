@@ -45,10 +45,6 @@ namespace
 		return Next >= Slot ? Next + 1 : Next;
 	}
 
-	// The cone a frost filter at full scatters light into, in degrees: GDTF gives frost only as an
-	// amount, and this is about what a heavy frost does to a beam fixture.
-	constexpr double kFrostDegrees = 20.0;
-
 	const FVector2D* ShadePlaces()
 	{
 		static FVector2D Places[kShadePlaces];
@@ -1253,7 +1249,7 @@ void ALvFixtureActor::Tick(float DeltaSeconds)
 		}
 		R.Model->evaluator().evaluate(R.BreakData, R.Values);
 	}
-	R.Model->resolve(R.Values, R.State, static_cast<viz::DimmerCurve>(TypeDimmerCurve));
+	R.Model->resolve(R.Values, R.State, static_cast<viz::DimmerCurve>(TypeDimmerCurve), TypeBeams);
 	if (!R.Model->pixel_rows().empty())
 	{
 		// Each cell shows what the pixel order puts there: the menu's, what the control channel set, what a live channel says.
@@ -1361,6 +1357,8 @@ void ALvFixtureActor::Tick(float DeltaSeconds)
 			Tint.b *= Glass.b;
 		}
 
+		const double Lumens = R.Model->lumens(Beam.geometry, TypeBeams);    // its file's, where that can be, or its part of what the show says
+
 		// The lens or cell glows: its light spread evenly over its own area, in nits. A spot's lens
 		// is really a thousand times brighter than an LED wall; it is held to a level that blooms
 		// without washing out the picture.
@@ -1368,7 +1366,7 @@ void ALvFixtureActor::Tick(float DeltaSeconds)
 		{
 			const FVector Size = Glow->GetRelativeScale3D();
 			const double Area = FMath::Max(Size.Y * Size.Z * 1e-4, 1e-5);    // square metres; near enough for a disc too
-			const double Nits = FMath::Min(Properties.luminous_flux * Beam.intensity * IntensityScale / (UE_DOUBLE_PI * Area), 40000.0) * Gate;
+			const double Nits = FMath::Min(Lumens * Beam.intensity * IntensityScale / (UE_DOUBLE_PI * Area), 40000.0) * Gate;
 			const FVector4f GlowData(static_cast<float>(Tint.r), static_cast<float>(Tint.g), static_cast<float>(Tint.b), static_cast<float>(Nits));
 			if (!R.Applied[Index].Glow.Equals(GlowData, 1e-3f))
 			{
@@ -1382,7 +1380,7 @@ void ALvFixtureActor::Tick(float DeltaSeconds)
 		{
 			const double FieldAngle = FMath::Clamp(FMath::Max(Beam.field_angle, Beam.beam_angle), 1.0, 160.0);
 			const double SolidAngle = 2.0 * UE_DOUBLE_PI * (1.0 - FMath::Cos(FMath::DegreesToRadians(FieldAngle * 0.5)));
-			R.Candela[Index] = static_cast<float>(Properties.luminous_flux / SolidAngle * Beam.intensity * IntensityScale * Gate);
+			R.Candela[Index] = static_cast<float>(Lumens / SolidAngle * Beam.intensity * IntensityScale * Gate);
 			R.Tint[Index] = FLinearColor(static_cast<float>(Tint.r), static_cast<float>(Tint.g), static_cast<float>(Tint.b));
 			R.Level[Index] = static_cast<float>(Beam.intensity * Gate);
 		}
@@ -2077,7 +2075,7 @@ bool ALvFixtureActor::BuildGateLook(int32 Index, float DeltaSeconds, double Fiel
 	// a soft wash of about that cone, a wide one changes little. The gate's pictures, iris and blades
 	// are spread with it (the materials divide by the widening), and the light is spread as thinly.
 	const double TanOwn = FMath::Tan(FMath::DegreesToRadians(FieldAngle * 0.5));
-	const double TanFrost = FMath::Tan(FMath::DegreesToRadians(kFrostDegrees * 0.5 * Frost));
+	const double TanFrost = FMath::Tan(FMath::DegreesToRadians(Beam.frost_degrees * 0.5 * Frost));
 	const double Widen = FMath::RoundToDouble(FMath::Sqrt(TanOwn * TanOwn + TanFrost * TanFrost) / TanOwn * 64.0) / 64.0;
 	double Spread = Widen;
 	int32 Facets = 0;

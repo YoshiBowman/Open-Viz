@@ -219,7 +219,9 @@ namespace
 		const bool bTypeTilt = Wanted.invert_tilt != Wanted.own_invert_tilt;
 		const uint8 Curve = static_cast<uint8>(Wanted.dimmer);
 		bChanged = bChanged || Fixture.bInvertPan != Wanted.own_invert_pan || Fixture.bInvertTilt != Wanted.own_invert_tilt || Fixture.bTypeInvertPan != bTypePan ||
-			Fixture.bTypeInvertTilt != bTypeTilt || Fixture.PanOffset != Wanted.pan_offset || Fixture.TiltOffset != Wanted.tilt_offset || Fixture.TypeDimmerCurve != Curve;
+			Fixture.bTypeInvertTilt != bTypeTilt || Fixture.PanOffset != Wanted.pan_offset || Fixture.TiltOffset != Wanted.tilt_offset || Fixture.TypeDimmerCurve != Curve ||
+			Fixture.TypeBeams != Wanted.beams;
+		Fixture.TypeBeams = Wanted.beams;
 		Fixture.TypeDimmerCurve = Curve;
 		bChanged = bChanged || Fixture.GetPixelOrder() != Wanted.pixels;
 		Fixture.SetPixelOrder(Wanted.pixels, Wanted.own_pixels);
@@ -441,6 +443,66 @@ bool LvRig::Reconcile(UWorld& World, const FString& MvrPath, const FString& Libr
 	return true;
 }
 
+static viz::SetPiece SetPieceOf(const FLvPieceSetting& Setting)
+{
+	viz::SetPiece Piece = viz::default_piece(LvToStd(Setting.Kind));
+	Piece.width = Setting.Width / 1000.0;
+	Piece.depth = Setting.Depth / 1000.0;
+	Piece.height = Setting.Height / 1000.0;
+	Piece.color[0] = Setting.Colour.R;
+	Piece.color[1] = Setting.Colour.G;
+	Piece.color[2] = Setting.Colour.B;
+	Piece.picture = LvToStd(Setting.Picture);
+	Piece.fullness = Setting.Fullness;
+	Piece.legs = Setting.bLegs;
+	Piece.finish = LvToStd(Setting.Finish);
+	Piece.tilt = Setting.Tilt;
+	Piece.spin = Setting.Spin;
+	Piece.skin = Setting.Skin;
+	Piece.pose = LvToStd(Setting.Pose);
+	Piece.lower[0] = Setting.Lower.R;
+	Piece.lower[1] = Setting.Lower.G;
+	Piece.lower[2] = Setting.Lower.B;
+	return Piece;
+}
+
+UStaticMesh* LvRig::PieceMesh(const FLvPieceSetting& Setting, double Stride)
+{
+	ULvFixtureLibrary* Library = ULvFixtureLibrary::Get();
+	if (!Library)
+	{
+		return nullptr;
+	}
+	viz::SetPiece Piece = SetPieceOf(Setting);
+	Piece.stride = Stride;
+	// One shape for every piece of this kind, size and colour; a model's file once for each way it is read.
+	UStaticMesh* Mesh = nullptr;
+	if (Setting.Kind == TEXT("model"))
+	{
+		const FString Key = FString::Printf(TEXT("model|%s|%s|%s|%s"), *Setting.ModelPath, *Setting.Units, *Setting.Up,
+			*IFileManager::Get().GetTimeStamp(*Setting.ModelPath).ToString());
+		Mesh = Library->GetSceneryMesh(Key, [&Setting]()
+		{
+			return viz::load_model_file(LvToStd(Setting.ModelPath), LvToStd(Setting.Units), LvToStd(Setting.Up));
+		});
+	}
+	else
+	{
+		const FString Key = FString::Printf(TEXT("piece|%.4f|%s|%.0f|%.0f|%.0f|%.2f|%d|%s|%.2f|%.3f|%.3f|%.3f|%d|%s|%s|%s|%s"), Stride, *LvToFString(Piece.kind), Setting.Width, Setting.Depth, Setting.Height,
+			Setting.Fullness, Setting.bLegs ? 1 : 0, *Setting.Finish, Setting.Tilt,
+			Setting.Colour.R, Setting.Colour.G, Setting.Colour.B, Setting.Skin, *Setting.Pose, *Setting.Lower.ToString(), *Setting.Picture,
+			Setting.Picture.IsEmpty() ? TEXT("") : *IFileManager::Get().GetTimeStamp(*Setting.Picture).ToString());
+		Mesh = Library->GetSceneryMesh(Key, [&Piece]()
+		{
+			viz::MeshResult Made;
+			Made.mesh = viz::dressed_piece_mesh(Piece);
+			Made.ok = Made.mesh.triangle_count() > 0;
+			return Made;
+		});
+	}
+	return Mesh;
+}
+
 TArray<ALvSceneryActor*> LvRig::SpawnPieces(UWorld& World, const TArray<FLvPieceSetting>& Pieces)
 {
 	TArray<ALvSceneryActor*> Spawned;
@@ -453,44 +515,8 @@ TArray<ALvSceneryActor*> LvRig::SpawnPieces(UWorld& World, const TArray<FLvPiece
 	Spawn.ObjectFlags |= RF_Transient;
 	for (const FLvPieceSetting& Setting : Pieces)
 	{
-		viz::SetPiece Piece = viz::default_piece(LvToStd(Setting.Kind));
-		Piece.width = Setting.Width / 1000.0;
-		Piece.depth = Setting.Depth / 1000.0;
-		Piece.height = Setting.Height / 1000.0;
-		Piece.color[0] = Setting.Colour.R;
-		Piece.color[1] = Setting.Colour.G;
-		Piece.color[2] = Setting.Colour.B;
-		Piece.picture = LvToStd(Setting.Picture);
-		Piece.fullness = Setting.Fullness;
-		Piece.legs = Setting.bLegs;
-		Piece.finish = LvToStd(Setting.Finish);
-		Piece.tilt = Setting.Tilt;
-		Piece.spin = Setting.Spin;
-		// One shape for every piece of this kind, size and colour; a model's file once for each way it is read.
-		UStaticMesh* Mesh = nullptr;
-		if (Setting.Kind == TEXT("model"))
-		{
-			const FString Key = FString::Printf(TEXT("model|%s|%s|%s|%s"), *Setting.ModelPath, *Setting.Units, *Setting.Up,
-				*IFileManager::Get().GetTimeStamp(*Setting.ModelPath).ToString());
-			Mesh = Library->GetSceneryMesh(Key, [&Setting]()
-			{
-				return viz::load_model_file(LvToStd(Setting.ModelPath), LvToStd(Setting.Units), LvToStd(Setting.Up));
-			});
-		}
-		else
-		{
-			const FString Key = FString::Printf(TEXT("piece|%s|%.0f|%.0f|%.0f|%.2f|%d|%s|%.2f|%.3f|%.3f|%.3f|%s|%s"), *LvToFString(Piece.kind), Setting.Width, Setting.Depth, Setting.Height,
-				Setting.Fullness, Setting.bLegs ? 1 : 0, *Setting.Finish, Setting.Tilt,
-				Setting.Colour.R, Setting.Colour.G, Setting.Colour.B, *Setting.Picture,
-				Setting.Picture.IsEmpty() ? TEXT("") : *IFileManager::Get().GetTimeStamp(*Setting.Picture).ToString());
-			Mesh = Library->GetSceneryMesh(Key, [&Piece]()
-			{
-				viz::MeshResult Made;
-				Made.mesh = viz::dressed_piece_mesh(Piece);
-				Made.ok = Made.mesh.triangle_count() > 0;
-				return Made;
-			});
-		}
+		UStaticMesh* Mesh = PieceMesh(Setting);
+		const viz::SetPiece Piece = SetPieceOf(Setting);
 		if (!Mesh)
 		{
 			continue;
@@ -806,14 +832,14 @@ TArray<ALvScreenActor*> LvRig::SpawnScreens(UWorld& World, const FString& MvrPat
 			return Pieces;
 		}
 		Whole.Show(TEXT("sections"), FString(), 0.0f);
+		const std::vector<double> Across = viz::grid_edges(Setting.Columns, Setting.Widths), Down = viz::grid_edges(Setting.Rows, Setting.Heights);
 		for (int32 Index = 0; Index < Setting.Sections.Num(); ++Index)
 		{
 			const int32 Column = Index % Setting.Columns;
 			const int32 Row = Index / Setting.Columns;
-			const viz::ScreenFace Piece = viz::face_part(Face, Setting.Curve, static_cast<double>(Column) / Setting.Columns, static_cast<double>(Row) / Setting.Rows,
-				(Column + 1.0) / Setting.Columns, (Row + 1.0) / Setting.Rows);
+			const viz::ScreenFace Piece = viz::face_part(Face, Setting.Curve, Across[Column], Down[Row], Across[Column + 1], Down[Row + 1]);
 			const FLvScreenSection& Section = Setting.Sections[Index];
-			if (ALvScreenActor* Actor = Put(Piece, LvSectionId(Whole.ScreenId, Index), FString::Printf(TEXT("%s, section %d"), *Whole.ScreenName, Index + 1), bStopsBeams, Setting.Curve / Setting.Columns))
+			if (ALvScreenActor* Actor = Put(Piece, LvSectionId(Whole.ScreenId, Index), FString::Printf(TEXT("%s, section %d"), *Whole.ScreenName, Index + 1), bStopsBeams, Setting.Curve * (Across[Column + 1] - Across[Column])))
 			{
 				Actor->Show(Section.Source, Section.Value, Section.Nits);
 				Actor->SetPart(Section.Part);

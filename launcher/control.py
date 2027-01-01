@@ -42,6 +42,7 @@ import re
 ACTIONS = {
     "view": ("Show View", "press", "view", "Camera"),
     "projection": ("Orthographic Camera", "switch", "", "Camera"),
+    "follow": ("Follow Performer", "switch", "follow", "Camera"),
     "picture": ("Take Picture", "press", "size", "Camera"),
     "panorama": ("Take 360° Picture", "press", "", "Camera"),
     "record": ("Record Video", "switch", "", "Camera"),
@@ -49,6 +50,8 @@ ACTIONS = {
     "cue_back": ("Previous Cue", "press", "", "Cues"),
     "cue": ("Start Cue", "press", "cue", "Cues"),
     "cue_release": ("Release Cues", "press", "", "Cues"),
+    "blackout": ("Blackout", "switch", "", "Cues"),
+    "master": ("Master", "level", "", "Cues"),
     "timeline_play": ("Play Timeline", "press", "", "Cues"),
     "timeline_pause": ("Pause Timeline", "press", "", "Cues"),
     "timeline_stop": ("Stop Timeline", "press", "", "Cues"),
@@ -131,6 +134,10 @@ def check_action(row):
             value = "0"
         if value not in VIEWS:
             raise ControlError("Views are 1 to 9, the start view, top, front or side.")
+    elif names == "follow":
+        value = _text(value, 200, "Choose whom the camera follows.")
+        if value and not re.fullmatch(r"[A-Za-z0-9-]{1,80}(:[a-z]{2,6}){0,3}", value):
+            raise ControlError("Choose whom the camera follows, and how close.")
     elif names == "size":
         if value not in SIZES:
             raise ControlError("Pictures are as on screen, 4K or 8K.")

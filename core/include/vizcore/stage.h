@@ -29,11 +29,13 @@ VIZCORE_API Mesh fixture_mesh(const FixtureType& fixture, std::string_view root_
 VIZCORE_API std::vector<Mesh> fixture_part_meshes(const FixtureType& fixture, std::string_view root_geometry, const Archive* gdtf,
                                                   const std::vector<int>& moving, size_t max_part = 1500);
 
-// How a fixture is to be read in its show: its own and its type's pan and tilt corrections and dimmer curve.
+// How a fixture is to be read in its show: its own and its type's pan and tilt corrections, its type's dimmer
+// curve, light output, zoom and frost.
 struct LookOptions {
     bool invert_pan = false, invert_tilt = false;
     double pan_offset = 0.0, tilt_offset = 0.0;    // degrees
     DimmerCurve curve = DimmerCurve::Linear;
+    BeamSetup beams;
 };
 
 // Light leaving a fixture in one direction: its lenses that point the same way taken together.

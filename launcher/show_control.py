@@ -8,7 +8,9 @@ after the one before. They are kept beside the show in "<show>.cues.json":
 
   {"scenes": [{"id": "scene-1", "name", "from", "levels": "<the checksum of its levels>"}],
    "cues": [{"id": "cue-1", "number": 1.0, "name", "scene": "scene-1", "fade": 3.0, "follow": null,
-             "effect": {"scene": "scene-2", "seconds": 4.0, "shape": "smooth", "spread": 1.0, "order": "left"}}],
+             "effect": {"scene": "scene-2", "seconds": 4.0, "shape": "smooth", "spread": 1.0, "order": "left"},
+             "effects": [{"kind": "circle", "size": 12.0, "seconds": 4.0, "spread": 1.0, "order": "left", "mirrored": false,
+                          "colour": "#0000ff", "who": ""}]}],
    "loop": false,
    "schedule": [{"id": "event-1", "time": "19:30", "days": [0, ... 6], "action": "start", "cue": "", "on": true}],
    "timeline": {...}}    (timeline.py: the cues along a song)
@@ -25,11 +27,16 @@ between two gobos. A cue may give intensity and position times of their own ("in
 
 A cue may have an effect: for as long as it is in, the rig swings between its scene and another one, each
 fixture a little later than the one before (SHAPES, ORDERS, and `spread`: how much of a wave lies across the rig).
+And it may have up to six ready-made ones (MOVES: a circle, a rainbow, a chase...), each for the whole rig, one group
+("who": "group:<id>") or one fixture type ("type:<spec>"). What such an effect takes of each fixture's channels is the core's
+to say (vizcore_inspect --effects): one round of it, moment by moment, from the look the cue's scene has. The launcher
+asks for that and hands it over with the cue ("rounds", read_rounds); each pixel of a bar has its own place in the wave.
 Two looks that differ in what the heads point at make them sweep, two colours make a colour run, a look and the dark a
 chase: whatever differs between the two is what moves.
 
 Engine is the whole of it, without a clock or a network of its own: it is told the time and answers
-with the universes that changed. Player runs one in real time and sends Art-Net to the visualizer;
+with the universes that changed. Player runs one in real time and sends Art-Net to the visualizer,
+and the same levels to the real rig where that has been switched on (dmx_out.py);
 export() runs one as fast as it will go into a recording (dmx_record.py), which can then be rendered
 to video.
 """
@@ -59,7 +66,22 @@ KEEP_ALIVE = 1.0         # what holds still is said again this often
 RELEASE = 2.0            # seconds a release takes unless told otherwise
 LONGEST_FADE = 3600.0
 SHAPES = ("smooth", "step", "chase", "ramp")    # how it goes from one look to the other and back: see wave()
-ORDERS = ("left", "right", "out", "back", "number", "random")    # who comes first: from the audience's left, its right, the middle, the front, by patch, or anyhow
+ORDERS = ("left", "right", "out", "back", "number", "other", "random")    # who comes first: from the audience's left, its right, the middle, the front, by patch, every other one half a round later, or anyhow
+# The ready-made effects: what each is called, what it is listed under, what its size is in ("deg" to each side, or "%"), and how it usually is.
+MOVES = {
+    "circle": {"label": "Circle", "group": "Movement", "unit": "deg", "size": 12.0, "seconds": 4.0, "spread": 1.0, "order": "left"},
+    "eight": {"label": "Figure Eight", "group": "Movement", "unit": "deg", "size": 15.0, "seconds": 6.0, "spread": 1.0, "order": "left"},
+    "across": {"label": "Side to Side", "group": "Movement", "unit": "deg", "size": 20.0, "seconds": 5.0, "spread": 0.5, "order": "left"},
+    "updown": {"label": "Up and Down", "group": "Movement", "unit": "deg", "size": 15.0, "seconds": 4.0, "spread": 1.0, "order": "left"},
+    "ballyhoo": {"label": "Ballyhoo", "group": "Movement", "unit": "deg", "size": 30.0, "seconds": 9.0, "spread": 1.0, "order": "random"},
+    "rainbow": {"label": "Rainbow", "group": "Colour", "unit": "%", "size": 1.0, "seconds": 8.0, "spread": 1.0, "order": "left"},
+    "color": {"label": "To Another Colour", "group": "Colour", "unit": "%", "size": 1.0, "seconds": 4.0, "spread": 1.0, "order": "left"},
+    "pulse": {"label": "Pulse", "group": "Intensity", "unit": "%", "size": 0.8, "seconds": 3.0, "spread": 1.0, "order": "left"},
+    "chase": {"label": "Chase", "group": "Intensity", "unit": "%", "size": 1.0, "seconds": 2.0, "spread": 1.0, "order": "left"},
+    "sparkle": {"label": "Sparkle", "group": "Intensity", "unit": "%", "size": 1.0, "seconds": 5.0, "spread": 1.0, "order": "random"},
+    "zoom": {"label": "Zoom In and Out", "group": "Beam", "unit": "%", "size": 0.5, "seconds": 4.0, "spread": 1.0, "order": "left"},
+}
+MOST_MOVES = 6           # ready-made effects of one cue
 MOST_SCENES, MOST_CUES, MOST_EVENTS = 500, 1000, 50
 MOST_UNUSED = 60         # levels no scene speaks of any more that are kept for undo (which goes back 50 steps)
 DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
@@ -142,6 +164,82 @@ def check_effect(effect, scenes):
             "shape": effect.get("shape", "smooth"), "spread": round(_number(effect.get("spread", 1.0), 0, 8, "The wave across the rig is between 0 (all together) and 8 waves."), 3), "order": effect.get("order", "left")}
 
 
+def check_move(entry):
+    """One of a cue's ready-made effects, checked and tidied."""
+    kind = entry.get("kind") if isinstance(entry, dict) else None
+    if kind not in MOVES:
+        raise CueError("Choose one of the ready-made effects.")
+    usual = MOVES[kind]
+    if entry.get("order", usual["order"]) not in ORDERS:
+        raise CueError("Choose in which order the fixtures follow.")
+    most, said = (90, "The size is up to 90 degrees to each side.") if usual["unit"] == "deg" else (1, "The size is up to 100%.")
+    colour, who = entry.get("colour", "#0000ff"), entry.get("who", "")
+    if not isinstance(colour, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", colour):
+        raise CueError("Choose a colour.")
+    if not isinstance(who, str) or len(who) > 400 or not (who == "" or re.match(r"(group|type):.", who)):
+        raise CueError("Choose which fixtures the effect is for.")
+    if not isinstance(entry.get("mirrored", False), bool):
+        raise CueError("An effect is mirrored or not.")
+    return {"kind": kind, "size": round(_number(entry.get("size", usual["size"]), 0.001, most, said), 4),
+            "seconds": round(_number(entry.get("seconds", usual["seconds"]), 0.2, 3600, "An effect takes from 0.2 seconds to an hour for each round."), 2),
+            "spread": round(_number(entry.get("spread", usual["spread"]), 0, 8, "The wave across the rig is between 0 (all together) and 8 waves."), 3),
+            "order": entry.get("order", usual["order"]), "mirrored": entry.get("mirrored", False), "colour": colour.lower(), "who": who}
+
+
+def check_moves(moves):
+    if moves is None:
+        return []
+    if not isinstance(moves, list) or len(moves) > MOST_MOVES:
+        raise CueError(f"A cue can have up to {MOST_MOVES} ready-made effects.")
+    return [check_move(entry) for entry in moves]
+
+
+def linear(colour):
+    """"#ff8000" as light: red, green and blue from 0 to 1."""
+    parts = [int(colour[at:at + 2], 16) / 255 for at in (1, 3, 5)]
+    return [part / 12.92 if part <= 0.04045 else ((part + 0.055) / 1.055) ** 2.4 for part in parts]
+
+
+def read_rounds(text):
+    """What vizcore_inspect --effects says, {effect's name: [(places, runs, levels, (fixture, part, x, y)), ...]}: a
+    channel each, its places as Rig has them, its levels at moments that divide a round evenly."""
+    out, known = {}, {}
+    for line in text.splitlines():
+        parts = line.split("\t")
+        try:
+            if parts[0] != "track" or len(parts) != 11:
+                continue
+            start = (int(parts[3]) - 1) * 512 + int(parts[4]) - 1
+            places = tuple(((start + int(offset) - 1) // 512 + 1, (start + int(offset) - 1) % 512) for offset in parts[5].split("+"))
+            wide = 2 * len(places)
+            if parts[10] not in known:    # fixtures that stand alike move alike: one list for all of them
+                known[parts[10]] = tuple(int(parts[10][at:at + wide], 16) for at in range(0, len(parts[10]) - wide + 1, wide))
+            where = (float(parts[8]), float(parts[9])) if parts[8] and parts[9] else (None, None)
+        except ValueError:
+            continue
+        if len(known[parts[10]]) >= 2:
+            out.setdefault(parts[1], []).append((places, parts[6] == "r", known[parts[10]], (parts[2], int(parts[7]), *where)))
+    return out
+
+
+def lateness(rows, order):
+    """How much later each of some things on the stage comes, 0 to 1, in an order. rows: (a name of its own, x, y),
+    the place None where it has none."""
+    if order == "random":
+        return [int(hashlib.sha1(str(row[0]).encode("utf-8")).hexdigest()[:8], 16) / 0xFFFFFFFF for row in rows]
+    if order == "other":
+        return [index % 2 * 0.5 for index in range(len(rows))]
+    axis = 2 if order == "back" else 1
+    placed = [row[axis] for row in rows if row[axis] is not None]
+    if order == "number" or not placed:
+        return [index / max(len(rows), 1) for index in range(len(rows))]    # the last just before the first comes round again
+    low, reach, out = min(placed), max(placed) - min(placed), []
+    for row in rows:
+        share = 0.0 if row[axis] is None or reach < 1.0 else (row[axis] - low) / reach    # the rig file's X runs to stage left, the audience's right
+        out.append(1.0 - share if order == "right" else abs(share * 2 - 1) if order == "out" else share)
+    return out
+
+
 def wave(shape, turn):
     """How far toward the other look at a place in a round (whole numbers begin one): 0 to 1."""
     turn %= 1.0
@@ -173,7 +271,8 @@ def check_cue(entry, scenes):
             "fade": round(_number(entry.get("fade", 3.0), 0, LONGEST_FADE, "A fade takes from 0 seconds to an hour."), 2),
             **{key: None if entry.get(key) is None else round(_number(entry[key], 0, LONGEST_FADE, "A fade takes from 0 seconds to an hour."), 2) for key in OWN_FADES.values()},
             "follow": None if follow is None else round(_number(follow, 0, 86400, "A cue follows after 0 seconds to a day, or on Go."), 2),
-            "effect": check_effect(entry.get("effect"), scenes)}
+            "effect": check_effect(entry.get("effect"), scenes),
+            "effects": check_moves(entry.get("effects"))}
 
 
 def check_event(entry, cues):
@@ -232,7 +331,7 @@ def read_file(kept):
             try:
                 cue = check_cue(entry, scenes)
             except CueError:
-                cue = check_cue(dict(entry, effect=None), scenes)    # an effect whose other scene is gone: the cue without it
+                cue = check_cue(dict(entry, effect=None, effects=None), scenes)    # an effect whose other scene is gone: the cue without it
             out["cues"].append(dict(cue, id=entry["id"]))
         except CueError:
             continue
@@ -264,6 +363,7 @@ class Rig:
         self.owner = {}     # (universe, slot from 0): which of them it belongs to
         self.fading = []    # one entry a channel: ((universe, slot from 0), ...), most significant byte first
         self.kind = {}      # such an entry: "i" intensity, "p" position; the rest is not in it
+        self.under = set()  # those of the first kind that have another dimmer over them: a cell's, under the head's
         listed = []
         for line in text.splitlines():
             parts = line.split("\t")
@@ -285,26 +385,50 @@ class Rig:
                     listed = [tuple(self._at(start, int(offset) - 1) for offset in channel.split("+")) for channel in parts[4].split(",")]
                     self.fading.extend(listed)
                 elif parts[0] == "kinds" and len(parts) == 5 and len(parts[4]) == len(listed):    # of the line before
-                    self.kind.update((places, kind) for places, kind in zip(listed, parts[4]) if kind in OWN_FADES)
+                    self.kind.update((places, "i" if kind == "d" else kind) for places, kind in zip(listed, parts[4]) if kind == "d" or kind in OWN_FADES)
+                    self.under.update(places for places, kind in zip(listed, parts[4]) if kind == "d")
             except ValueError:
                 continue
+        self._dimmers = None
+
+    @staticmethod
+    def _value(look, places):
+        """A channel's level in a look, its bytes as one number."""
+        value = 0
+        for universe, slot in places:
+            value = value << 8 | (look[universe][slot] if universe in look else 0)
+        return value
+
+    def dimmers(self):
+        """{universe: [(places, their level at rest)]}: the channels the master works on. A fixture's dimmers;
+        one without any is dimmed by what lights it, its colours."""
+        if self._dimmers is None:
+            has = {self.owner.get(places[0]) for places, kind in self.kind.items() if kind == "i"}
+            self._dimmers = {}
+            for places in self.fading:
+                if places in self.under or self.kind.get(places) != "i" and (self.owner.get(places[0]) in has or self._value(self.home, places) == self._value(self.full, places)):
+                    continue
+                for universe in {universe for universe, _ in places}:
+                    self._dimmers.setdefault(universe, []).append((places, self._value(self.home, places)))
+        return self._dimmers
+
+    def dimmed(self, look, universe, share):
+        """A universe of a look with every fixture's intensity at a share of what the look has: 0 is dark."""
+        out = bytearray(look[universe])
+        if share >= 1:
+            return bytes(out)
+        for places, rest in self.dimmers().get(universe, ()):
+            value = round(rest + (self._value(look, places) - rest) * share)
+            for at, slot in reversed(places):
+                if at == universe:
+                    out[slot] = value & 0xFF
+                value >>= 8
+        return bytes(out)
 
     def turns(self, which, order):
         """How much later each of some fixtures (numbers of `fixtures`) comes, 0 to 1, in an order."""
         which = sorted(which)
-        if order == "random":
-            return {index: int(hashlib.sha1(self.fixtures[index][0].encode("utf-8")).hexdigest()[:8], 16) / 0xFFFFFFFF for index in which}
-        axis = 2 if order == "back" else 1
-        placed = [index for index in which if self.fixtures[index][axis] is not None]
-        if order == "number" or not placed:
-            return {index: at / max(len(which), 1) for at, index in enumerate(which)}    # the last just before the first comes round again
-        low, high = min(self.fixtures[index][axis] for index in placed), max(self.fixtures[index][axis] for index in placed)
-        reach, out = high - low, {}
-        for index in which:
-            place = self.fixtures[index][axis]
-            share = 0.0 if place is None or reach < 1.0 else (place - low) / reach    # the rig file's X runs to stage left, the audience's right
-            out[index] = 1.0 - share if order == "right" else abs(share * 2 - 1) if order == "out" else share
-        return out
+        return dict(zip(which, lateness([self.fixtures[index] for index in which], order)))
 
     @staticmethod
     def _start(parts):
@@ -337,14 +461,26 @@ class Engine:
         self.changed = set(self.now)
         self.set_cues(cues, scenes, loop)
 
+    def begin_with(self, levels):
+        """Before the first cue: what is on stage already ({universe: levels}), for it to come in from there."""
+        for universe, data in levels.items():
+            self.now[universe] = bytearray(whole(bytes(data))[:512])
+        self.changed = set(self.now)
+
     def set_cues(self, cues, scenes, loop=False):
         """The list as it now is; one that is being changed while it runs goes on from where it stands."""
         self.cues = sorted(cues, key=lambda cue: cue["number"])
         self.scenes = scenes     # id -> {universe: levels}
         self.loop = loop
         cue = self.cue(self.at) if not self.releasing else None
-        if cue and (cue.get("effect") or self.effect) and (self.effect or {}).get("said") != cue.get("effect"):
+        if cue and (self._effects_of(cue) or self.effect) and (self.effect or {}).get("said") != self._effects_of(cue):
             self._set_effect(cue, settled=True)    # changed while it runs: seen at once
+
+    @staticmethod
+    def _effects_of(cue):
+        """What a cue has of effects, to tell whether it has changed; None for none."""
+        said = (cue.get("effect"), cue.get("effects") or [], cue.get("rounds_of"))
+        return said if said[0] or said[1] else None
 
     def cue(self, ident):
         return next((cue for cue in self.cues if cue["id"] == ident), None)
@@ -384,11 +520,11 @@ class Engine:
         cue = self.cue(ident)
         if cue is None:
             return None
-        self.at, self.at_number, self.began, self.releasing, self.done = ident, cue["number"], now, False, False
         self._run(now)
-        self._swing(now)     # as far as it had come: from there the new look fades in
+        self._swing(now)     # as far as it had come, by the cue that goes: from there the new look fades in
+        self.at, self.at_number, self.began, self.releasing, self.done = ident, cue["number"], now, False, False
         self.effect = None
-        before = {universe: bytes(levels) for universe, levels in self.now.items()} if cue.get("effect") else None
+        before = {universe: bytes(levels) for universe, levels in self.now.items()} if self._effects_of(cue) else None
         self._fade_to(self.scenes.get(cue["scene"], {}), cue["fade"], now, cue)
         if before is not None:
             self._set_effect(cue, before)
@@ -399,15 +535,17 @@ class Engine:
         comes. `before`: the levels the cue's own fade comes from."""
         self.effect, effect = None, cue.get("effect")
         ours, other = self.scenes.get(cue["scene"], {}), self.scenes.get((effect or {}).get("scene"), {})
-        if not effect:
-            if settled:
-                self._fade_to(ours, 0.0, self.began)
+        if settled:
+            self._fade_to(ours, 0.0, self.began)    # what an effect that is gone, or another now, had moved
+        if not self._effects_of(cue):
             return
+        rounds, taken = self._lay_rounds(cue, before, settled)
         ours, other = ({universe: whole(bytes(levels)) for universe, levels in look.items()} for look in (ours, other))
-        smooth, taken = [], set()
-        for places in self.rig.fading:
+        smooth = []
+        for places in self.rig.fading if effect else ():
+            mine = places[0] in taken
             taken.update(places)
-            if any(universe not in ours or universe not in other for universe, _ in places):
+            if mine or any(universe not in ours or universe not in other for universe, _ in places):
                 continue
             here = there = start = 0
             for universe, slot in places:
@@ -416,15 +554,34 @@ class Engine:
             if here != there:
                 smooth.append((places, start, here, there))
         jumps = [((universe, slot), ours[universe][slot], other[universe][slot]) for universe in ours if universe in other for slot in range(512)
-                 if ours[universe][slot] != other[universe][slot] and (universe, slot) not in taken]
-        turns = self.rig.turns({self.rig.owner[places[0]] for places, *_ in smooth if places[0] in self.rig.owner} | {self.rig.owner[place] for place, *_ in jumps if place in self.rig.owner}, effect["order"])
+                 if ours[universe][slot] != other[universe][slot] and (universe, slot) not in taken] if effect else []
+        turns = {} if not effect else self.rig.turns({self.rig.owner[places[0]] for places, *_ in smooth if places[0] in self.rig.owner} | {self.rig.owner[place] for place, *_ in jumps if place in self.rig.owner}, effect["order"])
         late = lambda place: turns.get(self.rig.owner.get(place), 0.0) * effect["spread"]
-        self.effect = {"said": effect,
+        self.effect = {"said": self._effects_of(cue), "rounds": rounds,
                        "smooth": [(places, start, here, there, late(places[0]), 0.0 if settled else self._own(places, cue["fade"], cue)) for places, start, here, there in smooth],
                        "jumps": [(place, here, there, late(place)) for place, here, there in jumps]}
         if self.fade:    # what the effect moves, it also fades in
-            moving = {places for places, *_ in smooth}
+            moving = {places for places, *_ in smooth} | {places for *_, rows in rounds for places, *_ in rows}
             self.fade["moves"] = [move for move in self.fade["moves"] if move[0] not in moving]
+
+    def _lay_rounds(self, cue, before, settled):
+        """A cue's ready-made effects, laid out: [(how late, seconds a round takes, how long it fades in, [[places, runs,
+        levels, the level it comes from, the level last given], ...])], and the places they have taken. Of two that move
+        one channel the later has it."""
+        taken, groups = set(), {}
+        for move, tracks in reversed(list(zip(cue.get("effects") or (), cue.get("rounds") or ()))):
+            parts = list(dict.fromkeys(where for *_, where in tracks))
+            late = dict(zip(parts, lateness([((fixture, part), x, y) for fixture, part, x, y in parts], move["order"])))
+            for places, runs, levels, where in tracks:
+                if places[0] in taken or any(universe not in self.now for universe, _ in places):
+                    continue
+                taken.update(places)
+                start = 0
+                for universe, slot in places:
+                    start = start << 8 | (before if before and universe in before else self.now)[universe][slot]
+                length = 0.0 if settled else self._own(places, cue["fade"], cue)
+                groups.setdefault((round(late[where] * move["spread"], 5), move["seconds"], length), []).append([places, runs, levels, start, None])
+        return [(*key, rows) for key, rows in groups.items()], taken
 
     def _swing(self, now):
         """Puts what the effect moves where it is at a moment."""
@@ -432,7 +589,28 @@ class Engine:
         if not effect:
             return
         since = max(now - self.began, 0.0)
-        shape, rounds, far = effect["said"]["shape"], since / effect["said"]["seconds"], {}
+        for late, seconds, length, rows in effect["rounds"]:
+            turn, share = (since / seconds - late) % 1.0, 1.0 if since >= length else since / length
+            for row in rows:
+                places, runs, levels, start, last = row
+                at = turn * len(levels)
+                index = min(int(at), len(levels) - 1)
+                value = levels[index]
+                if runs:
+                    value += (levels[index + 1 - len(levels)] - value) * (at - index)
+                    if share < 1.0:
+                        value = start + (value - start) * share
+                    value = int(value + 0.5)
+                if value == last:
+                    continue
+                row[4] = value
+                for universe, slot in reversed(places):
+                    self.now[universe][slot] = value & 0xFF
+                    self.changed.add(universe)
+                    value >>= 8
+        if not effect["said"][0]:
+            return
+        shape, rounds, far = effect["said"][0]["shape"], since / effect["said"][0]["seconds"], {}
         for places, start, here, there, late, length in effect["smooth"]:
             share = 1.0 if since >= length else since / length
             if late not in far:
@@ -537,10 +715,21 @@ class Engine:
         return state
 
 
-class Player(threading.Thread):
-    """An engine in real time, sending what changes to `to` as Art-Net."""
+class Grade:
+    """The master and the blackout over all cues, for as long as Openviz runs."""
 
-    def __init__(self, engine, to=("127.0.0.1", ARTNET_PORT), ended=None, tell=None, clock=None):
+    def __init__(self):
+        self.master, self.blackout = 1.0, False
+
+    @property
+    def share(self):
+        return 0.0 if self.blackout else self.master
+
+
+class Player(threading.Thread):
+    """An engine in real time, sending what changes to `to` as Art-Net, and through `output` (dmx_out.Output) to the rig."""
+
+    def __init__(self, engine, to=("127.0.0.1", ARTNET_PORT), ended=None, tell=None, clock=None, output=None, grade=None):
         super().__init__(daemon=True)
         self.engine = engine
         self.to = to
@@ -548,8 +737,17 @@ class Player(threading.Thread):
         self.tell = tell          # called with each view a timeline comes to, from this thread
         self.clock = clock        # called with Timeline.clock() whenever that changes, and with None when it is over
         self.sent = 0
+        self.output = output
+        self.grade = grade or Grade()
+        self.handing_over = False    # another player goes on where this one stops: its streams to the rig are not ended
+        self._output_lock = threading.Lock()
         self._lock = threading.Lock()
         self._halt = threading.Event()
+
+    def set_output(self, output):
+        """The way out to the rig from now on, or None. The one before is let go of when this returns."""
+        with self._output_lock:
+            self.output = output
 
     def ask(self, what, *arguments):
         """go, back, start (a cue's id), release or set_cues, as Engine has them, or what a Timeline
@@ -564,8 +762,9 @@ class Player(threading.Thread):
         with self._lock:
             return self.engine.state(time.monotonic())
 
-    def stop(self):
+    def stop(self, handing_over=False):
         """At once, leaving the last look where it is."""
+        self.handing_over = handing_over
         self._halt.set()
         if threading.current_thread() is not self:
             self.join(timeout=5)
@@ -573,17 +772,30 @@ class Player(threading.Thread):
     def run(self):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sequence, said, clocked = {}, {}, None
+        share, output = self.grade.share, None    # as last sent
         try:
             while not self._halt.is_set():
                 began = time.monotonic()
+                regraded, share = self.grade.share != share, self.grade.share
                 with self._lock:
                     changed = self.engine.step(began)
+                    now = self.engine.now
+                    look = lambda universe: self.engine.rig.dimmed(now, universe, share) if share < 1 else bytes(now[universe])
+                    if regraded or share < 1:
+                        changed = {universe: look(universe) for universe in (now if regraded else changed)}
                     done = self.engine.done
                     views = self.engine.take_views() if self.tell and hasattr(self.engine, "take_views") else ()
                     runs = self.engine.clock() if self.clock and hasattr(self.engine, "clock") else None
-                    for universe, levels in self.engine.now.items():
+                    news = dict(changed)
+                    for universe in now:
                         if universe not in changed and began - said.get(universe, -1e9) >= KEEP_ALIVE:
-                            changed[universe] = bytes(levels)
+                            changed[universe] = look(universe)
+                    everything = {universe: look(universe) for universe in now} if self.output is not output else news
+                with self._output_lock:
+                    if self.output is not output:
+                        output, news = self.output, everything    # switched on just now: the rig is given the whole look
+                    if output:
+                        output.send(news, began)
                 if runs != clocked:
                     clocked = runs
                     self.clock(runs)
@@ -602,6 +814,9 @@ class Player(threading.Thread):
                 self._halt.wait(max(1.0 / RATE - (time.monotonic() - began), 0.001))
         finally:
             sock.close()
+            with self._output_lock:
+                if self.output and not self.handing_over:
+                    self.output.finish()
             if self.clock:
                 self.clock(None)
             if self.ended:

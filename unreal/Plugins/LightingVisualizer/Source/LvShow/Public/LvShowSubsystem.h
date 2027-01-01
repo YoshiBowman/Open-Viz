@@ -4,6 +4,7 @@
 #include "LvRig.h"
 #include "Subsystems/WorldSubsystem.h"
 #include "vizcore/camera_path.h"
+#include "vizcore/follow.h"
 #include "LvShowSubsystem.generated.h"
 
 class ALvFixtureActor;
@@ -102,9 +103,9 @@ DECLARE_MULTICAST_DELEGATE_OneParam(FLvShowReadyToEdit, const FBox&);
  * and the middle button slide it. T, F and L show the rig as a plot does, orthographic: from above,
  * from the house, and from stage left.
  *
- *   -LvCommands=<file>        Openviz's word to a visualizer that is open, as JSON {"serial", "command", "value"}: looked at
- *                             several times a second and done when the serial changes. "view" with "1" to "9", "0", "top",
- *                             "front" or "side"; "store" with "1" to "9"; "projection" with "orthographic", "perspective" or "toggle"; "picture" with "" (as on screen) or "3840x2160";
+ *   -LvCommands=<file>        Openviz's word to a visualizer that is open, as JSON {"serial", "command", "value"}, and under
+ *                             "all" the last dozen of them: looked at several times a second, and each done whose serial is new. "view" with "1" to "9", "0", "top",
+ *                             "front" or "side"; "store" with "1" to "9"; "projection" with "orthographic", "perspective" or "toggle"; "follow" with whom and how ("piece-3:waist:smooth:stay", vizcore/follow.h) or "off"; "picture" with "" (as on screen) or "3840x2160";
  *                             "panorama" with the stitched picture's width ("8192"): six views, logged "panorama: views saved";
  *                             "record" with "start" or "stop": a video of the window, into -LvVideos.
  *   -LvVideos=<folder>        where videos recorded while watching go
@@ -113,6 +114,9 @@ DECLARE_MULTICAST_DELEGATE_OneParam(FLvShowReadyToEdit, const FBox&);
  *                             with only the recording's levels heard; then quit. The camera is at -LvRenderView=<0..9>
  *                             (a stored view, 0 the start), or follows -LvRenderPath=<view@seconds,...>, easing from
  *                             each view to the next ("1@0,1@4,3@8": view 1, held four seconds, then to view 3 by eight).
+ *                             -LvRenderFollow=<whom and how@seconds,...>: from there on it is turned to a performer, or travels along with them
+ *                             ("piece-3:waist:smooth:stay@0,off@12")
+ *   -LvFollow=<whom and how>  follow a performer from two seconds in on, for checks
  *
  * What happened is logged in lines starting "LvShow:", which the launcher reads.
  *
@@ -210,6 +214,48 @@ private:
 		bool bSaid = false;          // logged once that it follows
 	};
 	TArray<FFollower> Followers;
+	// Performers: every set piece added in Openviz, by its id, for cameras to follow; those with a path of their
+	// own (vizcore/follow.h) walk it while watched, by the timeline's clock where one plays, and in a video by its own.
+	struct FPerformer
+	{
+		TWeakObjectPtr<class ALvSceneryActor> Actor;
+		FString Name;
+		viz::WalkPath Walk;
+		double X = 0.0;              // their own place and turn, in the rig file's terms
+		double Y = 0.0;
+		double Z = 0.0;
+		double Turn = 0.0;
+		double Facing = 0.0;         // the turn they have now
+		double Height = 175.0;       // centimetres
+		bool bPerson = false;        // turns the way it walks; anything else is moved as it stands
+		bool bTracked = false;       // a tracking system moves it instead
+		// Somebody in clothes takes steps: the figure standing, then at each moment of a stride, and how far they have walked.
+		TArray<UStaticMesh*> Steps;    // kept alive by the fixture library, which has them all
+		FVector2D Was = FVector2D::ZeroVector;
+		double Walked = 0.0;
+		double Still = 1.0;          // seconds since they last moved
+		int32 Shown = 0;
+	};
+	TMap<FString, FPerformer> Performers;
+	double WalkTime() const;
+	void WalkPerformers(double Seconds, double DeltaTime);
+	void TellPerformers();
+	FVector HomeOf(const FPerformer& Performer) const;
+	// The window's own camera following one of them (Openviz's word "follow", -LvFollow=, and in a video -LvRenderFollow=).
+	TOptional<viz::Follow> Following;
+	viz::Hand FollowHand;
+	FVector FollowFrom = FVector::ZeroVector;    // where the camera stands, or for one that travels along, would if they were at home
+	double FollowLens = 90.0;                    // degrees across, eased from the lens it had
+	double FollowLensBefore = 90.0;
+	FString FollowOnStart;
+	TArray<TPair<double, FString>> RenderFollows;    // in a video: from when on whom ("off": nobody), in the order of their times
+	int32 RenderFollowing = -1;                  // which of them holds
+	FVector RenderFollowShift = FVector::ZeroVector;    // for one that travels along: where they stood when it began, back to their own place
+	double RenderFollowed = -1.0;                // the video's moment the camera was last pointed for
+	void BeginFollow(const viz::Follow& Follow, const FPerformer& Whom, const FVector& From, const FRotator& Turn, bool bCut);
+	void StartFollowing(const FString& Value);
+	void StopFollowing();
+	void PointAtPerformer(APlayerController& Controller, APawn& Pawn, const viz::Follow& Follow, FVector From, double Seconds, bool bEaseLens);
 	TArray<TWeakObjectPtr<class ALvSceneryActor>> People;    // added pieces that are people: not surfaces to read light on
 
 	// Light levels (the M key, or Openviz's word "meter"): what the beams give on the floor and on
@@ -333,8 +379,9 @@ private:
 	void FollowSelection();
 	void MarkSelected();
 	FString CommandsFile;            // Openviz's word to an open visualizer: views to go to, pictures to take
-	FDateTime CommandsStamp;
-	int64 CommandSerial = -1;
+	FString CommandsText;            // the file as last read: its time only says in which second it changed
+	int64 CommandSerial = -1;        // the last of them that was done
+	void DoCommand(const FString& Command, const FString& Value);
 	double NextCommandsLook = 0.0;
 	// Orthographic (2026-10-28): not the engine's orthographic camera, whose parallel rays the beam shader
 	// does not know, but the ordinary one far back along the view through a lens so narrow that nothing

@@ -199,6 +199,34 @@ bool set_color(const FixtureModel& model, std::vector<uint8_t>& frame, std::arra
     return done;
 }
 
+// A head's own light: where it leaves and which way, as the first of its beams has it.
+struct Head {
+    const FixtureModel& model;
+    const std::vector<int> moving;
+    Matrix4 rest;                // from the last part that moves down to the beam nothing turns: that much is the same whatever the head does
+    size_t part = 0;
+    bool found = false;
+
+    explicit Head(const FixtureModel& of) : model(of), moving(moving_parts(of)) {
+        const std::vector<GeometryInstance>& tree = model.geometry();
+        for (size_t i = 0; i < tree.size() && !found; ++i) {
+            if (tree[i].geometry->type != GeometryType::Beam && tree[i].geometry->type != GeometryType::Laser) continue;
+            rest = tree[i].local;
+            for (int above = tree[i].parent; above >= 0 && !found; above = tree[static_cast<size_t>(above)].parent) {
+                const auto at = std::find(moving.begin(), moving.end(), above);
+                found = at != moving.end();
+                if (found) part = static_cast<size_t>(at - moving.begin());
+                else rest = multiply(tree[static_cast<size_t>(above)].local, rest);
+            }
+            break;
+        }
+    }
+    // The beam's own coordinates in the fixture's, with the fixture as `frame` has it: it leaves along -Z.
+    Matrix4 beam(const std::vector<uint8_t>& frame, const LookOptions& options) const {
+        return multiply(fixture_look(model, moving, frame.data(), frame.size(), options).parts[part], rest);
+    }
+};
+
 // Turns a head until its light passes through a place. Seen from outside, whatever its axes and the show's
 // corrections are: how far off it points is measured and brought down.
 bool set_aim(const FixtureModel& model, std::vector<uint8_t>& frame, const std::array<double, 3>& target, const LookOptions& options) {
@@ -207,28 +235,8 @@ bool set_aim(const FixtureModel& model, std::vector<uint8_t>& frame, const std::
     if (pans.empty() && tilts.empty()) return false;
     std::vector<uint8_t> lit = frame;
     model.set_dimmers(lit, 1.0);
-    // The parts of the head's own light: where it leaves and which way, as the first of its beams has it.
-    const std::vector<int> moving = moving_parts(model);
-    const std::vector<GeometryInstance>& tree = model.geometry();
-    int beam = -1;
-    for (size_t i = 0; i < tree.size() && beam < 0; ++i) {
-        if (tree[i].geometry->type == GeometryType::Beam || tree[i].geometry->type == GeometryType::Laser) beam = static_cast<int>(i);
-    }
-    if (beam < 0) return false;
-    // From the last part that moves down to the beam nothing turns: that much is the same whatever the head does.
-    Matrix4 rest = tree[static_cast<size_t>(beam)].local;
-    int above = tree[static_cast<size_t>(beam)].parent;
-    size_t part = moving.size();
-    while (above >= 0) {
-        const auto found = std::find(moving.begin(), moving.end(), above);
-        if (found != moving.end()) {
-            part = static_cast<size_t>(found - moving.begin());
-            break;
-        }
-        rest = multiply(tree[static_cast<size_t>(above)].local, rest);
-        above = tree[static_cast<size_t>(above)].parent;
-    }
-    if (part == moving.size()) return false;    // its beam hangs on nothing that moves
+    const Head head(model);
+    if (!head.found) return false;    // its beam hangs on nothing that moves
     struct Range {
         double low, high;
         double middle() const { return (low + high) / 2.0; }
@@ -244,8 +252,7 @@ bool set_aim(const FixtureModel& model, std::vector<uint8_t>& frame, const std::
     // How far off the place its light passes, in radians.
     const auto off = [&](double p, double t) {
         put(p, t);
-        const FixtureLook look = fixture_look(model, moving, lit.data(), lit.size(), options);
-        const Matrix4 at = multiply(look.parts[part], rest);
+        const Matrix4 at = head.beam(lit, options);
         double to[3], long_to = 0.0, cosine = 0.0;
         for (size_t k = 0; k < 3; ++k) {
             to[k] = target[k] - at.m[k][3];
@@ -309,7 +316,224 @@ bool set_aim(const FixtureModel& model, std::vector<uint8_t>& frame, const std::
     return true;
 }
 
+// The physical value a function has in a frame; outside its own levels, that of its nearer end.
+double physical_of(const std::vector<uint8_t>& frame, const Handle& handle) {
+    const ChannelFunction& function = *handle.function;
+    const double share = function.dmx_to > function.dmx_from
+                             ? (static_cast<double>(std::min(std::max(read(frame, *handle.instance), function.dmx_from), function.dmx_to)) - function.dmx_from) / static_cast<double>(function.dmx_to - function.dmx_from)
+                             : 0.0;
+    return function.physical_from + (function.physical_to - function.physical_from) * share;
+}
+
+// The colour in the middle of the fixture's light with its dimmers up, the largest part 1; white where it gives none.
+std::array<double, 3> color_of(const FixtureModel& model, std::vector<uint8_t> frame) {
+    model.set_dimmers(frame, 1.0);
+    std::vector<ChannelValue> values;
+    FixtureState state;
+    model.evaluator().evaluate(frame.data(), frame.size(), values);
+    model.resolve(values, state);
+    for (const BeamState& beam : state.beams) {
+        const double top = std::max(beam.color.r, std::max(beam.color.g, beam.color.b));
+        if (top > 1e-6) return {beam.color.r / top, beam.color.g / top, beam.color.b / top};
+    }
+    return {1.0, 1.0, 1.0};
+}
+
+// Whether a fixture has a dimmer; and how bright one without stands: its brightest emitter, 0 to 1.
+bool has_dimmer(const FixtureModel& model, const std::vector<uint8_t>& frame) {
+    std::vector<uint8_t> off = frame, on = frame;
+    model.set_dimmers(off, 0.0);
+    model.set_dimmers(on, 1.0);
+    return off != on;
+}
+
+constexpr const char* kEmitters[] = {"ColorAdd_R", "ColorAdd_G", "ColorAdd_B", "ColorAdd_W", "ColorAdd_WW", "ColorAdd_CW", "ColorAdd_RY", "ColorAdd_GY", "ColorAdd_C", "ColorAdd_GC", "ColorAdd_BC",
+                                      "ColorAdd_BM", "ColorAdd_M", "ColorAdd_RM", "ColorAdd_UV", "ColorRGB_Red", "ColorRGB_Green", "ColorRGB_Blue"};
+
+double emitters_at(const ModeEvaluator& mode, const std::vector<uint8_t>& frame) {
+    double top = 0.0;
+    for (const char* attribute : kEmitters) {
+        for (const Handle& handle : handles_of(mode, attribute)) {
+            const double most = std::max(std::fabs(handle.function->physical_from), std::fabs(handle.function->physical_to));
+            if (most > 0.0) top = std::max(top, std::fabs(physical_of(frame, handle)) / most);
+        }
+    }
+    return top;
+}
+
+// Has a fixture's light at a share of what a frame has it at: its dimmers, or what lights one without.
+void dim_to(const FixtureModel& model, const std::vector<uint8_t>& frame, std::vector<uint8_t>& into, double share) {
+    const ModeEvaluator& mode = model.evaluator();
+    std::vector<uint8_t> dark = frame;
+    model.set_dark(dark);
+    for (size_t index = 0; index < mode.channels().size(); ++index) {
+        const ChannelInstance& instance = mode.channels()[index];
+        if (instance.dmx_break != 1 || instance.offsets.empty() || model.dimmed_above(index)) continue;
+        const double here = read(frame, instance), off = read(dark, instance);
+        if (here != off) write(into, instance, static_cast<uint32_t>(std::lround(off + (here - off) * share)));
+    }
+}
+
+constexpr double kTurn = 2.0 * 3.14159265358979323846;
+
+// Where a movement is at a moment of its round, each way as a share of its size.
+void place_of(Round::Kind kind, double at, double& across, double& up) {
+    across = up = 0.0;
+    switch (kind) {
+        case Round::Kind::Circle: across = std::sin(kTurn * at); up = std::cos(kTurn * at); break;
+        case Round::Kind::Eight: across = std::sin(kTurn * at); up = 0.5 * std::sin(2.0 * kTurn * at); break;
+        case Round::Kind::Across: across = std::sin(kTurn * at); break;
+        case Round::Kind::UpDown: up = std::sin(kTurn * at); break;
+        // Two and three sweeps in one round: heads that are each somewhere else in it look as if each went its own way.
+        case Round::Kind::Ballyhoo: across = std::sin(2.0 * kTurn * at); up = 0.8 * std::sin(3.0 * kTurn * at + 1.0); break;
+        default: break;
+    }
+}
+
+// How much of its light a fixture has at a moment of the round, before how far down it goes is counted in.
+double light_at(Round::Kind kind, double at) {
+    if (kind == Round::Kind::Pulse) return 0.5 + 0.5 * std::cos(kTurn * at);
+    if (kind == Round::Kind::Chase) return at < 0.25 ? 1.0 : 0.0;
+    double most = 0.0;    // Sparkle: five short flashes at uneven times, each there at once and gone in a moment
+    for (const double flash : {0.03, 0.21, 0.36, 0.63, 0.82}) {
+        if (at >= flash) most = std::max(most, 1.0 - (at - flash) / 0.06);
+    }
+    return most;
+}
+
 }  // namespace
+
+std::optional<Round::Kind> round_named(std::string_view name) {
+    static const std::pair<std::string_view, Round::Kind> kNames[] = {
+        {"circle", Round::Kind::Circle}, {"eight", Round::Kind::Eight}, {"across", Round::Kind::Across}, {"updown", Round::Kind::UpDown}, {"ballyhoo", Round::Kind::Ballyhoo},
+        {"rainbow", Round::Kind::Rainbow}, {"color", Round::Kind::Color}, {"pulse", Round::Kind::Pulse}, {"chase", Round::Kind::Chase}, {"sparkle", Round::Kind::Sparkle}, {"zoom", Round::Kind::Zoom}};
+    for (const auto& [known, kind] : kNames) {
+        if (known == name) return kind;
+    }
+    return std::nullopt;
+}
+
+std::vector<RoundTrack> round_of(const FixtureModel& model, const std::vector<uint8_t>& given, const Round& round, const LookOptions& options, const Matrix4& turned) {
+    if (!model.valid()) return {};
+    const ModeEvaluator& mode = model.evaluator();
+    std::vector<uint8_t> frame = given;
+    const std::vector<uint8_t> usual = mode.default_frame();
+    for (size_t slot = frame.size(); slot < usual.size(); ++slot) frame.push_back(usual[slot]);
+    std::vector<std::vector<uint8_t>> moments;
+
+    if (round.kind <= Round::Kind::Ballyhoo) {
+        const std::vector<Handle> pans = handles_of(mode, "Pan"), tilts = handles_of(mode, "Tilt");
+        const Head head(model);
+        if ((pans.empty() && tilts.empty()) || !head.found) return {};
+        // How far the beam goes on the stage, and which way, for a degree of pan and one of tilt.
+        std::vector<uint8_t> lit = frame;
+        const auto way = [&](double pan_by, double tilt_by) {
+            for (const Handle& handle : pans) set_physical(mode, lit, handle, physical_of(frame, handle) + pan_by);
+            for (const Handle& handle : tilts) set_physical(mode, lit, handle, physical_of(frame, handle) + tilt_by);
+            const Matrix4 at = multiply(turned, head.beam(lit, options));
+            const double length = std::sqrt(at.m[0][2] * at.m[0][2] + at.m[1][2] * at.m[1][2] + at.m[2][2] * at.m[2][2]);
+            return std::array<double, 3>{-at.m[0][2] / length, -at.m[1][2] / length, -at.m[2][2] / length};
+        };
+        constexpr double kStep = 2.0;    // degrees to each side: small enough for a direction, large enough for 8-bit channels
+        const auto change = [&](bool pan, double& most) {
+            const std::array<double, 3> one = way(pan ? kStep : 0.0, pan ? 0.0 : kStep), other = way(pan ? -kStep : 0.0, pan ? 0.0 : -kStep);
+            std::array<double, 3> by = {one[0] - other[0], one[1] - other[1], one[2] - other[2]};
+            most = std::sqrt(by[0] * by[0] + by[1] * by[1] + by[2] * by[2]) / (2.0 * kStep * kTurn / 360.0);
+            return by;
+        };
+        double pan_moves = 0.0, tilt_moves = 0.0;
+        const std::array<double, 3> pan_by = change(true, pan_moves), tilt_by = change(false, tilt_moves);
+        // Pan is across, tilt is up: each the way round that has it so on the stage. What is to go toward stage left goes
+        // toward the back where the beam is that way itself, and what is to go up goes toward the house where it points straight up or down.
+        const auto sign = [](double first, double second) { return std::fabs(first) > 1e-3 ? (first < 0.0 ? -1.0 : 1.0) : second < 0.0 ? -1.0 : 1.0; };
+        const double pan_sign = sign(pan_by[0], pan_by[1]) * (round.mirrored ? -1.0 : 1.0), tilt_sign = sign(tilt_by[2], -tilt_by[1]);
+        // A beam near the axis it pans about hardly moves with it: it is panned further, but no more than three times as far.
+        const double pan_far = round.size / std::max(pan_moves, 1.0 / 3.0), tilt_far = round.size;
+        constexpr int kMoments = 96;
+        for (int k = 0; k < kMoments; ++k) {
+            double across = 0.0, up = 0.0;
+            place_of(round.kind, static_cast<double>(k) / kMoments, across, up);
+            std::vector<uint8_t> now = frame;
+            const auto swing = [&](const std::vector<Handle>& handles, double by, double far) {
+                for (const Handle& handle : handles) {
+                    // Near a stop the whole movement is laid inside it, or it would lose a side.
+                    const double low = std::min(handle.function->physical_from, handle.function->physical_to), high = std::max(handle.function->physical_from, handle.function->physical_to);
+                    const double reach = std::min(far, (high - low) / 2.0), middle = std::min(high - reach, std::max(low + reach, physical_of(frame, handle)));
+                    set_physical(mode, now, handle, middle + by * reach);
+                }
+            };
+            if (round.kind != Round::Kind::UpDown) swing(pans, across * pan_sign, pan_far);
+            if (round.kind != Round::Kind::Across) swing(tilts, up * tilt_sign, tilt_far);
+            moments.push_back(std::move(now));
+        }
+    } else if (round.kind == Round::Kind::Rainbow || round.kind == Round::Kind::Color) {
+        // One without a dimmer keeps the brightness its colours have; one that is dark stays dark.
+        const double level = has_dimmer(model, frame) ? 1.0 : emitters_at(mode, frame);
+        if (level < 0.004) return {};
+        const std::array<double, 3> own = color_of(model, frame);
+        const int count = 24;
+        const double size = std::min(1.0, std::max(0.0, round.size));
+        for (int k = 0; k < count; ++k) {
+            std::array<double, 3> color{};
+            const double at = static_cast<double>(k) / count;
+            if (round.kind == Round::Kind::Rainbow) {
+                for (size_t part = 0; part < 3; ++part) {
+                    // Red, green and blue in turn, each up and down over two thirds of the round; by eye, so squared for light.
+                    const double away = std::fabs(std::remainder(at - static_cast<double>(part) / 3.0, 1.0)) * 6.0;
+                    const double strength = std::min(1.0, std::max(0.0, 2.0 - away));
+                    color[part] = std::pow(1.0 - size * (1.0 - strength), 2.0);
+                }
+            } else {
+                const double there = size * (0.5 - 0.5 * std::cos(kTurn * at));
+                for (size_t part = 0; part < 3; ++part) color[part] = std::pow(std::sqrt(own[part]) * (1.0 - there) + std::sqrt(std::max(0.0, round.color[part])) * there, 2.0);
+            }
+            std::vector<uint8_t> now = frame;
+            if (!set_color(model, now, color, level)) return {};
+            moments.push_back(std::move(now));
+        }
+    } else if (round.kind == Round::Kind::Zoom) {
+        const std::vector<Handle> zooms = handles_of(mode, "Zoom");
+        if (zooms.empty()) return {};
+        constexpr int kMoments = 48;
+        for (int k = 0; k < kMoments; ++k) {
+            std::vector<uint8_t> now = frame;
+            for (const Handle& handle : zooms) {
+                if (handle.function != zooms[0].function) continue;
+                const double low = std::min(handle.function->physical_from, handle.function->physical_to), high = std::max(handle.function->physical_from, handle.function->physical_to);
+                const double reach = std::min(1.0, std::max(0.0, round.size)) * (high - low) / 2.0, middle = std::min(high - reach, std::max(low + reach, physical_of(frame, handle)));
+                set_physical(mode, now, handle, middle + reach * std::sin(kTurn * k / kMoments));
+            }
+            moments.push_back(std::move(now));
+        }
+    } else {
+        constexpr int kMoments = 96;
+        const double down = std::min(1.0, std::max(0.0, round.size));
+        for (int k = 0; k < kMoments; ++k) {
+            std::vector<uint8_t> now = frame;
+            dim_to(model, frame, now, 1.0 - down * (1.0 - light_at(round.kind, static_cast<double>(k) / kMoments)));
+            moments.push_back(std::move(now));
+        }
+    }
+
+    // What of it is not simply the look: a track for every channel that is somewhere else at some moment.
+    std::vector<RoundTrack> tracks;
+    for (const ChannelInstance& instance : mode.channels()) {
+        if (instance.dmx_break != 1 || instance.offsets.empty()) continue;
+        RoundTrack track;
+        bool same = true;
+        const uint32_t here = read(frame, instance);
+        for (const std::vector<uint8_t>& moment : moments) {
+            track.values.push_back(read(moment, instance));
+            same = same && track.values.back() == here;
+        }
+        if (same) continue;
+        track.offsets = instance.offsets;
+        track.geometry = instance.geometry_index;
+        track.runs = channel_fades(mode.mode().channels[static_cast<size_t>(instance.channel)]);
+        tracks.push_back(std::move(track));
+    }
+    return tracks;
+}
 
 CannotDo grant(const FixtureModel& model, std::vector<uint8_t>& frame, const Wish& wish, const LookOptions& options) {
     CannotDo cannot;

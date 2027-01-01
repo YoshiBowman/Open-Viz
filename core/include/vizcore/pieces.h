@@ -12,6 +12,7 @@
 #include <string_view>
 #include <vector>
 
+#include "vizcore/follow.h"
 #include "vizcore/mesh.h"
 #include "vizcore/types.h"
 
@@ -33,6 +34,10 @@ struct SetPiece {
     // "rail"    a guard rail along its own X, `width` long and `height` tall: posts, a top and a middle rail, `depth` their diameter
     // "mirror"  a flat mirror: a panel `width` by `height`, its glass toward its own -Y, leaning back by `tilt`
     // "ball"    a mirror ball `width` across, turning `spin` times a minute
+    // What a band and a crew bring on (core/src/gear.h; each as big as it usually is unless its measures say otherwise,
+    // its front toward the house): "drums", "piano", "keys", "amp", "stack", "mic", "musicstand", "lectern", "wedge",
+    // "linearray" and "sub" (as many boxes as fit its height), "mixdesk", "tv", "table", "chair", "stool", "case",
+    // "barrier" (units about a metre wide), "cross"
     // "model"   a model file of the application's models folder (GLB, 3DS or OBJ), as big as it is
     std::string kind = "box";
     double width = 1.0;     // metres, along its own X
@@ -48,6 +53,10 @@ struct SetPiece {
     bool plain = false;    // "crowd": figures of few faces, for a page (never kept with a show)
     std::string finish;    // what light does on it: "matte", "satin", "gloss", "metal", or empty as its kind usually is; not for a model
     double tilt = 0.0;     // "mirror": degrees it leans back from upright: 90 lies on its back looking up, -90 looks down
+    std::string pose;      // "person" in clothes: "" or "stand", "speak", "sing", "guitar", "keys", "piano", "drums", "sit", "praise"
+    int skin = 0;          // "person": 0 a plain figure all of one colour; 1 (light) to 6 (dark) somebody in clothes, whose top is `color`
+    float lower[3] = {0.012f, 0.014f, 0.022f};    // and whose trousers are this
+    double stride = -1.0;  // "person" in clothes who stands, speaks, sings or plays: 0 to 1 through two steps of a walk; below 0 standing still (never kept with a show)
     double spin = 0.0;     // "ball": turns a minute about the vertical, anticlockwise seen from above
 };
 
@@ -74,6 +83,12 @@ struct MirrorTile {
 VIZCORE_API std::vector<MirrorTile> mirror_tiles(const SetPiece& piece);
 VIZCORE_API double mirror_ball_radius(const SetPiece& piece);    // metres
 
+// Whether that is a pose somebody can be in.
+VIZCORE_API bool is_piece_pose(std::string_view pose);
+
+// How far a person that tall walks in two steps, a whole stride: a figure whose `stride` goes with the distance walked has its feet stand still on the floor.
+VIZCORE_API double stride_length(double height);
+
 // Whether that is a kind there is a shape for.
 VIZCORE_API bool is_piece_kind(std::string_view kind);
 
@@ -99,7 +114,9 @@ VIZCORE_API void piece_bounds(const SetPiece& piece, double low[3], double high[
 //
 //   {"pieces": [{"id": "piece-1", "kind": "truss", "name": "Truss 1", "colour": [0.45, 0.45, 0.45],
 //                "width": 12000, "depth": 290, "height": 290, "x": 0, "y": 0, "z": 6000, "turn": 0},
-//               {"id": "piece-2", "kind": "person", "name": "Singer", "tracker": 12, "follow_height": false}]}
+//               {"id": "piece-2", "kind": "person", "name": "Singer", "tracker": 12, "follow_height": false},
+//               {"id": "piece-3", "kind": "person", "name": "Dancer",
+//                "walk": {"points": [[2000, 0], [2000, -1500]], "speed": 1200, "rest": 1, "round": false}}]}
 //
 // Measures and places in millimetres, MVR's coordinates; turn in degrees about the vertical,
 // anticlockwise seen from above.
@@ -111,11 +128,14 @@ struct PlacedPiece {
     std::string model_path;    // a model's file, once resolve_models has found it
     int tracker = 0;           // a PosiStageNet tracker it follows while watched ("tracker"), 0 for none
     bool follow_height = false;    // and its height too ("follow_height"); otherwise it keeps its own z
+    WalkPath walk;                 // the path it walks while watched, from its own place ("walk"); no points: it stands. Millimetres and seconds
 };
 
 // Entries that are not usable (no id, an id seen before, a kind there is no shape for, measures
 // out of bounds) are left out; an unreadable file gives none.
 VIZCORE_API std::vector<PlacedPiece> parse_pieces(std::string_view json);
+// A walk as it can be used: up to fifty points on the stage, at up to 10 m/s, resting up to an hour at each.
+VIZCORE_API bool usable_walk(const WalkPath& walk);
 // "rig.mvr" -> "rig.pieces.json", in the same folder.
 VIZCORE_API std::string pieces_path(std::string_view mvr_path);
 // A place and a turn about the vertical as a placing.

@@ -151,6 +151,14 @@ class Page:
     def line(self, x1, y1, x2, y2, stroke=0.0, width=0.5, dash=None):
         self._paint(f"{_number(x1)} {_number(y1)} m {_number(x2)} {_number(y2)} l", stroke, None, width, dash)
 
+    def lines(self, ends, stroke=0.0, width=0.5):
+        """Many separate lines at once: `ends` gives x1, y1, x2, y2 of one after another."""
+        path = " ".join(f"{_number(ends[k])} {_number(ends[k + 1])} m {_number(ends[k + 2])} {_number(ends[k + 3])} l" for k in range(0, len(ends) - 3, 4))
+        if path:
+            self._out.append("1 J")
+            self._paint(path, stroke, None, width, None)
+            self._out.append("0 J")
+
     def polygon(self, points, stroke=0.0, fill=None, width=0.5, dash=None, closed=True):
         """Straight lines through `points`; closed back to the first unless `closed` is false."""
         points = list(points)
@@ -176,9 +184,10 @@ class Page:
 
     # ---- text ----
 
-    def text(self, x, y, text, size=8.0, font="regular", align="left", shade=0.0, angle=0.0):
+    def text(self, x, y, text, size=8.0, font="regular", align="left", shade=0.0, angle=0.0, halo=0.0, only_halo=False):
         """Sets `text` with its baseline starting (or, by `align`, centred or ending) at x, y.
-        `angle` turns it anticlockwise, in degrees, about that point."""
+        `angle` turns it anticlockwise, in degrees, about that point. `halo` is how far a white edge
+        round the letters reaches, in points, to keep them readable over a drawing; `only_halo` draws that alone, for text of several pieces."""
         data = encode(text)
         if not data.strip():
             return
@@ -189,6 +198,10 @@ class Page:
         escaped = data.replace(b"\\", b"\\\\").replace(b"(", b"\\(").replace(b")", b"\\)").decode("latin-1")
         placed = f"{_number(x)} {_number(y)} Td" if not angle else \
             f"{_number(cos)} {_number(sin)} {_number(-sin)} {_number(cos)} {_number(x)} {_number(y)} Tm"
+        if halo > 0.0:
+            self._out.append(f"/Artifact BMC BT 1 G {_number(halo * 2.0)} w [] 0 d 1 j 1 Tr /{FONTS[font][0]} {_number(size)} Tf {placed} ({escaped}) Tj 0 Tr 0 j ET EMC")    # decoration: not to be read out or found twice
+        if only_halo:
+            return
         self._out.append(f"BT {_shade(shade, False)} /{FONTS[font][0]} {_number(size)} Tf {placed} ({escaped}) Tj ET")
 
     # ---- pictures ----
@@ -196,6 +209,14 @@ class Page:
     def image(self, x, y, width, height, picture):
         """Draws a picture the document holds (Document.image) into the rectangle from x, y."""
         self._out.append(f"q {_number(width)} 0 0 {_number(height)} {_number(x)} {_number(y)} cm /{picture} Do Q")
+
+    # ---- what belongs together ----
+
+    def mark(self, name, kind="fixture"):
+        """What is drawn from here to `unmark` is `name`: of use where a sheet can be clicked on (svg.py), not on paper."""
+
+    def unmark(self):
+        pass
 
     # ---- clipping ----
 
@@ -230,6 +251,14 @@ class Document:
             if held == (width, height, bytes(rgb)):
                 return f"Im{number}"
         self.images.append((width, height, bytes(rgb)))
+        return f"Im{len(self.images)}"
+
+    def grey(self, width, height, levels):
+        """Takes a grey picture, a byte a pixel, rows from the top. Whatever is white (255) in it is left
+        out, so that what is on the page already shows there. Returns the name a page draws it by."""
+        if width <= 0 or height <= 0 or len(levels) != width * height:
+            raise ValueError("a picture's pixels do not match its size")
+        self.images.append((width, height, ("grey", bytes(levels))))
         return f"Im{len(self.images)}"
 
     def jpeg(self, data):
@@ -267,6 +296,11 @@ class Document:
             fonts[name] = add(f"<< /Type /Font /Subtype /Type1 /BaseFont /{base} /Encoding /WinAnsiEncoding >>")
         pictures = {}
         for number, (width, height, rgb) in enumerate(self.images, 1):
+            if isinstance(rgb, tuple) and rgb[0] == "grey":
+                packed = zlib.compress(rgb[1], 9)
+                pictures[f"Im{number}"] = add(f"<< /Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /DeviceGray /Mask [255 255] "
+                                              f"/BitsPerComponent 8 /Length {len(packed)} /Filter /FlateDecode >>\nstream\n".encode("latin-1") + packed + b"\nendstream")
+                continue
             if isinstance(rgb, tuple):    # a JPEG, as it came
                 _, data, components = rgb
                 space = "/DeviceGray" if components == 1 else "/DeviceRGB"

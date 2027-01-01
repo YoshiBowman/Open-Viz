@@ -21,11 +21,13 @@ case "$0" in *.command) OPENVIZ_DOUBLE_CLICKED=1 ;; esac    # opened from the Fi
 main() {
     set -u
     # Where the Epic Games Launcher puts Unreal; the rebuilt one (October 2026) writes down where, a line each time.
-    listed="$(sed -n 's/.*"dir":"\([^"]*\/UE_5\.8\)".*/\1/p' "$HOME/Library/Application Support/com.epicgames.eglv2/installations.jsonl" 2>/dev/null | tail -1)"
-    engine="${UE_ROOT:-/Users/Shared/Epic Games/UE_5.8}"
-    for folder in "$listed" "$HOME/Epic Games/UE_5.8"; do
-        [ -x "$engine/Engine/Binaries/Mac/UnrealEditor.app/Contents/MacOS/UnrealEditor" ] && break
-        [ -x "$folder/Engine/Binaries/Mac/UnrealEditor.app/Contents/MacOS/UnrealEditor" ] && engine="$folder"
+    lists="$HOME/Library/Application Support/com.epicgames.eglv2/installations.jsonl"
+    engine="${UE_ROOT:-}"
+    for version in 5.8 5.9; do
+        listed="$(sed -n "s/.*\"complete\":true.*\"dir\":\"\([^\"]*\/UE_$version\)\".*/\1/p" "$lists" 2>/dev/null | tail -1)"
+        for folder in "$listed" "/Users/Shared/Epic Games/UE_$version" "$HOME/Epic Games/UE_$version"; do
+            [ -n "$engine" ] || { [ -x "$folder/Engine/Binaries/Mac/UnrealEditor.app/Contents/MacOS/UnrealEditor" ] && engine="$folder"; }
+        done
     done
     apps="${OPENVIZ_APPS:-/Applications}"
     say "Openviz installer"
@@ -52,9 +54,9 @@ main() {
     fi
     say "ok         Apple's developer tools ($(xcode-select -p)), Python $(/usr/bin/python3 -c 'import platform; print(platform.python_version())')"
     if [ -x "$engine/Engine/Binaries/Mac/UnrealEditor.app/Contents/MacOS/UnrealEditor" ]; then
-        say "ok         Unreal Engine 5.8 ($engine)"
+        say "ok         Unreal Engine ($engine)"
     else
-        say "later      Unreal Engine 5.8, Xcode and its Metal toolchain, for the visualizer: Openviz lists them under"
+        say "later      Unreal Engine 5.8 or 5.9, Xcode and its Metal toolchain, for the visualizer: Openviz lists them under"
         say "           System, Setup, and installs or opens each in turn."
     fi
 

@@ -19,6 +19,8 @@ import time
 
 import pdf
 import rigging
+import svg
+import symbols
 from pdf import MM
 
 # Sheets a plot can be drawn on: label, width and height in millimetres lying on its side, and
@@ -51,13 +53,11 @@ VIEWS = [
     ("plan", "Plan view", "from above", (1, 0, 0), (0, 1, 0), (0, 0, 1), ("STAGE RIGHT", "STAGE LEFT", "AUDIENCE", "UPSTAGE")),
     ("front", "Front view", "from the house", (1, 0, 0), (0, 0, 1), (0, -1, 0), ("STAGE RIGHT", "STAGE LEFT", "", "")),
     ("side", "Side view", "from stage left", (0, 1, 0), (0, 0, 1), (1, 0, 0), ("AUDIENCE", "UPSTAGE", "", "")),
+    ("back", "Back view", "from upstage", (-1, 0, 0), (0, 0, 1), (0, 1, 0), ("STAGE LEFT", "STAGE RIGHT", "", "")),
+    ("right", "Side view", "from stage right", (0, -1, 0), (0, 0, 1), (-1, 0, 0), ("UPSTAGE", "AUDIENCE", "", "")),
     ("lux", "Light levels", "on the floor, everything at full", (1, 0, 0), (0, 1, 0), (0, 0, 1), ("STAGE RIGHT", "STAGE LEFT", "AUDIENCE", "UPSTAGE")),
 ]
 LUX_CELL = 250.0    # millimetres of floor per reading
-
-# What tells one fixture type from another inside its outline. After these eight, the same
-# again on a grey outline.
-MARKS = ["plain", "circle", "cross", "dot", "plus", "ring", "bar", "double"]
 
 REMARKS = {"unpatched": "no address", "past_end": "runs past the end of its universe", "overlap": "shares addresses",
            "nomode": "mode not found: first mode used", "moved": "moved", "added": "added in Openviz",
@@ -71,13 +71,120 @@ REMARKS = {"unpatched": "no address", "past_end": "runs past the end of its univ
 # block and the lists' heads; empty ones are left out.
 PAPER_TEXT = ("title", "event", "venue", "designer", "drawn_by", "company", "contact", "revision", "revision_note", "date", "notes")
 PAPER_SHEETS = ("plan", "front", "side", "lux")
-PAPER_LISTS = ("summary", "schedule", "positions", "patch", "wheels")
+PAPER_LISTS = ("summary", "schedule", "positions", "circuits", "patch", "wheels")
+PAPER_SUMMARY = ("facts", "types", "layers", "universes", "focus", "notes")    # the parts of the summary
+PAPER_COLUMNS = ("name", "type", "mode", "patch", "x", "y", "z", "weight", "power", "focus", "purpose", "colour", "note", "remarks")    # the schedule's, beside the ID
+PAPER_GROUPS = ("layer", "position", "type", "purpose", "none")    # what the schedule is divided by
 PAPER_LABELS = ("id_patch", "id", "patch", "purpose", "none")    # what is written beside each fixture on the plan
 PAPER_FOCUS = ("marks", "lines", "none")    # focus points on the plot: marked, marked with a line from each fixture focused there, or left off
-FIXTURE_FIELDS = ("purpose", "colour", "note")
+PAPER_SCENERY = ("lines", "boxes")    # scenery on the plot: as its models' edges, those out of sight left out, or as the box each piece fills
+SCENERY_TONES = {"truss": 0.9, "screen": 0.76, "scenery": 0.965}    # how light its faces are, seen square on
+SCENERY_STROKES = {"truss": (0.12, 0.28), "screen": (0.1, 0.5), "scenery": (0.4, 0.28)}    # its lines: how dark, how thick
+HALO = 0.8      # points of white round what is written on a drawing
+FINEST = 0.1    # millimetres of paper to a pixel in which what hides what is worked out
+FIXTURE_FIELDS = ("purpose", "colour", "note", "circuit")    # the last in a list of its own, the others in the schedule
 FOCUS_DEGREES = 3.0    # a fixture that does not move counts as focused on a point its beam at rest passes this near
 LOGO_HEIGHT = 14.0 * 72.0 / 25.4    # how tall a logo stands at the head of a plot's title block (14 mm)
 LOGO_LIST_HEIGHT = 24.0             # and at the head of a page of lists, in points
+
+
+PAPER_WEIGHTS = ("truss_kg", "pipe_kg", "fitting_kg")    # a metre of truss, a metre of pipe, clamps and cable for each fixture: 0 is not counted
+
+
+# The plot's sheets, each a page of the PDF: a title and one view or several, and for each view what it
+# shows. Kept as "pages" once anything about them was changed; until then there are the four of PAPER_SHEETS.
+PAPER_LAYOUTS = {"one": 1, "columns": 2, "rows": 2, "four": 4}    # how a sheet is shared out: how many views it has
+PAPER_SCALES = ("auto", "fit")    # the same as the other sheets, or as large as what it shows allows; else a number, 50 for 1:50
+PAPER_VIEW = {"view": "plan", "caption": "", "scale": "auto", "only": [], "hide": [], "hide_types": [], "hide_layers": [], "hide_objects": [], "truss": True, "scenery": True, "screens": True,
+              "labels": "", "focus": "", "dimensions": None, "spacing": None,    # "" and None: as the show's paper has it
+              "window": [], "marks": [], "labels_at": {}}
+# `window`: the part of the stage a view is cut to: left, bottom, right, top in millimetres along its two axes; [] all that is on it.
+# `marks`: what was drawn on it: {"kind": "text", "at": [x, y], "text"}, {"kind": "dimension", "from": [x, y], "to": [x, y]}, at places
+# of the stage, so that they stay where they belong at another scale. `labels_at`: labels that were moved, by the fixture they
+# belong to: how far their middle is from its symbol's, in millimetres of paper.
+MOST_MARKS = 300
+SYMBOL_SIZES = (1.0, 1.25, 1.5, 2.0)
+
+
+def _texts(value, most=20000, longest=300):
+    """A list of names as a sheet keeps them: each once, in order."""
+    if not isinstance(value, list) or len(value) > most or any(not isinstance(part, str) or not part or len(part) > longest for part in value):
+        raise ValueError("What a sheet leaves out is a list of names.")
+    return list(dict.fromkeys(value))
+
+
+def _numbers(value, count, most=1e7):
+    return isinstance(value, (list, tuple)) and len(value) == count and all(isinstance(part, (int, float)) and not isinstance(part, bool) and math.isfinite(part) and abs(part) <= most for part in value)
+
+
+def _checked_marks(pane):
+    """A view's window, what was drawn on it and the labels that were moved, as they should be; or a ValueError."""
+    window, marks, labels = pane["window"], pane["marks"], pane["labels_at"]
+    if window and not (_numbers(window, 4) and window[2] - window[0] >= 200 and window[3] - window[1] >= 200):
+        raise ValueError("A view is cut to an area of at least 20 by 20 cm.")
+    if not isinstance(marks, list) or len(marks) > MOST_MARKS:
+        raise ValueError(f"A view has up to {MOST_MARKS} notes and dimensions.")
+    out = []
+    for mark in marks:
+        if isinstance(mark, dict) and set(mark) == {"kind", "at", "text"} and mark["kind"] == "text" and _numbers(mark["at"], 2) and isinstance(mark["text"], str) and mark["text"].strip() and len(mark["text"]) <= 1000:
+            out.append({"kind": "text", "at": [round(part, 1) for part in mark["at"]], "text": mark["text"].rstrip()})
+        elif isinstance(mark, dict) and set(mark) == {"kind", "from", "to"} and mark["kind"] == "dimension" and _numbers(mark["from"], 2) and _numbers(mark["to"], 2) and math.dist(mark["from"], mark["to"]) >= 10:
+            out.append({"kind": "dimension", "from": [round(part, 1) for part in mark["from"]], "to": [round(part, 1) for part in mark["to"]]})
+        else:
+            raise ValueError("A note has a text and a place, a dimension two places.")
+    if not isinstance(labels, dict) or len(labels) > 5000 or any(not isinstance(uuid, str) or not 0 < len(uuid) <= 64 or not _numbers(by, 2, 2000) for uuid, by in labels.items()):
+        raise ValueError("A label is moved by millimetres of paper.")
+    return {"window": [round(part, 1) for part in window], "marks": out, "labels_at": {uuid: [round(part, 2) for part in by] for uuid, by in labels.items()}}
+
+
+def checked_pages(value):
+    """The sheets of a plot as they should be, or a ValueError that says what is wrong with them."""
+    if not isinstance(value, list) or len(value) > 40:
+        raise ValueError("A plot has up to 40 sheets.")
+    known = {view[0] for view in VIEWS}
+    out = []
+    for entry in value:
+        if not isinstance(entry, dict) or any(key not in ("id", "title", "layout", "key", "notes", "panes") for key in entry):
+            raise ValueError("A sheet has a title, a layout and its views.")
+        ident, title, layout = entry.get("id"), entry.get("title", ""), entry.get("layout", "one")
+        if not isinstance(ident, str) or not re.fullmatch(r"[A-Za-z0-9-]{1,40}", ident) or any(sheet["id"] == ident for sheet in out):
+            raise ValueError("Every sheet has a name of its own.")
+        if not isinstance(title, str) or len(title) > 120 or any(ord(c) < 32 for c in title):
+            raise ValueError("That title cannot be used.")
+        if layout not in PAPER_LAYOUTS:
+            raise ValueError("A sheet has one view, two or four.")
+        if not all(isinstance(entry.get(key, True), bool) for key in ("key", "notes")):
+            raise ValueError("The key and the notes are on a sheet or not.")
+        panes = entry.get("panes") or [{}]
+        if not isinstance(panes, list) or len(panes) > 4:
+            raise ValueError("A sheet has up to four views.")
+        made = []
+        for pane in panes:
+            if not isinstance(pane, dict) or any(key not in PAPER_VIEW for key in pane):
+                raise ValueError("That view cannot be used.")
+            pane = dict({key: list(usual) if isinstance(usual, list) else usual for key, usual in PAPER_VIEW.items()}, **pane)
+            scale = pane["scale"]
+            if pane["view"] not in known:
+                raise ValueError("A view is from above, from the house, from upstage, from either side, or the light on the floor.")
+            if scale not in PAPER_SCALES and (isinstance(scale, bool) or not isinstance(scale, (int, float)) or not 1 <= scale <= 10000):
+                raise ValueError("A scale is a number, such as 50 for 1:50.")
+            if not isinstance(pane["caption"], str) or len(pane["caption"]) > 120:
+                raise ValueError("That caption cannot be used.")
+            if pane["labels"] not in ("", *PAPER_LABELS) or pane["focus"] not in ("", *PAPER_FOCUS) or not all(isinstance(pane[key], bool) for key in ("truss", "scenery", "screens")) or \
+                    not all(pane[key] is None or isinstance(pane[key], bool) for key in ("dimensions", "spacing")):
+                raise ValueError("That is not something a view can show.")
+            pane.update(_checked_marks(pane))
+            made.append(dict(pane, **{key: _texts(pane[key]) for key in ("only", "hide", "hide_types", "hide_layers", "hide_objects")}))
+        while len(made) < PAPER_LAYOUTS[layout]:    # a sheet that was given more room: the views it has not
+            free = next(view for view in ("plan", "front", "side", "back", "right", "lux") if view not in [pane["view"] for pane in made])
+            made.append(dict({key: list(usual) if isinstance(usual, list) else usual for key, usual in PAPER_VIEW.items()}, view=free))
+        out.append({"id": ident, "title": title.strip(), "layout": layout, "key": entry.get("key", True), "notes": entry.get("notes", True), "panes": made[:PAPER_LAYOUTS[layout]]})
+    return out
+
+
+def usual_pages(sheets):
+    """The sheets of a plot nobody has changed, as far as they are on (paper_edits' "sheets")."""
+    return checked_pages([{"id": key, "panes": [{"view": key}]} for key in PAPER_SHEETS if sheets.get(key, True)])
 
 
 def spacing_stops(length_mm, places, near=50.0):
@@ -97,12 +204,29 @@ def paper_edits(edits=None):
     sheets, lists = edits.get("sheets") or {}, edits.get("lists") or {}
     out["dimensions"] = (edits or {}).get("dimensions", True) is not False    # each truss's length and height, on the plot
     out["spacing"] = edits.get("spacing") is True    # and on the plan how far apart what hangs on it is
+    for key in PAPER_WEIGHTS:
+        value = edits.get(key)
+        out[key] = float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value <= 500 else 0.0
     out["sheets"] = {key: sheets.get(key, True) is not False for key in PAPER_SHEETS}
+    try:
+        out["pages"] = checked_pages(edits["pages"])
+    except (KeyError, ValueError):
+        out["pages"] = usual_pages(out["sheets"])
+    out["symbol_size"] = edits.get("symbol_size") if edits.get("symbol_size") in SYMBOL_SIZES and not isinstance(edits.get("symbol_size"), bool) else 1.0
     out["lists"] = {key: lists.get(key, True) is not False for key in PAPER_LISTS}
+    order = [key for key in edits.get("list_order") or [] if key in PAPER_LISTS] if isinstance(edits.get("list_order"), list) else []
+    out["list_order"] = [*dict.fromkeys(order), *(key for key in PAPER_LISTS if key not in order)]    # one that was not named comes last
+    out["list_follow"] = [key for key in PAPER_LISTS if key in edits["list_follow"]] if isinstance(edits.get("list_follow"), list) else []    # goes on where the list before it ends, rather than on a new page
+    out["summary_hide"] = [key for key in PAPER_SUMMARY if key in edits["summary_hide"]] if isinstance(edits.get("summary_hide"), list) else []
+    out["schedule_hide"] = [key for key in PAPER_COLUMNS if key in edits["schedule_hide"]] if isinstance(edits.get("schedule_hide"), list) else []
+    out["schedule_by"] = edits.get("schedule_by") if edits.get("schedule_by") in PAPER_GROUPS else "layer"
     out["labels"] = edits.get("labels") if edits.get("labels") in PAPER_LABELS else "id_patch"
     out["focus"] = edits.get("focus") if edits.get("focus") in PAPER_FOCUS else "marks"
+    out["scenery"] = edits.get("scenery") if edits.get("scenery") in PAPER_SCENERY else "lines"
     types = edits.get("types") if isinstance(edits.get("types"), dict) else {}
-    out["types"] = {name: {"name": str((entry or {}).get("name") or ""), "hidden": bool((entry or {}).get("hidden"))}
+    out["types"] = {name: {"name": str(entry.get("name") or ""), "hidden": bool(entry.get("hidden")),
+                           "symbol": entry.get("symbol") if entry.get("symbol") in symbols.SHAPES or entry.get("symbol") == symbols.OUTLINE else "",    # "": the one that suits it
+                           "letters": str(entry.get("letters") or "")[:4], "fill": entry.get("fill") if symbols.colour_of(entry.get("fill"), None) else ""}
                     for name, entry in types.items() if isinstance(entry, dict)}
     fixtures = edits.get("fixtures") if isinstance(edits.get("fixtures"), dict) else {}
     out["fixtures"] = {uuid: {key: str((entry or {}).get(key) or "") for key in FIXTURE_FIELDS} for uuid, entry in fixtures.items() if isinstance(entry, dict)}
@@ -135,14 +259,23 @@ def draw_logo(page, held, x, y, width, height):
     return across * grow
 
 
+def short_names(names):
+    """What each fixture type is called on paper unless it was given a name: {name: shorter}. A file's own
+    revision and its number on GDTF Share say nothing to whoever hangs the rig, so they are left off,
+    unless two types would then be called the same. `names` are GDTF specs, "@" between their parts."""
+    short = {name: " ".join(part for part in name.split("@")[:2]).strip() or name for name in names}
+    return {name: said if sum(1 for other in short.values() if other == said) == 1 else name.replace("@", " ").strip() for name, said in short.items()}
+
+
 def dress_rows(rows, edits):
-    """The patch rows as the paper shows them: types left out gone, types renamed renamed."""
+    """The patch rows as the paper shows them: types left out gone, each called what it is called on paper."""
     out = []
+    short = short_names({row["type"] for row in rows})
     for row in rows:
         entry = edits["types"].get(type_name(row), {})
         if entry.get("hidden"):
             continue
-        out.append(dict(row, type=entry["name"]) if entry.get("name") else row)
+        out.append(dict(row, own_type=type_name(row), type=entry.get("name") or short[row["type"]]))    # its own name still says how it is drawn, and which sheets it is on
     return out
 
 
@@ -202,11 +335,18 @@ def read_plot(text):
     return {"types": types, "places": places, "objects": objects, "beams": beams, "unplaced": unplaced, "outlines": outlines}
 
 
-def standing_screen(name, width, height, x, y, z, turn, curve=0.0):
+def standing_screen(name, width, height, x, y, z, turn, curve=0.0, face=None):
     """A screen added in Openviz, as an object of a plot: upright, `width` by `height`, the middle
     of its lower edge at x, y, z, turned by `turn` degrees anticlockwise seen from above (at 0 it
     faces the house). Drawn 80 mm thick, behind its face. One that is curved (by `curve` degrees in
-    all, its ends coming forward above 0) is drawn as straight lengths of ten degrees or less."""
+    all, its ends coming forward above 0) is drawn as straight lengths of ten degrees or less. One
+    that does not stand upright has a `face` instead: the way its picture's right, up and front look
+    and its middle, twelve numbers."""
+    if face:
+        right, up, out, middle = (tuple(face[start:start + 3]) for start in (0, 3, 6, 9))
+        placing = (*right, *(-part for part in out), *up, *middle)
+        return {"kind": "VideoScreen", "uuid": "", "name": name, "layer": "", "class": "",
+                "boxes": [(placing, (-width / 2.0, 0.0, -height / 2.0), (width / 2.0, 80.0, height / 2.0))]}
     if abs(curve) >= 0.5:
         parts = max(2, math.ceil(abs(curve) / 10.0))
         bend, boxes = math.radians(curve), []
@@ -437,6 +577,21 @@ def lux_at(point, beams):
     return total
 
 
+def gathered(beams, cell=125.0):
+    """`beams` with those that leave within an eighth of a metre of each other, the same way and as wide,
+    made one: the light of a strobe's or a wash light's hundreds of pixels, for the floor under it."""
+    together = {}
+    for beam in beams:
+        key = (*(round(part / cell) for part in beam["origin"]), *(round(part, 3) for part in beam["direction"]), beam["beam"], beam["field"])
+        together.setdefault(key, []).append(beam)
+    out = []
+    for some in together.values():
+        flux = sum(beam["lumens"] * beam["intensity"] for beam in some)
+        middle = tuple(sum(beam["origin"][axis] for beam in some) / len(some) for axis in range(3))
+        out.append(dict(some[0], origin=middle, lumens=flux, intensity=1.0) if len(some) > 1 else some[0])
+    return out
+
+
 def lux_grid(beams, box, cell, floor=0.0):
     """Lux across the floor over `box` (left, bottom, right, top; millimetres), one value per `cell`
     square: {"columns", "rows", "cell", "left", "bottom", "values" (rows of columns), "peak"}."""
@@ -445,7 +600,7 @@ def lux_grid(beams, box, cell, floor=0.0):
     rows = max(int(math.ceil((top - bottom) / cell)), 1)
     # Each beam reaches a known circle of floor: cells outside it are not asked.
     reaching = []
-    for beam in beams:
+    for beam in gathered(beams):
         ox, oy, oz = beam["origin"]
         height = oz - floor
         if height <= 0.0 or beam["lumens"] <= 0.0 or beam["intensity"] <= 0.0:
@@ -559,15 +714,79 @@ def kind_of(item):
 
 def scenery_for_plot(plot):
     """Every box of every set piece, as {"corners", "kind"}."""
-    return [{"corners": corners(placing, low, high), "kind": kind_of(item)}
+    return [{"corners": corners(placing, low, high), "kind": kind_of(item), "uuid": item["uuid"]}
             for item in plot["objects"] for placing, low, high in item["boxes"]]
 
 
-def extents(view, rig, pieces):
+def drawing_request(plot, frames, pixel, rig=()):
+    """What to ask of `vizcore_inspect --plot-lines` for the views of `frames`, {name: (across, up,
+    toward, (left, bottom, right, top))} in millimetres, at `pixel` millimetres. What the core does
+    not know of (screens and projectors added in Openviz) goes along as boxes.
+
+    Something that lies over most of the drawing and nearer than most of the rig, a roof over the
+    stage seen from above, is asked for as glass: it would hide everything."""
+    said = []
+    for name, (across, up, toward, box) in frames.items():
+        said.append("\t".join(["view", name, *(f"{part:.6g}" for axis in (across, up, toward) for part in axis), *(f"{part:.1f}" for part in box), f"{pixel:.4g}"]))
+    for index, item in enumerate(plot["objects"]):
+        uuid = item["uuid"] or f"own:{index}"
+        said.append(f"tone\t{uuid}\t{SCENERY_TONES[kind_of(item)]}")
+        points = [point for placing, low, high in item["boxes"] for point in corners(placing, low, high)]
+        for name, (across, up, toward, box) in frames.items() if points else ():
+            flat = bounds([(dot(point, across), dot(point, up)) for point in points])
+            wide, tall = min(flat[2], box[2]) - max(flat[0], box[0]), min(flat[3], box[3]) - max(flat[1], box[1])
+            nearest = max(dot(point, toward) for point in points)
+            under = sum(1 for one in rig if dot(one["origin"], toward) < nearest)
+            if wide > 0 and tall > 0 and wide * tall > 0.4 * (box[2] - box[0]) * (box[3] - box[1]) and under * 2 > len(rig):
+                said.append(f"glass\t{name}\t{uuid}")
+        if not item["uuid"]:
+            said += ["\t".join(["box", uuid, *(f"{part:.6g}" for part in placing[:9]), *(f"{part:.1f}" for part in (*placing[9:], *low, *high))])
+                     for placing, low, high in item["boxes"]]
+    return "\n".join(said) + "\n"
+
+
+def read_drawing(text, picture=None):
+    """What `vizcore_inspect --plot-lines` printed: {view: {"width", "height", "tones" (a byte a pixel,
+    rows from the top, 255 where nothing is), "lines": {uuid: [x1, y1, x2, y2, ...]}}}. `picture`
+    reads a file the core wrote, as (width, height, bytes) or None."""
+    drawings = {}
+    for line in text.splitlines():
+        parts = line.split("\t")
+        try:
+            if parts[0] == "drawing" and len(parts) == 5:
+                read = picture(parts[4]) if picture else None
+                drawings[parts[1]] = {"width": read[0] if read else 0, "height": read[1] if read else 0, "tones": read[2] if read else b"", "lines": {}}
+            elif parts[0] == "lines" and len(parts) >= 7 and (len(parts) - 3) % 4 == 0 and parts[1] in drawings:
+                ends = [int(part) for part in parts[3:]]
+                drawings[parts[1]]["lines"].setdefault(parts[2], []).extend(ends)
+        except ValueError:
+            continue
+    return drawings
+
+
+def draw_scenery(page, document, drawing, plot, to_paper, area, light=False):
+    """A view's scenery as the core drew it (read_drawing), into `area` of the page. `light`: edges
+    alone and all of them faint, with whatever is under them left to be seen."""
+    if not light and drawing["tones"]:
+        drawing.setdefault("held", document.grey(drawing["width"], drawing["height"], drawing["tones"]))
+        page.image(area[0], area[1], area[2] - area[0], area[3] - area[1], drawing["held"])
+    by_kind = {}
+    for index, item in enumerate(plot["objects"]):
+        ends = drawing["lines"].get(item["uuid"] or f"own:{index}")
+        if ends:
+            by_kind.setdefault(kind_of(item), []).extend(ends)
+    for kind in ("scenery", "truss", "screen"):
+        flat = by_kind.get(kind, ())
+        ends = [part for k in range(0, len(flat), 2) for part in to_paper(flat[k], flat[k + 1])]
+        shade, width = SCENERY_STROKES[kind]
+        page.lines(ends, stroke=0.6 if light else shade, width=0.25 if light else width)
+
+
+def extents(view, rig, pieces, room=None):
     """What the sheet has to show, in millimetres on stage: (left, bottom, right, top).
 
     Everything, unless the scenery reaches far beyond the rig (a whole venue round a small stage):
-    then the rig with some room round it, and the scenery runs off the edge."""
+    then the rig with `room` round it, and the scenery runs off the edge."""
     across, up = view[3], view[4]
 
     def reach(things):
@@ -577,7 +796,8 @@ def extents(view, rig, pieces):
     of_rig, of_scenery = reach(rig), reach(pieces)
     if of_rig:
         span = max(of_rig[2] - of_rig[0], of_rig[3] - of_rig[1])
-        room = max(5000.0, span * 0.5)
+        near = room is not None    # a view of some fixtures, wherever they hang: no more than the room round them
+        room = max(5000.0, span * 0.5) if room is None else room
         box = [of_rig[0] - 1000.0, of_rig[1] - 1000.0, of_rig[2] + 1000.0, of_rig[3] + 1000.0]
         if of_scenery:
             box = [max(min(box[0], of_scenery[0] - 500.0), of_rig[0] - room), max(min(box[1], of_scenery[1] - 500.0), of_rig[1] - room),
@@ -586,38 +806,14 @@ def extents(view, rig, pieces):
         box = [of_scenery[0] - 500.0, of_scenery[1] - 500.0, of_scenery[2] + 500.0, of_scenery[3] + 500.0]
     else:
         box = [-5000.0, -4000.0, 5000.0, 4000.0]
+    if of_rig and near:
+        return tuple(box)
     # The zero lines belong on the sheet where they are near: the centre line, and the floor of an elevation.
     if box[0] > 0.0 > box[0] - 3000.0 or box[2] < 0.0 < box[2] + 3000.0:
         box[0], box[2] = min(box[0], -500.0), max(box[2], 500.0)
     if view[0] != "plan":
         box[1] = min(box[1], -400.0) if box[1] < 6000.0 else box[1]
     return tuple(box)
-
-
-def draw_mark(page, mark, x, y, radius, angle, line):
-    """The sign inside a fixture's outline that says which type it is."""
-    def spoke(turned, reach):
-        c, s = math.cos(math.radians(angle + turned)) * reach, math.sin(math.radians(angle + turned)) * reach
-        page.line(x - c, y - s, x + c, y + s, width=line)
-
-    if mark == "circle":
-        page.circle(x, y, radius * 0.72, width=line)
-    elif mark == "dot":
-        page.circle(x, y, radius * 0.42, stroke=None, fill=0.0)
-    elif mark == "cross":
-        spoke(45, radius * 0.95)
-        spoke(135, radius * 0.95)
-    elif mark == "plus":
-        spoke(0, radius * 0.8)
-        spoke(90, radius * 0.8)
-    elif mark == "ring":
-        page.circle(x, y, radius * 0.72, width=line)
-        page.circle(x, y, radius * 0.24, stroke=None, fill=0.0)
-    elif mark == "bar":
-        spoke(90, radius * 0.9)
-    elif mark == "double":
-        page.circle(x, y, radius * 0.8, width=line)
-        page.circle(x, y, radius * 0.4, width=line)
 
 
 FOCUS_MARK = 1.5 * MM    # the radius of a focus point's target on a sheet
@@ -631,83 +827,305 @@ def draw_focus(page, x, y, radius):
     page.circle(x, y, radius * 0.3, stroke=None, fill=0.0)
 
 
-def style_of(index):
-    """The mark and the shade of the outline for the nth fixture type."""
-    return MARKS[index % len(MARKS)], (1.0 if (index // len(MARKS)) % 2 == 0 else 0.8)
+def draw_dimension(page, a, b, words, size):
+    """A measured length from a to b (points on the page): a line with a tick at each end and how long it is, written along it."""
+    long = math.dist(a, b)
+    if long < 1.0:
+        return
+    unit = ((b[0] - a[0]) / long, (b[1] - a[1]) / long)
+    if unit[0] < -0.01 or (abs(unit[0]) <= 0.01 and unit[1] < 0):    # read from the left, or from the right side of the sheet
+        a, b, unit = b, a, (-unit[0], -unit[1])
+    side = (-unit[1], unit[0])
+    page.line(a[0], a[1], b[0], b[1], stroke=0.0, width=0.45)
+    for x, y in (a, b):
+        page.line(x - side[0] * 1.6 * MM, y - side[1] * 1.6 * MM, x + side[0] * 1.6 * MM, y + side[1] * 1.6 * MM, stroke=0.0, width=0.3)
+        page.line(x - (unit[0] + side[0]) * 0.9 * MM, y - (unit[1] + side[1]) * 0.9 * MM, x + (unit[0] + side[0]) * 0.9 * MM, y + (unit[1] + side[1]) * 0.9 * MM, stroke=0.0, width=0.7)
+    page.text((a[0] + b[0]) / 2.0 + side[0] * 2.0, (a[1] + b[1]) / 2.0 + side[1] * 2.0, words, size=size, align="center", angle=math.degrees(math.atan2(unit[1], unit[0])), halo=HALO)
 
 
-def plot_pdf(show, fixtures, plot, paper="a3", units="metric", when=None, edits=None, logo=None):
-    """The light plot of a show: bytes of a PDF with a plan view, a front view and a side view,
-    and the light on the floor. `fixtures` are the show's patch rows, `plot` what `read_plot` made
-    of the core's answer, `edits` what was changed about the paper (paper_edits), `logo` the
-    picture of the show's logo (logo_in)."""
-    label, sheet_width, sheet_height, _ = PAPERS[paper]
-    when = time.localtime() if when is None else when
-    edits = paper_edits(edits)
-    views = [view for view in VIEWS if edits["sheets"][view[0]]]
-    if not views:
-        raise ValueError("no sheet is chosen")
-    rig = rig_for_plot(dress_rows(fixtures, edits), plot)
-    pieces = scenery_for_plot(plot)
-    hanging = rigging.positions(plot) if edits["dimensions"] or edits["spacing"] else []
-    # Where lights are focused: on every sheet unless left off, and what is focused there.
-    targets = focus_points(plot) if edits["focus"] != "none" else []
-    focused = focus_of([item["row"] for item in rig], plot, targets) if targets else {}
+# ------------------------------------------------------------------------- symbols on a sheet
 
-    # One mark per fixture type, in the order of their names.
-    names = sorted({type_name(item["row"]) for item in rig}, key=str.casefold)
-    styles = {name: style_of(index) for index, name in enumerate(names)}
+SYMBOL_LEAST = 4.0 * MM    # no symbol is smaller, or it could not be read
 
-    width, height = sheet_width * MM, sheet_height * MM
-    edge = 8.0 * MM
-    column = min(max(sheet_width * 0.19, 56.0), 92.0) * MM          # the key and the title block, down the right side
-    inset = 7.0 * MM                                                # room for the grid's numbers round the drawing
-    area = (edge + inset, edge + inset, width - edge - column - inset, height - edge - inset)    # left, bottom, right, top
-    area_width, area_height = (area[2] - area[0]) / MM, (area[3] - area[1]) / MM
-    text_size = min(max(sheet_width / 420.0 * 5.6, 4.6), 9.0)
 
-    reach = {view[0]: extents(view, rig + [{"corners": [point["place"]]} for point in targets], pieces) for view in VIEWS if view[0] != "lux"}
-    reach["lux"] = reach["plan"]
-    lit = [beam for item in rig for beam in plot.get("beams", {}).get(item["row"]["uuid"], [])]
-    levels = lux_grid(lit, reach["plan"], LUX_CELL) if lit else None
-    top_lux = round_lux(levels["peak"]) if levels else 0.0
-    needed = max(max((box[2] - box[0]) / area_width, (box[3] - box[1]) / area_height) for box in reach.values())
-    scale, scale_text = choose_scale(needed, units)
-    step = grid_step(scale, units)
+def moving(row, which=None):
+    """Whether a fixture pans or tilts (`which`: "pan", "tilt", or either) from the console. A file may give a plain two-channel
+    lamp a pan and a tilt that have no DMX address: that is no moving light."""
+    if row.get("slots", 99) < 4:
+        return False
+    return bool(row.get(f"has_{which}")) if which else bool(row.get("has_pan") or row.get("has_tilt"))
 
-    document = pdf.Document(f"{title_of(show, edits)} - light plot", created=when)
-    held = logo_in(document, logo)
-    for sheet, view in enumerate(views, 1):
-        key, title, seen, across, up, toward, edges = view
-        page = document.page(width, height)
-        box = reach[key]
-        middle = ((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0)
-        centre = ((area[0] + area[2]) / 2.0, (area[1] + area[3]) / 2.0)
-        if key != "plan":
-            # An elevation stands on the foot of the sheet, with a little ground under it, rather than floating in the middle.
-            middle = (middle[0], box[1] - 600.0 + area_height * scale / 2.0)
 
-        def paper_point(point, _across=across, _up=up, _middle=middle, _centre=centre):
-            return (_centre[0] + (dot(point, _across) - _middle[0]) / scale * MM, _centre[1] + (dot(point, _up) - _middle[1]) / scale * MM)
+def symbols_for(rows, plot, edits):
+    """How each fixture type is drawn, by the name it has in the rig: {name: {"symbol", "fill", "letters"}}.
+    What was chosen for the type (edits["types"]), else the symbol that suits it and a shade that tells it from others with the same."""
+    chosen = {}
+    for row in rows:
+        name = row.get("own_type") or type_name(row)
+        if name in chosen:
+            continue
+        wanted = edits["types"].get(name, {}).get("symbol")
+        placed = plot["places"].get(row["uuid"])
+        low, high = plot["types"].get(placed[0], ((0.0,) * 3, (0.0,) * 3)) if placed else ((0.0,) * 3, (0.0,) * 3)
+        chosen[name] = wanted or symbols.suited(name, moving(row, "pan"), moving(row, "tilt"), plot.get("beams", {}).get(row["uuid"], ()), tuple(high[axis] - low[axis] for axis in range(3)))
+    shade = symbols.shades(chosen)
+    return {name: {"symbol": symbol, "fill": symbols.colour_of(edits["types"].get(name, {}).get("fill"), shade[name]), "letters": edits["types"].get(name, {}).get("letters", "")}
+            for name, symbol in chosen.items()}
 
-        def paper_flat(a, b, _middle=middle, _centre=centre):
-            return (_centre[0] + (a - _middle[0]) / scale * MM, _centre[1] + (b - _middle[1]) / scale * MM)
 
-        # What the drawing area shows of the stage, edge to edge.
-        shown = (middle[0] - (area[2] - area[0]) / MM * scale / 2.0, middle[1] - (area[3] - area[1]) / MM * scale / 2.0,
-                 middle[0] + (area[2] - area[0]) / MM * scale / 2.0, middle[1] + (area[3] - area[1]) / MM * scale / 2.0)
+def symbol_place(item, style, view, scale, bigger=1.0, beams=()):
+    """Where and how a fixture's symbol goes on a sheet: (width, depth, angle), in points and degrees.
 
-        page.rect(edge, edge, width - 2 * edge, height - 2 * edge, line=0.9)
-        page.line(width - edge - column, edge, width - edge - column, height - edge, width=0.9)
+    What it hangs from is at the symbol's top and its light leaves at the foot. Seen from above, a
+    fixture that does not move is turned to where it is aimed and one that does to where its front is."""
+    key, across, up = view[0], view[3], view[4]
+    placing, sizes = item["placing"], [item["high"][axis] - item["low"][axis] for axis in range(3)]
+
+    def seen(axis):    # one of its own axes as it lies on the sheet
+        return dot(placing[axis * 3:axis * 3 + 3], across), dot(placing[axis * 3:axis * 3 + 3], up)
+    flat = key in ("plan", "lux")
+    standing = 1 if flat else 2
+    if math.hypot(*seen(standing)) < 0.35:
+        standing = 3 - standing
+    top = seen(standing)
+    angle = math.degrees(math.atan2(top[1], top[0])) - 90.0 if math.hypot(*top) >= 0.05 else 0.0
+    moves = moving(item["row"])
+    if style["symbol"] in symbols.AIMED and not moves and beams:
+        way = dot(beams[0]["direction"], across), dot(beams[0]["direction"], up)
+        if math.hypot(*way) > 0.2:
+            angle = math.degrees(math.atan2(way[1], way[0])) + 90.0
+    millimetre = MM / scale * bigger
+    if style["symbol"] in symbols.STRETCHED:
+        wide, deep = sizes[0] * math.hypot(*seen(0)), sizes[standing] * math.hypot(*top)
+        if style["symbol"] in ("bar", "moving_bar", "panel") and deep > wide:    # long the other way
+            wide, deep, angle = deep, wide, angle + 90.0
+        wide, deep = max(wide * millimetre, SYMBOL_LEAST), max(deep * millimetre, SYMBOL_LEAST * (1.0 if style["symbol"] in ("bar", "moving_bar") else 0.75))
+        if style["symbol"] in ("bar", "moving_bar"):
+            deep = min(max(deep * 2.0, SYMBOL_LEAST), wide)    # its drawing is a strip across the middle of its square
+    else:
+        wide = deep = max(max(size * math.hypot(*seen(axis)) for axis, size in enumerate(sizes)) * millimetre, SYMBOL_LEAST)
+    angle = (angle + 180.0) % 360.0 - 180.0
+    if style["symbol"] in ("bar", "panel", "strobe") and abs(angle) > 90.0:    # never upside down: the two ways round look alike
+        angle -= math.copysign(180.0, angle)
+    return wide, deep, angle
+
+
+# ---------------------------------------------------------------------------- what is on a sheet
+
+def in_pane(pane, item):
+    """Whether a fixture (one of rig_for_plot's) is on this view of a sheet."""
+    row = item["row"]
+    if pane["only"] and row["uuid"] not in pane["only"]:
+        return False
+    return row["uuid"] not in pane["hide"] and (row.get("own_type") or type_name(row)) not in pane["hide_types"] and row["layer"] not in pane["hide_layers"]
+
+
+def object_key(index, item):
+    """What a piece of scenery is called where a sheet leaves it out: its own id, else (a screen or projector added in Openviz) its name."""
+    return item["uuid"] or f"added:{item['name']}"
+
+
+def objects_in_pane(pane, plot):
+    """The scenery on this view of a sheet."""
+    shown = {"truss": pane["truss"], "screen": pane["screens"], "scenery": pane["scenery"]}
+    return [item for index, item in enumerate(plot["objects"]) if shown[kind_of(item)] and item["layer"] not in pane["hide_layers"] and object_key(index, item) not in pane["hide_objects"]]
+
+
+def stacks(items, near=150.0):
+    """The fixtures a plan cannot tell apart, those that hang above one another: a list of uuids for each such spot, the highest first."""
+    spots = []
+    for item in sorted(items, key=lambda entry: -entry["origin"][2]):
+        spot = next((one for one in spots if math.hypot(one[0][0] - item["origin"][0], one[0][1] - item["origin"][1]) <= near), None)
+        if spot is None:
+            spots.append((item["origin"], [item["row"]["uuid"]]))
+        else:
+            spot[1].append(item["row"]["uuid"])
+    return [uuids for _, uuids in spots if len(uuids) > 1]
+
+
+class _Pane:
+    """One view on a sheet, with what it shows and where it goes."""
+
+    def __init__(self, settings, area):
+        self.settings = settings
+        self.view = next(view for view in VIEWS if view[0] == settings["view"])
+        self.key = settings["view"]
+        self.flat = self.key in ("plan", "lux")
+        self.area = area                     # left, bottom, right, top of the drawing itself, in points
+        self.rig = self.ghosts = self.pieces = ()
+        self.plot = {}
+        self.reach = self.frame = self.middle = None
+        self.scale, self.scale_text = 100, "1:100"
+        self.drawing = None
+        self.marked = 0                      # the focus points on it
+
+    def size(self):
+        return (self.area[2] - self.area[0]) / MM, (self.area[3] - self.area[1]) / MM
+
+    def needed(self):
+        """The scale at which all of it fits."""
+        wide, tall = self.size()
+        return max((self.reach[2] - self.reach[0]) / wide, (self.reach[3] - self.reach[1]) / tall)
+
+    def settle(self, scale, scale_text):
+        self.scale, self.scale_text = scale, scale_text
+        wide, tall = self.size()
+        middle = ((self.reach[0] + self.reach[2]) / 2.0, (self.reach[1] + self.reach[3]) / 2.0)
+        if not self.flat and self.reach[1] <= 0.0 and not self.settings["window"]:
+            # An elevation stands on the foot of its field, with a little ground under it, rather than floating in the middle.
+            middle = (middle[0], self.reach[1] - 600.0 + tall * scale / 2.0)
+        self.middle = middle
+        self.frame = (middle[0] - wide * scale / 2.0, middle[1] - tall * scale / 2.0, middle[0] + wide * scale / 2.0, middle[1] + tall * scale / 2.0)
+
+    def flat_at(self, a, b):
+        return ((self.area[0] + self.area[2]) / 2.0 + (a - self.middle[0]) / self.scale * MM, (self.area[1] + self.area[3]) / 2.0 + (b - self.middle[1]) / self.scale * MM)
+
+    def at(self, point):
+        return self.flat_at(dot(point, self.view[3]), dot(point, self.view[4]))
+
+
+def _fields(layout, left, bottom, right, top):
+    """The fields of a sheet for its views, in points, in the order the views are listed."""
+    across, down = {"columns": (2, 1), "rows": (1, 2), "four": (2, 2)}.get(layout, (1, 1))
+    wide, tall = (right - left) / across, (top - bottom) / down
+    return [(left + wide * c, top - tall * (r + 1), left + wide * (c + 1), top - tall * r) for r in range(down) for c in range(across)]
+
+
+def views_title(views):
+    """What a sheet with several views is called: "Plan, front and side views"."""
+    names = list(dict.fromkeys({"right": "side", "lux": "light level"}.get(view, view) for view in views))
+    said = f"{', '.join(names[:-1])} and {names[-1]}" if len(names) > 1 else names[0]
+    return f"{said[0].upper()}{said[1:]} views"
+
+
+def scale_said(scale, units):
+    """A scale as a title block says it."""
+    if units == "imperial":
+        return next((text for ratio, text in IMPERIAL_SCALES if ratio == scale), f"1:{scale:g}")
+    return f"1:{scale:g}"
+
+
+class Plot:
+    """A show's light plot, laid out: every sheet with its views, what each shows and at what scale.
+    `draw_on` then puts the sheets, or one of them, on a document (pdf.Document or svg.Document)."""
+
+    def __init__(self, show, fixtures, plot, paper="a3", units="metric", when=None, edits=None, logo=None, draw=None):
+        self.show, self.plot, self.units, self.logo, self.draw = show, plot, units, logo, draw
+        self.label, sheet_width, sheet_height, _ = PAPERS[paper]
+        self.when = time.localtime() if when is None else when
+        self.edits = edits = paper_edits(edits)
+        self.sheets = edits["pages"]
+        if not self.sheets:
+            raise ValueError("no sheet is chosen")
+        self.rig = rig_for_plot(dress_rows(fixtures, edits), plot)
+        self.styles = symbols_for([item["row"] for item in self.rig], plot, edits)
+        self.width, self.height = sheet_width * MM, sheet_height * MM
+        self.edge = 8.0 * MM
+        self.column = min(max(sheet_width * 0.19, 56.0), 92.0) * MM          # the key and the title block, down the right side
+        inset = 7.0 * MM                                                     # room for the grid's numbers round each drawing
+        self.text_size = min(max(sheet_width / 420.0 * 5.6, 4.6), 9.0)
+        self.panes = []    # for each sheet its views
+        for sheet in self.sheets:
+            fields = _fields(sheet["layout"], self.edge, self.edge, self.width - self.edge - self.column, self.height - self.edge)
+            self.panes.append([self._pane(settings, (x0 + inset, y0 + inset, x1 - inset, y1 - inset - (self.text_size * 1.6 if len(fields) > 1 else 0.0)))
+                               for settings, (x0, y0, x1, y1) in zip(sheet["panes"], fields)])
+        self._choose_scales()
+
+    def _pane(self, settings, area):
+        pane = _Pane(settings, area)
+        pane.rig = [item for item in self.rig if in_pane(settings, item)]
+        pane.ghosts = [item for item in self.rig if not in_pane(settings, item)]
+        pane.plot = dict(self.plot, objects=objects_in_pane(settings, self.plot))
+        pane.pieces = scenery_for_plot(pane.plot)
+        focus = settings["focus"] or self.edits["focus"]
+        pane.targets = focus_points(self.plot) if focus != "none" else []
+        pane.focus = focus
+        # Where only some of the rig is shown, the view is of those: not of a stage they hang far above.
+        room = 1500.0 if settings["scale"] == "fit" and pane.ghosts else None
+        pane.reach = tuple(settings["window"]) if settings["window"] else extents(pane.view, pane.rig + ([] if room else [{"corners": [point["place"]]} for point in pane.targets]), pane.pieces, room)
+        return pane
+
+    def _choose_scales(self):
+        # Sheets of one view that were not given a scale all have the same, so that they can be laid on one another; the views of a
+        # sheet with several share one of its own; whatever is to fit its field alone, or was given a scale, has that.
+        shared = {}
+        for index, panes in enumerate(self.panes):
+            for pane in panes:
+                if pane.settings["scale"] == "auto":
+                    shared.setdefault("one" if len(panes) == 1 else index, []).append(pane)
+                elif pane.settings["scale"] == "fit":
+                    pane.settle(*choose_scale(pane.needed(), self.units))
+                else:
+                    pane.settle(pane.settings["scale"], scale_said(pane.settings["scale"], self.units))
+        for panes in shared.values():
+            scale = choose_scale(max(pane.needed() for pane in panes), self.units)
+            for pane in panes:
+                pane.settle(*scale)
+        for panes in self.panes:
+            for pane in panes:
+                if pane.settings["window"]:    # cut to a part of the stage: what lies beyond is not on it
+                    left, bottom, right, top = pane.frame
+                    pane.rig = [item for item in pane.rig if left <= dot(item["origin"], pane.view[3]) <= right and bottom <= dot(item["origin"], pane.view[4]) <= top]
+
+    def _drawings(self, panes):
+        """Has the core draw the scenery of these views, those with the same things in one go. The light levels have the drawing of a plan."""
+        if not self.draw or self.edits["scenery"] != "lines":
+            return
+        together = {}
+        for pane in panes:
+            if pane.pieces:
+                together.setdefault(tuple(object_key(index, item) for index, item in enumerate(pane.plot["objects"])), []).append(pane)
+        for some in together.values():
+            wanted = {}
+            for pane in some:
+                pane.asked = next((name for name, frame in wanted.items() if frame == (*pane.view[3:6], pane.frame)), f"view{len(wanted)}")
+                wanted[pane.asked] = (*pane.view[3:6], pane.frame)
+            finest = min(pane.scale for pane in some) * FINEST
+            answer = self.draw(drawing_request(some[0].plot, wanted, finest, self.rig)) or {}
+            for pane in some:
+                pane.drawing = answer.get(pane.asked)
+
+    def draw_on(self, document, only=None, ghosts=False):
+        """Puts the sheets on `document`, or the one numbered `only`. `ghosts`: what was left off a view is there too, faint."""
+        chosen = range(len(self.sheets)) if only is None else [only]
+        self._drawings([pane for index in chosen for pane in self.panes[index]])
+        self.held = logo_in(document, self.logo)
+        for index in chosen:
+            self._sheet(document, index, ghosts)
+        return document
+
+    def _sheet(self, document, index, ghosts):
+        page = document.page(self.width, self.height)
+        edge, column = self.edge, self.column
+        page.rect(edge, edge, self.width - 2 * edge, self.height - 2 * edge, line=0.9)
+        page.line(self.width - edge - column, edge, self.width - edge - column, self.height - edge, width=0.9)
+        for pane in self.panes[index]:
+            page.mark(self.panes[index].index(pane), "pane")
+            self._view(page, document, pane, len(self.panes[index]) > 1, ghosts)
+            page.unmark()
+        self._key_and_title(page, index)
+
+    def _view(self, page, document, pane, captioned, ghosts):
+        """One view of the stage into its field."""
+        key, title, seen, across, up, toward, edges = pane.view
+        edits, units, settings = self.edits, self.units, pane.settings
+        area, shown, scale, text_size = pane.area, pane.frame, pane.scale, self.text_size
+        paper_flat, paper_point = pane.flat_at, pane.at
+        rig, pieces, drawing = pane.rig, pane.pieces, pane.drawing
+        dimensions = edits["dimensions"] if settings["dimensions"] is None else settings["dimensions"]
+        spacing = edits["spacing"] if settings["spacing"] is None else settings["spacing"]
+        hanging = rigging.positions(dict(pane.plot, places={item["row"]["uuid"]: self.plot["places"][item["row"]["uuid"]] for item in rig})) if dimensions or spacing else []
+        focused = focus_of([item["row"] for item in rig], self.plot, pane.targets) if pane.targets else {}
+        step = pane.step = grid_step(scale, units)
+        if captioned:
+            page.text((area[0] + area[2]) / 2.0, area[3] + 2.5 * MM, f"{settings['caption'] or title}, {pane.scale_text}", size=text_size * 1.15, font="bold", align="center")
 
         # ---- the grid, with its numbers outside the drawing ----
         page.clip(area[0], area[1], area[2] - area[0], area[3] - area[1])
-        first = math.ceil(shown[0] / step)
-        for count in range(first, int(math.floor(shown[2] / step)) + 1):
+        for count in range(math.ceil(shown[0] / step), int(math.floor(shown[2] / step)) + 1):
             x = paper_flat(count * step, 0.0)[0]
             page.line(x, area[1], x, area[3], stroke=0.86, width=0.25)
-        first = math.ceil(shown[1] / step)
-        for count in range(first, int(math.floor(shown[3] / step)) + 1):
+        for count in range(math.ceil(shown[1] / step), int(math.floor(shown[3] / step)) + 1):
             y = paper_flat(0.0, count * step)[1]
             page.line(area[0], y, area[2], y, stroke=0.86, width=0.25)
         page.unclip()
@@ -723,8 +1141,13 @@ def plot_pdf(show, fixtures, plot, paper="a3", units="metric", when=None, edits=
         page.clip(area[0], area[1], area[2] - area[0], area[3] - area[1])
 
         # ---- the light on the floor, under everything else ----
-        if key == "lux" and levels and top_lux > 0.0:
-            for ri in range(levels["rows"]):
+        pane.lux = (0.0, 0.0, 0)
+        if key == "lux":
+            lit = [beam for item in rig for beam in self.plot.get("beams", {}).get(item["row"]["uuid"], [])]
+            levels = lux_grid(lit, pane.reach, LUX_CELL) if lit else None
+            top_lux = round_lux(levels["peak"]) if levels else 0.0
+            pane.lux = (top_lux, levels["peak"] if levels else 0.0, len(lit))
+            for ri in range(levels["rows"] if top_lux > 0.0 else 0):
                 for ci in range(levels["columns"]):
                     value = levels["values"][ri][ci]
                     if value < top_lux * 0.004:
@@ -736,7 +1159,9 @@ def plot_pdf(show, fixtures, plot, paper="a3", units="metric", when=None, edits=
         # ---- scenery: what is nearer to whoever looks is drawn later, and so on top ----
         whole = (shown[2] - shown[0]) * (shown[3] - shown[1])
         outlines = []
-        for piece in pieces:
+        if drawing:
+            draw_scenery(page, document, drawing, pane.plot, paper_flat, area, light=key == "lux")
+        for piece in pieces if not drawing else ():
             flat = hull([paper_point(point) for point in piece["corners"]])
             if len(flat) < 3:
                 continue
@@ -757,16 +1182,16 @@ def plot_pdf(show, fixtures, plot, paper="a3", units="metric", when=None, edits=
 
         # ---- the zero lines ----
         zero = paper_flat(0.0, 0.0)
-        if key in ("plan", "lux"):
+        if pane.flat:
             page.line(area[0], zero[1], area[2], zero[1], stroke=0.35, width=0.4, dash=(4, 2))
         else:
             page.line(area[0], zero[1], area[2], zero[1], stroke=0.0, width=0.9)    # the floor
-        if key != "side":
+        if across[0]:    # the centre line, in every view across the stage
             page.line(zero[0], area[1], zero[0], area[3], stroke=0.35, width=0.4, dash=(9, 2, 1.5, 2))
             page.text(zero[0] + 2.0, area[3] - text_size - 2.0, "CL", size=text_size, font="bold", shade=0.35)
 
         # ---- a line from each fixture to where it is focused, under the fixtures ----
-        if edits["focus"] == "lines" and key != "lux":
+        if pane.focus == "lines" and key != "lux":
             for item in rig:
                 target = focused.get(item["row"]["uuid"])
                 if target:
@@ -775,33 +1200,24 @@ def plot_pdf(show, fixtures, plot, paper="a3", units="metric", when=None, edits=
 
         # ---- fixtures ----
         taken = Taken()
-        if key in ("front", "side"):
+        if not pane.flat:
             taken.add((area[0], zero[1] - 1.2, area[2], zero[1] + 1.2))    # the floor line: nothing is written across it
-        symbols = []
-        smallest = 2.7 * MM
-        for item in sorted(rig, key=lambda entry: max(dot(point, toward) for point in entry["corners"])):
-            flat = hull([paper_point(point) for point in item["corners"]])
-            if len(flat) < 3:
-                continue
-            x0, y0, x1, y1 = bounds(flat)
-            mid = ((x0 + x1) / 2.0, (y0 + y1) / 2.0)
-            larger = max(x1 - x0, y1 - y0)
-            if larger < smallest:    # too small to read at this scale: drawn bigger than life, about its middle
-                grow = smallest / max(larger, 0.01)
-                flat = [(mid[0] + (x - mid[0]) * grow, mid[1] + (y - mid[1]) * grow) for x, y in flat]
-                x0, y0, x1, y1 = bounds(flat)
-            mark, shade = styles[type_name(item["row"])]
-            page.polygon(flat, stroke=0.0, fill=shade, width=0.6)
-            # The mark turns with the fixture: along whichever of its own axes lies flattest on the sheet.
-            placing = item["placing"]
-            along = max((placing[0:3], placing[3:6]), key=lambda axis: math.hypot(dot(axis, across), dot(axis, up)))
-            angle = math.degrees(math.atan2(dot(along, up), dot(along, across))) if key == "plan" else 0.0
-            draw_mark(page, mark, (x0 + x1) / 2.0, (y0 + y1) / 2.0, min(x1 - x0, y1 - y0) * 0.4, angle, 0.45)
-            symbols.append((item, (x0, y0, x1, y1)))
-            taken.add((x0, y0, x1, y1), owner=item["row"]["uuid"])
+        placed = []
+        nearest = lambda entry: max(dot(point, toward) for point in entry["corners"])
+        for item in sorted(pane.ghosts if ghosts else (), key=nearest):
+            page.mark(item["row"]["uuid"], "fixture ghost")
+            self._fixture(page, pane, item)
+            page.unmark()
+        for item in sorted(rig, key=nearest):
+            page.mark(item["row"]["uuid"])
+            box = self._fixture(page, pane, item)
+            page.unmark()
+            if box:
+                placed.append((item, box))
+                taken.add(box, owner=item["row"]["uuid"])
 
         # ---- each truss's length along it, and how high it hangs ----
-        runs = [one for one in hanging if one["line"] and one["length"] >= 1500.0] if edits["dimensions"] and key != "lux" else []
+        runs = [one for one in hanging if one["line"] and one["length"] >= 1500.0] if dimensions and key != "lux" else []
         for one in runs if key == "plan" else []:
             a, b = (paper_point(end) for end in one["line"])
             long = math.dist(a, b)
@@ -830,7 +1246,7 @@ def plot_pdf(show, fixtures, plot, paper="a3", units="metric", when=None, edits=
 
         # ---- on the plan, how far apart what hangs on each is: a chain along its other side ----
         here = {item["row"]["uuid"]: item["placing"] for item in rig}
-        for one in [one for one in hanging if one["line"] and one["length"] >= 1500.0] if edits["spacing"] and key == "plan" else []:
+        for one in [one for one in hanging if one["line"] and one["length"] >= 1500.0] if spacing and key == "plan" else []:
             a, b = (paper_point(end) for end in one["line"])
             long = math.dist(a, b)
             stops = spacing_stops(one["length"], [rigging.along(one, here[uuid]) for uuid in one["fixtures"] if uuid in here])
@@ -856,23 +1272,24 @@ def plot_pdf(show, fixtures, plot, paper="a3", units="metric", when=None, edits=
                     continue    # no room to say it: the ticks still show it
                 x, y = ((p + q) / 2.0 for p, q in zip(spot(start), spot(end)))
                 at = (x - wide / 2.0, y + 1.6 + (size if raised else 0.0)) if level else (x + (2.0 if side[0] > 0 else -2.0 - wide), y - size * 0.35)
-                page.text(at[0], at[1], words, size=size)
+                page.text(at[0], at[1], words, size=size, halo=HALO)
                 taken.add((at[0] - 0.5, at[1] - 1.0, at[0] + wide + 0.5, at[1] + size))
 
         # ---- focus points: a target each, over everything ----
         marks = []
         reach_of_mark = FOCUS_MARK * 1.5
-        for target in targets:
+        for target in pane.targets:
             x, y = paper_point(target["place"])
             if x < area[0] or x > area[2] or y < area[1] or y > area[3]:
                 continue
             draw_focus(page, x, y, FOCUS_MARK)
             taken.add((x - reach_of_mark, y - reach_of_mark, x + reach_of_mark, y + reach_of_mark))
             marks.append((target, x, y))
+        pane.marked, pane.focused = len(marks), sum(1 for item in rig if item["row"]["uuid"] in focused)
         page.unclip()
 
         # ---- an elevation says how high things hang ----
-        if key in ("front", "side"):
+        if not pane.flat:
             heights = {}
             for item in rig:
                 level = round(item["origin"][2] / 10.0) * 10.0
@@ -886,7 +1303,7 @@ def plot_pdf(show, fixtures, plot, paper="a3", units="metric", when=None, edits=
                 unit = "" if units == "imperial" else " m"
                 words = f"{length(level, units)}{unit}  ({heights[level]})"
                 page.line(area[2] - 5.0 * MM, y, area[2], y, stroke=0.0, width=0.5)
-                page.text(area[2] - 5.6 * MM, y + 1.2, words, size=text_size, align="right")
+                page.text(area[2] - 5.6 * MM, y + 1.2, words, size=text_size, align="right", halo=HALO)
                 taken.add((area[2] - 6.0 * MM - pdf.text_width(words, text_size), y - 1.0, area[2], y + text_size + 1.5))
 
         # ---- and at the other edge: how far upstage each truss is on the plan, how high its underside on an elevation ----
@@ -908,7 +1325,7 @@ def plot_pdf(show, fixtures, plot, paper="a3", units="metric", when=None, edits=
                 words = f"{length(value, units)}{'' if units == 'imperial' else ' m'}  {', '.join(called[:2])}{'…' if len(called) > 2 else ''}"
                 words = pdf.fit(words, 48.0 * MM, text_size * 0.95)
                 page.line(area[0], y, area[0] + 5.0 * MM, y, stroke=0.0, width=0.5)
-                page.text(area[0] + 5.6 * MM, y + 1.2, words, size=text_size * 0.95)
+                page.text(area[0] + 5.6 * MM, y + 1.2, words, size=text_size * 0.95, halo=HALO)
                 taken.add((area[0], y - 1.0, area[0] + 6.0 * MM + pdf.text_width(words, text_size * 0.95), y + text_size + 1.5))
 
         # ---- each focus point's name beside it, where nothing else is ----
@@ -930,27 +1347,219 @@ def plot_pdf(show, fixtures, plot, paper="a3", units="metric", when=None, edits=
             if best is None:
                 continue
             taken.add((best[1][0], best[1][1], best[1][0] + wide, best[1][1] + tall))
-            page.text(best[1][0] + 0.5, best[1][1] + size * 0.25, target["name"], size=size, font="italic")
+            page.text(best[1][0] + 0.5, best[1][1] + size * 0.25, target["name"], size=size, font="italic", halo=HALO)
 
-        if key != "lux" and edits["labels"] != "none":
-            _labels(page, key, symbols, taken, area, text_size, edits)
+        labels = settings["labels"] or edits["labels"]
+        if key != "lux" and labels != "none":
+            _labels(page, "plan" if pane.flat else key, placed, taken, area, text_size, dict(edits, labels=labels), settings["labels_at"])
+
+        # ---- what was written and measured on it ----
+        page.clip(area[0], area[1], area[2] - area[0], area[3] - area[1])
+        for number, made in enumerate(settings["marks"]):
+            page.mark(number, "note")
+            if made["kind"] == "text":
+                x, y = paper_flat(*made["at"])
+                size = text_size * 1.15
+                for index, line in enumerate(made["text"].splitlines()):
+                    page.text(x, y - size * (0.8 + 1.25 * index), line, size=size, halo=HALO)
+            else:
+                draw_dimension(page, paper_flat(*made["from"]), paper_flat(*made["to"]), f"{length(math.dist(made['from'], made['to']), units)}{'' if units == 'imperial' else ' m'}", text_size * 0.95)
+            page.unmark()
+        page.unclip()
 
         # ---- which way round the drawing is ----
         faint = text_size * 0.95
-        page.text(area[0] + 3.0, area[1] + 3.0, edges[0], size=faint, shade=0.5)
-        page.text(area[2] - 3.0, area[1] + 3.0, edges[1], size=faint, align="right", shade=0.5)
-        # Beside the centre line where that runs through the middle of the sheet, not on it.
+        page.text(area[0] + 3.0, area[1] + 3.0, edges[0], size=faint, shade=0.5, halo=HALO)
+        page.text(area[2] - 3.0, area[1] + 3.0, edges[1], size=faint, align="right", shade=0.5, halo=HALO)
+        # Beside the centre line where that runs through the middle of the field, not on it.
         aside = (area[0] + area[2]) / 2.0
-        if key != "side" and abs(zero[0] - aside) < 40.0:
+        if across[0] and abs(zero[0] - aside) < 40.0:
             aside = zero[0] - 45.0
-        page.text(aside, area[1] + 3.0, edges[2], size=faint, align="center", shade=0.5)
-        page.text(aside, area[3] - faint - 2.0, edges[3], size=faint, align="center", shade=0.5)
+        page.text(aside, area[1] + 3.0, edges[2], size=faint, align="center", shade=0.5, halo=HALO)
+        page.text(aside, area[3] - faint - 2.0, edges[3], size=faint, align="center", shade=0.5, halo=HALO)
 
-        _key_and_title(page, show, rig, names, styles, plot, (width - edge - column, edge, width - edge, height - edge),
-                       f"{title}, {seen}", scale_text, label, step, units, when, sheet, len(views), smallest / MM * scale,
-                       lux=(top_lux, levels["peak"] if levels else 0.0, len(lit)) if key == "lux" else None, edits=edits,
-                       focus=(len(marks), sum(1 for item in rig if item["row"]["uuid"] in focused)), logo=held)
-    return document.data()
+    def _fixture(self, page, pane, item):
+        """Draws a fixture where it hangs, as its type is drawn. The box it fills on the sheet, or None if it has none."""
+        flat = hull([pane.at(point) for point in item["corners"]])
+        if len(flat) < 3:
+            return None
+        style = self.styles[item["row"].get("own_type") or type_name(item["row"])]
+        x0, y0, x1, y1 = bounds(flat)
+        mid = ((x0 + x1) / 2.0, (y0 + y1) / 2.0)
+        if style["symbol"] == symbols.OUTLINE:
+            larger = max(x1 - x0, y1 - y0)
+            if larger < SMALLEST:    # too small to read at this scale: drawn bigger than life, about its middle
+                grow = SMALLEST / max(larger, 0.01)
+                flat = [(mid[0] + (x - mid[0]) * grow, mid[1] + (y - mid[1]) * grow) for x, y in flat]
+                x0, y0, x1, y1 = bounds(flat)
+            page.polygon(flat, stroke=0.0, fill=style["fill"], width=0.6)
+            if style["letters"]:
+                size = min(max(min(x1 - x0, y1 - y0) * 0.45, 4.0), 11.0)
+                page.text(mid[0], mid[1] - size * 0.36, style["letters"], size=size, font="bold", align="center", halo=size * 0.16)
+            return x0, y0, x1, y1
+        wide, deep, angle = symbol_place(item, style, pane.view, pane.scale, self.edits["symbol_size"], self.plot.get("beams", {}).get(item["row"]["uuid"], ()))
+        symbols.draw(page, style["symbol"], mid[0], mid[1], wide, deep, angle, style["fill"], style["letters"])
+        left, bottom, right, top = symbols.reach(style["symbol"], wide, deep, angle)
+        return mid[0] + left, mid[1] + bottom, mid[0] + right, mid[1] + top
+
+    def _key_and_title(self, page, index):
+        """The right-hand column of a sheet: what each symbol stands for, and what the sheet is."""
+        edits, units, sheet, panes = self.edits, self.units, self.sheets[index], self.panes[index]
+        left, bottom, right, top = self.width - self.edge - self.column, self.edge, self.width - self.edge, self.height - self.edge
+        pad = 3.0 * MM
+        inner = right - left - 2 * pad
+        lux = next((pane for pane in panes if pane.key == "lux"), None)
+        others = [pane for pane in panes if pane.key != "lux"]
+        on_sheet = {}
+        for pane in panes:
+            for item in pane.rig:
+                on_sheet[item["row"]["uuid"]] = item
+        left_off = len(self.rig) - len(on_sheet)
+
+        # ---- title block, at the foot: as tall as what it holds ----
+        said = list(dict.fromkeys(pane.scale_text for pane in panes))
+        steps = list(dict.fromkeys(pane.step for pane in panes))
+        facts = title_facts(edits) + [
+            ("Scale", f"{said[0] if len(said) == 1 else 'As noted'} on {self.label}"),
+            ("Grid", ("As drawn" if len(steps) > 1 else f"{int(round(steps[0] / FOOT))} ft" if units == "imperial" else f"{steps[0] / 1000.0:g} m")),
+            ("Fixtures", (f"{len(on_sheet)} of {len(self.rig)}" if left_off else str(len(self.rig))) + (f", and {self.plot['unplaced']} without a place, not drawn" if self.plot.get("unplaced") else "")),
+            ("Date", edits["date"] or time.strftime("%Y-%m-%d %H:%M", self.when)),
+            ("Sheet", f"{index + 1} of {len(self.sheets)}")]
+        above = LOGO_HEIGHT + 3.0 * MM if self.held else 0.0
+        block = (20.0 + 4.1 * len(facts)) * MM + above
+        page.line(left, bottom + block, right, bottom + block, width=0.9)
+        if self.held:
+            draw_logo(page, self.held, left + pad, bottom + block - 2.5 * MM - LOGO_HEIGHT, inner, LOGO_HEIGHT)
+        y = bottom + block - 6.0 * MM - above
+        page.text(left + pad, y, pdf.fit(title_of(self.show, edits), inner, 12, "bold"), size=12, font="bold")
+        y -= 5.2 * MM
+        title = sheet["title"] or (views_title([pane.key for pane in panes]) if len(panes) > 1 else f"{panes[0].view[1]}, {panes[0].view[2]}")
+        page.text(left + pad, y, pdf.fit(f"Light plot: {title}", inner, 8, "bold"), size=8, font="bold")
+        y -= 1.5 * MM
+        for what, value in facts:
+            y -= 4.1 * MM
+            page.text(left + pad, y, what, size=6.5, shade=0.4)
+            page.text(left + pad + 15.0 * MM, y, pdf.fit(value, inner - 15.0 * MM, 7.5), size=7.5)
+        page.text(right - pad, bottom + 2.2 * MM, "Openviz", size=6, align="right", shade=0.45)
+        foot = " - ".join(part for part in (edits["company"], edits["contact"]) if part) or self.show
+        page.text(left + pad, bottom + 2.2 * MM, pdf.fit(foot, inner - 12.0 * MM, 6), size=6, shade=0.45)
+
+        y = top
+        if lux is not None:
+            y = _lux_key(page, (left, bottom, right, top), lux.lux, units)
+        if not others or not sheet["key"]:
+            return
+        # ---- the key, from the top ----
+        y -= 6.0 * MM
+        page.text(left + pad, y, "Key", size=9, font="bold")
+        y -= 2.5 * MM
+        counts, everywhere, called = {}, {}, {}
+        for item in self.rig:
+            own = item["row"].get("own_type") or type_name(item["row"])
+            called[own] = type_name(item["row"])
+            everywhere[own] = everywhere.get(own, 0) + 1
+            counts[own] = counts.get(own, 0) + (1 if item["row"]["uuid"] in on_sheet else 0)
+        names = sorted((own for own in counts if counts[own]), key=lambda own: called[own].casefold())
+        row_height, sample, notes_room = 9.0 * MM, 7.4 * MM, 30.0 * MM
+        for nth, name in enumerate(names):
+            if y - row_height < bottom + block + notes_room:
+                page.text(left + pad, y - 4.0 * MM, f"and {len(names) - nth} more types", size=7, font="italic", shade=0.3)
+                y -= 6.0 * MM
+                break
+            y -= row_height
+            style, middle = self.styles[name], (left + pad + sample / 2.0, y + sample / 2.0 - 0.4 * MM)
+            if style["symbol"] == symbols.OUTLINE:
+                item = next(item for item in self.rig if (item["row"].get("own_type") or type_name(item["row"])) == name)
+                long, wide = item["high"][0] - item["low"][0], item["high"][1] - item["low"][1]
+                grow = sample * 0.86 / max(long, wide, 1.0)
+                half = (max(long * grow, sample * 0.3) / 2.0, max(wide * grow, sample * 0.3) / 2.0)
+                page.rect(middle[0] - half[0], middle[1] - half[1], 2 * half[0], 2 * half[1], fill=style["fill"], line=0.6)
+                if style["letters"]:
+                    page.text(middle[0], middle[1] - 2.0, style["letters"], size=5.6, font="bold", align="center", halo=0.9)
+            else:
+                symbols.draw(page, style["symbol"], middle[0], middle[1], sample, sample, 0.0, style["fill"], style["letters"])
+            words = left + pad + sample + 2.5 * MM
+            page.text(words, y + 3.6 * MM, pdf.fit(called[name], right - pad - words, 7.2, "bold"), size=7.2, font="bold")
+            page.text(words, y + 0.6 * MM, f"{counts[name]} on stage" if counts[name] == everywhere[name] else f"{counts[name]} here, {everywhere[name]} on stage", size=6.4, shade=0.3)
+
+        # ---- what the lines mean ----
+        y -= 4.5 * MM
+        objects = [item for pane in others for item in pane.plot["objects"] if item["boxes"]]
+        kinds = {kind_of(item) for item in objects}
+        projectors = any(item["kind"] == "Projector" for item in objects)
+        screens = any(item["kind"] != "Projector" and kind_of(item) == "screen" for item in objects)
+        shown = "Screen or projector" if projectors and screens else "Projector" if projectors else "Screen"
+        drawn = any(pane.drawing for pane in others)
+        swatches = [("Truss", 0.3, 0.88, "truss" in kinds), (shown, 0.15, 0.75, "screen" in kinds), ("Scenery" if drawn else "Scenery (the box each piece fills)", 0.55, 0.955, "scenery" in kinds)]
+        for text, stroke, fill, there in swatches:
+            if there and y - 4.6 * MM > bottom + block + 12.0 * MM:
+                y -= 4.6 * MM
+                page.rect(left + pad, y, 6.4 * MM, 2.6 * MM, stroke=stroke, fill=fill, line=0.4)
+                page.text(left + pad + sample + 2.5 * MM, y + 0.5 * MM, pdf.fit(text, inner - sample - 2.5 * MM, 6.6), size=6.6)
+        marked, focused = max(pane.marked for pane in others), max(pane.focused for pane in others)
+        if marked and y - 5.6 * MM > bottom + block + 12.0 * MM:
+            y -= 5.6 * MM
+            draw_focus(page, left + pad + 3.2 * MM, y + 1.3 * MM, FOCUS_MARK * 0.8)
+            words = "Focus point" + (f", with a line from each fixture focused on it ({focused})" if any(pane.focus == "lines" for pane in others) and focused else "")
+            page.text(left + pad + sample + 2.5 * MM, y + 0.5 * MM, pdf.fit(words, inner - sample - 2.5 * MM, 6.6), size=6.6)
+
+        # ---- the show's own notes, and how the sheet is to be read ----
+        own = [line for line in edits["notes"].splitlines() if line.strip()]
+        reading = []
+        if sheet["notes"]:
+            labels = {pane.settings["labels"] or edits["labels"] for pane in others}
+            beside = {"id_patch": "Beside each fixture: its ID and, on the plan, universe.address.", "id": "Beside each fixture: its ID.",
+                      "patch": "Beside each fixture, on the plan: universe.address.", "purpose": "Beside each fixture: its purpose, or its ID where it has none.", "none": ""}[labels.pop()] if len(labels) == 1 else ""
+            if left_off:
+                reading.append(f"{left_off} fixture{'s' if left_off != 1 else ''} of this rig {'are' if left_off != 1 else 'is'} left off this sheet.")
+            if beside:
+                reading.append(f"{beside} Fixtures on one spot share a label, the highest first.")
+            smallest = SYMBOL_LEAST / MM * max(pane.scale for pane in others)
+            reading.append(f"Symbols are about as large as their fixtures, or {length(smallest, units)}{'' if units == 'imperial' else ' m'} across where those are smaller.")
+            if any(not pane.flat for pane in others):
+                reading.append("Heights at the right of an elevation: where fixtures hang, and how many.")
+            if any(edits["dimensions"] if pane.settings["dimensions"] is None else pane.settings["dimensions"] for pane in others) and "truss" in kinds:
+                reading.append("Truss: its length and the height of its underside; at the left edge how far upstage it is, or how high on an elevation.")
+            if any((edits["spacing"] if pane.settings["spacing"] is None else pane.settings["spacing"]) and pane.key == "plan" for pane in others) and "truss" in kinds:
+                reading.append("Along each truss on the plan: from its end to the middle of each fixture on it, and between them.")
+        y -= 2.0 * MM
+        for nth, note in enumerate(own + reading):
+            mine = nth < len(own)    # what was written for this show: darker
+            for line in wrap(note, inner, 6.4 if mine else 6.0):
+                if y - 2.8 * MM < bottom + block + 1.5 * MM:
+                    break
+                y -= 3.0 * MM if mine else 2.8 * MM
+                page.text(left + pad, y, line, size=6.4 if mine else 6.0, shade=0.0 if mine else 0.35)
+            y -= 0.8 * MM
+
+
+SMALLEST = 2.7 * MM    # an outline smaller than this is drawn as large
+
+
+def plot_pdf(show, fixtures, plot, paper="a3", units="metric", when=None, edits=None, logo=None, draw=None):
+    """The light plot of a show: bytes of a PDF with the sheets its paper asks for (paper_edits: a plan,
+    a front and a side view and the light on the floor, unless told otherwise). `fixtures` are the
+    show's patch rows, `plot` what `read_plot` made of the core's answer, `edits` what was changed
+    about the paper, `logo` the picture of the show's logo (logo_in), `draw` a function that has the
+    core draw the scenery (told drawing_request's text, it answers with what read_drawing made, or
+    nothing): without it, or where the show's paper says so, each piece is drawn as the box it fills."""
+    laid = Plot(show, fixtures, plot, paper, units, when, edits, logo, draw)
+    return laid.draw_on(pdf.Document(f"{title_of(show, laid.edits)} - light plot", created=laid.when)).data()
+
+
+def sheet_markup(show, fixtures, plot, ident, paper="a3", units="metric", when=None, edits=None, logo=None, draw=None, ghosts=False):
+    """One sheet of the plot as a page can show it and pick from it: {"svg", "pictures": {name: (kind, bytes)},
+    "views": [{"view", "scale", "shown": [uuid], "hidden": [uuid], "stacks": [[uuid, ...], ...],
+    "area" (its field on the page, points from the lower left), "frame" (the stage in it, millimetres along its axes)}]}. What was left off a view is drawn faintly with `ghosts`."""
+    laid = Plot(show, fixtures, plot, paper, units, when, edits, logo, draw)
+    index = next((k for k, sheet in enumerate(laid.sheets) if sheet["id"] == ident), None)
+    if index is None:
+        raise ValueError("that sheet is no longer on the plot")
+    document = laid.draw_on(svg.Document(), index, ghosts)
+    return {"svg": document.pages[0].markup(), "pictures": document.pictures,
+            "views": [{"view": pane.key, "scale": pane.scale_text, "shown": [item["row"]["uuid"] for item in pane.rig], "hidden": [item["row"]["uuid"] for item in pane.ghosts],
+                       "stacks": stacks(pane.rig) if pane.flat else [],
+                       "area": list(pane.area), "frame": list(pane.frame)} for pane in laid.panes[index]]}
 
 
 def id_ranges(ids):
@@ -978,7 +1587,7 @@ def id_ranges(ids):
     return out
 
 
-def _labels(page, key, symbols, taken, area, text_size, edits=None):
+def _labels(page, key, symbols, taken, area, text_size, edits=None, moved=None):
     """Writes beside each fixture what it is: its ID, and on the plan its patch under it (or what
     `edits["labels"]` asks for: the ID alone, the patch alone, or its purpose).
 
@@ -1059,7 +1668,11 @@ def _labels(page, key, symbols, taken, area, text_size, edits=None):
         owner = members[0]["row"]["uuid"]    # a label never lies on its own fixtures: it is sought outside their box
 
         best, fewest, far = None, None, 0
-        for ring in range(9 if key == "plan" else 4):
+        by = next((moved[item["row"]["uuid"]] for item in members if item["row"]["uuid"] in moved), None) if moved else None
+        if by:    # put there by hand
+            best, fewest = (mid[0] + by[0] * MM - wide / 2.0, mid[1] + by[1] * MM - tall / 2.0), 0
+            far = math.hypot(max(best[0] - x1, x0 - best[0] - wide, 0.0), max(best[1] - y1, y0 - best[1] - tall, 0.0)) > 3.5 * MM    # tied to it by a line once it is away from it
+        for ring in range(0 if by else 9 if key == "plan" else 4):
             dy = gap + ring * (tall * 0.9 + gap)
             dx = gap + ring * (wide * 0.6 + gap)
             above, below = (mid[0] - wide / 2.0, y1 + dy), (mid[0] - wide / 2.0, y0 - dy - tall)
@@ -1087,14 +1700,17 @@ def _labels(page, key, symbols, taken, area, text_size, edits=None):
             start = (min(max(mid[0], best[0]), best[0] + wide), min(max(mid[1], best[1]), best[1] + tall))
             end = (min(max(start[0], x0), x1), min(max(start[1], y0), y1))
             page.line(start[0], start[1], end[0], end[1], stroke=0.35, width=0.25)
-        y = best[1] + tall
-        for runs, width in zip(lines, widths):
-            size = max(size for _, _, size in runs)
-            y -= size * 1.04
-            x = best[0] + (wide - width) / 2.0
-            for text, font, run_size in runs:
-                page.text(x, y + size * 0.2, text, size=run_size, font=font)
-                x += pdf.text_width(text, run_size, font)
+        page.mark(owner, "label")
+        for only_halo in (True, False):    # the white round all of it first, so that no letter's covers its neighbour
+            y = best[1] + tall
+            for runs, width in zip(lines, widths):
+                size = max(size for _, _, size in runs)
+                y -= size * 1.04
+                x = best[0] + (wide - width) / 2.0
+                for text, font, run_size in runs:
+                    page.text(x, y + size * 0.2, text, size=run_size, font=font, halo=HALO if only_halo else 0.0, only_halo=only_halo)
+                    x += pdf.text_width(text, run_size, font)
+        page.unmark()
 
 
 def title_facts(edits):
@@ -1103,117 +1719,6 @@ def title_facts(edits):
     if edits["revision"] or edits["revision_note"]:
         facts.append(("Revision", " - ".join(part for part in (edits["revision"], edits["revision_note"]) if part)))
     return [(what, value) for what, value in facts if value]
-
-
-def _key_and_title(page, show, rig, names, styles, plot, box, view, scale_text, paper_label, step, units, when, sheet, sheets, floor_mm, lux=None, edits=None,
-                   focus=(0, 0), logo=None):
-    """The right-hand column of a plot sheet: what each mark stands for, and what the sheet is.
-    On the light sheet, `lux` is (the top of the scale, the highest reading, the number of beams) and the key is the scale.
-    `focus` is (the focus points marked on the sheet, the fixtures focused on one); `logo` what logo_in held, at the title block's head."""
-    edits = paper_edits(edits)
-    left, bottom, right, top = box
-    pad = 3.0 * MM
-    inner = right - left - 2 * pad
-    if lux is not None:
-        _lux_key(page, box, lux, units)
-
-    # ---- title block, at the foot: as tall as what it holds ----
-    facts = title_facts(edits) + [
-        ("Scale", f"{scale_text} on {paper_label}"),
-        ("Grid", f"{int(round(step / FOOT))} ft" if units == "imperial" else f"{step / 1000.0:g} m"),
-        ("Fixtures", f"{len(rig)}, and {plot['unplaced']} without a place, not drawn" if plot.get("unplaced") else str(len(rig))),
-        ("Date", edits["date"] or time.strftime("%Y-%m-%d %H:%M", when)),
-        ("Sheet", f"{sheet} of {sheets}")]
-    above = LOGO_HEIGHT + 3.0 * MM if logo else 0.0
-    block = (20.0 + 4.1 * len(facts)) * MM + above
-    page.line(left, bottom + block, right, bottom + block, width=0.9)
-    if logo:
-        draw_logo(page, logo, left + pad, bottom + block - 2.5 * MM - LOGO_HEIGHT, inner, LOGO_HEIGHT)
-    y = bottom + block - 6.0 * MM - above
-    page.text(left + pad, y, pdf.fit(title_of(show, edits), inner, 12, "bold"), size=12, font="bold")
-    y -= 5.2 * MM
-    page.text(left + pad, y, pdf.fit(f"Light plot: {view}", inner, 8, "bold"), size=8, font="bold")
-    y -= 1.5 * MM
-    for what, value in facts:
-        y -= 4.1 * MM
-        page.text(left + pad, y, what, size=6.5, shade=0.4)
-        page.text(left + pad + 15.0 * MM, y, pdf.fit(value, inner - 15.0 * MM, 7.5), size=7.5)
-    page.text(right - pad, bottom + 2.2 * MM, "Openviz", size=6, align="right", shade=0.45)
-    foot = " - ".join(part for part in (edits["company"], edits["contact"]) if part) or show
-    page.text(left + pad, bottom + 2.2 * MM, pdf.fit(foot, inner - 12.0 * MM, 6), size=6, shade=0.45)
-
-    if lux is not None:
-        return
-    # ---- the key, from the top ----
-    y = top - 6.0 * MM
-    page.text(left + pad, y, "Key", size=9, font="bold")
-    y -= 2.5 * MM
-    counts = {}
-    shape = {}
-    for item in rig:
-        name = type_name(item["row"])
-        counts[name] = counts.get(name, 0) + 1
-        shape.setdefault(name, (item["high"][0] - item["low"][0], item["high"][1] - item["low"][1]))
-    row_height = 8.2 * MM
-    sample = 6.4 * MM
-    notes_room = 30.0 * MM
-    for index, name in enumerate(names):
-        if y - row_height < bottom + block + notes_room:
-            page.text(left + pad, y - 4.0 * MM, f"and {len(names) - index} more types", size=7, font="italic", shade=0.3)
-            y -= 6.0 * MM
-            break
-        y -= row_height
-        mark, shade = styles[name]
-        long, wide = shape[name]
-        grow = sample / max(long, wide, 1.0)
-        half = (max(long * grow, sample * 0.3) / 2.0, max(wide * grow, sample * 0.3) / 2.0)
-        mid = (left + pad + sample / 2.0, y + sample / 2.0 - 0.6 * MM)
-        page.rect(mid[0] - half[0], mid[1] - half[1], 2 * half[0], 2 * half[1], fill=shade, line=0.6)
-        draw_mark(page, mark, mid[0], mid[1], min(half) * 0.8, 0.0, 0.45)
-        words = left + pad + sample + 2.5 * MM
-        page.text(words, y + 3.4 * MM, pdf.fit(name, right - pad - words, 7.2, "bold"), size=7.2, font="bold")
-        page.text(words, y + 0.4 * MM, f"{counts[name]} on stage", size=6.4, shade=0.3)
-
-    # ---- what the lines mean ----
-    y -= 4.5 * MM
-    kinds = {"truss": False, "screen": False, "scenery": False}
-    for item in plot["objects"]:
-        if item["boxes"]:
-            kinds[kind_of(item)] = True
-    projectors = any(item["kind"] == "Projector" and item["boxes"] for item in plot["objects"])
-    screens = any(item["kind"] != "Projector" and item["boxes"] and kind_of(item) == "screen" for item in plot["objects"])
-    shown = "Screen or projector" if projectors and screens else "Projector" if projectors else "Screen"
-    swatches = [("Truss", 0.3, 0.88, kinds["truss"]), (shown, 0.15, 0.75, kinds["screen"]), ("Scenery (the box each piece fills)", 0.55, 0.955, kinds["scenery"])]
-    for text, stroke, fill, there in swatches:
-        if there and y - 4.6 * MM > bottom + block + 12.0 * MM:
-            y -= 4.6 * MM
-            page.rect(left + pad, y, sample, 2.6 * MM, stroke=stroke, fill=fill, line=0.4)
-            page.text(left + pad + sample + 2.5 * MM, y + 0.5 * MM, pdf.fit(text, inner - sample - 2.5 * MM, 6.6), size=6.6)
-    if focus[0] and y - 5.6 * MM > bottom + block + 12.0 * MM:
-        y -= 5.6 * MM
-        draw_focus(page, left + pad + sample / 2.0, y + 1.3 * MM, FOCUS_MARK * 0.8)
-        words = "Focus point" + (f", with a line from each fixture focused on it ({focus[1]})" if edits["focus"] == "lines" and focus[1] else "")
-        page.text(left + pad + sample + 2.5 * MM, y + 0.5 * MM, pdf.fit(words, inner - sample - 2.5 * MM, 6.6), size=6.6)
-    beside = {"id_patch": "Beside each fixture: its ID and, on the plan, universe.address.", "id": "Beside each fixture: its ID.",
-              "patch": "Beside each fixture, on the plan: universe.address.", "purpose": "Beside each fixture: its purpose, or its ID where it has none.",
-              "none": ""}[edits["labels"]]
-    notes = [line for line in edits["notes"].splitlines() if line.strip()]
-    notes += [f"{beside} Fixtures on one spot share a label, the highest first." if beside else "",
-              f"Fixtures are drawn at their true size, or as {length(floor_mm, units)}{'' if units == 'imperial' else ' m'} across where smaller.",
-              "Heights at the right of an elevation: where fixtures hang, and how many."]
-    if edits["dimensions"] and any(kind_of(item) == "truss" for item in plot["objects"]):
-        notes.append("Truss: its length and the height of its underside; at the left edge how far upstage it is, or how high on an elevation.")
-    if edits["spacing"] and any(kind_of(item) == "truss" for item in plot["objects"]):
-        notes.append("Along each truss on the plan: from its end to the middle of each fixture on it, and between them.")
-    y -= 2.0 * MM
-    for index, note in enumerate(note for note in notes if note):
-        mine = index < len([line for line in edits["notes"].splitlines() if line.strip()])    # what was written for this show: darker
-        for line in wrap(note, inner, 6.4 if mine else 6.0):
-            if y - 2.8 * MM < bottom + block + 1.5 * MM:
-                break
-            y -= 3.0 * MM if mine else 2.8 * MM
-            page.text(left + pad, y, line, size=6.4 if mine else 6.0, shade=0.0 if mine else 0.35)
-        y -= 0.8 * MM
 
 
 def _lux_key(page, box, lux, units):
@@ -1252,6 +1757,7 @@ def _lux_key(page, box, lux, units):
             y -= 2.8 * MM
             page.text(left + pad, y, line, size=6.0, shade=0.35)
         y -= 0.8 * MM
+    return y
 
 
 def wrap(text, width, size, font="regular"):
@@ -1287,12 +1793,19 @@ class Lists:
         self.title = ""
         self.y = 0.0
         self.columns = None
+        self.follow = False    # whether the list to come goes on where the last one ended
 
     def start(self, title):
-        """A new page under a new title."""
+        """A new page under a new title; or, with `self.follow`, the list under a heading of its own on the page the last one ended on, where there is room for more than its head."""
         self.title = title
         self.columns = None
-        self._page()
+        if not self.follow or self.page is None or self.y - 120.0 < self.bottom:
+            self._page()
+            return
+        self.y -= 16.0
+        self.page.text(self.left, self.y - 10.0, title, size=11.5, font="bold")
+        self.page.line(self.left, self.y - 15.0, self.right, self.y - 15.0, width=0.6)
+        self.y -= 22.0
 
     def _page(self):
         self.page = self.document.page(self.width, self.height)
@@ -1420,8 +1933,8 @@ def read_wheels(text, picture=None):
     return types
 
 
-def read_ppm(data):
-    """A binary PPM ("P6", 255 levels) as (width, height, RGB bytes), or None."""
+def read_ppm(data, grey=False):
+    """A binary PPM ("P6", 255 levels) as (width, height, RGB bytes), or None. `grey`: a PGM ("P5"), a byte a pixel."""
     parts, at = [], 0
     while len(parts) < 4 and at < len(data):
         while at < len(data) and data[at:at + 1].isspace():
@@ -1435,13 +1948,14 @@ def read_ppm(data):
             at += 1
         parts.append(data[start:at])
     try:
-        if parts[0] != b"P6" or int(parts[3]) != 255:
+        if parts[0] != (b"P5" if grey else b"P6") or int(parts[3]) != 255:
             return None
         width, height = int(parts[1]), int(parts[2])
     except (IndexError, ValueError):
         return None
-    pixels = data[at + 1:at + 1 + width * height * 3]
-    return (width, height, pixels) if width > 0 and height > 0 and len(pixels) == width * height * 3 else None
+    size = width * height * (1 if grey else 3)
+    pixels = data[at + 1:at + 1 + size]
+    return (width, height, pixels) if width > 0 and height > 0 and len(pixels) == size else None
 
 
 def paperwork_pdf(show, detail, plot, paper="a3", units="metric", when=None, edits=None, wheels=None, logo=None):
@@ -1480,16 +1994,18 @@ def paperwork_pdf(show, detail, plot, paper="a3", units="metric", when=None, edi
     # ---- summary ----
     points = focus_points(plot)
     focused = focus_of(rows, plot, points)
-    if edits["lists"]["summary"]:
-        summary(lists, show, rows, left_out, totals, detail, units, edits, mass, mass_unit, points, focused)
-    if edits["lists"]["schedule"]:
-        schedule(lists, rows, plot, units, mass, mass_unit, watts, remarks, extra, focused)
-    if edits["lists"]["positions"]:
-        hanging_positions(lists, rows, plot, units, mass, mass_unit)
-    if edits["lists"]["patch"]:
-        patch_list(lists, rows, detail, remarks)
-    if edits["lists"]["wheels"] and wheels:
-        colours_and_gobos(lists, wheels, edits)
+    write = {"summary": lambda: summary(lists, show, rows, left_out, totals, detail, units, edits, mass, mass_unit, points, focused),
+             "schedule": lambda: schedule(lists, rows, plot, units, mass, mass_unit, watts, remarks, extra, focused, edits),
+             "positions": lambda: hanging_positions(lists, rows, plot, units, mass, mass_unit, edits),
+             "circuits": lambda: circuit_list(lists, rows, extra, watts) if any(extra(row, "circuit") for row in rows) else None,
+             "patch": lambda: patch_list(lists, rows, detail, remarks),
+             "wheels": lambda: colours_and_gobos(lists, wheels, edits) if wheels else None}
+    for key in edits["list_order"]:
+        if edits["lists"][key]:
+            lists.follow = key in edits["list_follow"]
+            write[key]()
+    if not lists.pages:    # what was chosen has nothing in it
+        raise ValueError("the lists that are chosen are empty")
     lists.finish()
     return document.data()
 
@@ -1518,9 +2034,10 @@ def summary(lists, show, rows, left_out, totals, detail, units, edits, mass, mas
         facts.append(f"{missing} fixtures are left out because the rig file does not carry their fixture type.")
     if detail["conflicts"]:
         facts.append(f"{len(detail['conflicts'])} pairs of fixtures share addresses: see the patch.")
-    lists.lines(facts)
+    shown = {key: key not in edits["summary_hide"] for key in PAPER_SUMMARY}
+    if shown["facts"]:
+        lists.lines(facts)
 
-    lists.heading("Fixtures by type")
     kinds = {}
     for row in rows:
         entry = kinds.setdefault((type_name(row), row["mode"]), {"count": 0, "slots": row["slots"], "each": row["weight"], "weight": 0.0,
@@ -1532,10 +2049,11 @@ def summary(lists, show, rows, left_out, totals, detail, units, edits, mass, mas
                       f"{entry['draw']:,.0f}" if entry["draw"] else "", f"{entry['power']:,.0f}" if entry["power"] else ""])
              for (name, mode), entry in sorted(kinds.items(), key=lambda item: (item[0][0].casefold(), natural(item[0][1])))]
     table.append(("total", ["Total", "", len(rows), "", "", mass(totals["weight"]), "", f"{totals['power']:,.0f}" if totals["power"] else ""]))
-    lists.table([("Type", 30, "left"), ("Mode", 17, "left"), ("Count", 7, "right"), ("Slots", 7, "right"), (f"Each ({mass_unit})", 10, "right"),
-                 (f"Weight ({mass_unit})", 11, "right"), ("Each (W)", 9, "right"), ("Power (W)", 11, "right")], table)
+    if shown["types"]:
+        lists.heading("Fixtures by type")
+        lists.table([("Type", 30, "left"), ("Mode", 17, "left"), ("Count", 7, "right"), ("Slots", 7, "right"), (f"Each ({mass_unit})", 10, "right"),
+                     (f"Weight ({mass_unit})", 11, "right"), ("Each (W)", 9, "right"), ("Power (W)", 11, "right")], table)
 
-    lists.heading("By layer")
     layers = {}
     for row in rows:
         entry = layers.setdefault(row["layer"] or "(no layer)", [0, 0.0, 0.0])
@@ -1544,19 +2062,24 @@ def summary(lists, show, rows, left_out, totals, detail, units, edits, mass, mas
         entry[2] += row["power"]
     table = [("row", [name, count, mass(heavy), f"{draw:,.0f}" if draw else ""]) for name, (count, heavy, draw) in sorted(layers.items(), key=lambda item: natural(item[0]))]
     table.append(("total", ["Total", len(rows), mass(totals["weight"]), f"{totals['power']:,.0f}" if totals["power"] else ""]))
-    lists.table([("Layer", 46, "left"), ("Fixtures", 12, "right"), (f"Weight ({mass_unit})", 16, "right"), ("Power (W)", 16, "right")], table)
+    if shown["layers"]:
+        lists.heading("By layer")
+        lists.table([("Layer", 46, "left"), ("Fixtures", 12, "right"), (f"Weight ({mass_unit})", 16, "right"), ("Power (W)", 16, "right")], table)
 
-    lists.heading("Universes")
     table = [("row", [entry["universe"], entry["fixtures"], entry["used"], 512 - entry["used"], "fixtures share addresses" if entry["conflict"] else ""])
              for entry in detail["universes"]]
     unpatched = sum(1 for row in rows if row["universe"] <= 0)
-    if table:
+    if shown["universes"]:
+        lists.heading("Universes")
+    if not shown["universes"]:
+        pass
+    elif table:
         table.append(("total", [f"{len(detail['universes'])} universes", sum(entry["fixtures"] for entry in detail["universes"]),
                                 f"{sum(entry['used'] for entry in detail['universes']):,}", "", f"{unpatched} fixtures have no address" if unpatched else ""]))
         lists.table([("Universe", 12, "right"), ("Fixtures", 12, "right"), ("Slots used", 13, "right"), ("Slots free", 13, "right"), ("", 40, "left")], table)
     else:
         lists.lines(["No fixture has an address."])
-    if points:
+    if points and shown["focus"]:
         # Where the rig is focused: each point, where it is, and the fixtures focused on it.
         lists.heading("Focus points")
         unit = "" if units == "imperial" else " (m)"
@@ -1567,24 +2090,30 @@ def summary(lists, show, rows, left_out, totals, detail, units, edits, mass, mas
             table.append(("row", [point["name"], *[length(value, units) for value in point["place"]], len(members) or "", ids]))
         lists.table([("Focus point", 26, "left"), (f"X{unit}", 9, "right"), (f"Y{unit}", 9, "right"), (f"Z{unit}", 9, "right"), ("Fixtures", 9, "right"), ("IDs", 38, "left")], table)
     notes = [line for line in edits["notes"].splitlines() if line.strip()]
-    if notes:
+    if notes and shown["notes"]:
         lists.heading("Notes")
         lists.lines(notes)
 
 
-def schedule(lists, rows, plot, units, mass, mass_unit, watts, remarks, extra, focused=None):
-    """Every fixture on stage, layer by layer: what it is, where, its patch, where it is focused, and what was written about it."""
+def schedule(lists, rows, plot, units, mass, mass_unit, watts, remarks, extra, focused=None, edits=None):
+    """Every fixture on stage, layer by layer (or by what the show's paper says): what it is, where, its patch, where it is
+    focused, and what was written about it; less the columns its paper leaves out."""
+    edits = paper_edits(edits)
     lists.start("Fixture schedule")
     unit = "" if units == "imperial" else " (m)"
     focused = focused or {}
     # Focus, purpose, colour and note only where this show has something in them.
-    written = (["focus"] if any(row["uuid"] in focused for row in rows) else []) + [key for key in FIXTURE_FIELDS if any(extra(row, key) for row in rows)]
+    written = (["focus"] if any(row["uuid"] in focused for row in rows) else []) + [key for key in FIXTURE_FIELDS[:3] if any(extra(row, key) for row in rows)]
     table = []
-    for layer in sorted({row["layer"] for row in rows}, key=natural):
-        members = sorted((row for row in rows if row["layer"] == layer), key=lambda row: (natural(row["id"]), row["name"].casefold()))
+    hangs = {uuid: one["name"] for one in rigging.positions(plot) for uuid in one["fixtures"]} if edits["schedule_by"] == "position" else {}
+    part_of = {"layer": lambda row: row["layer"] or "(no layer)", "position": lambda row: hangs.get(row["uuid"]) or "(on no truss or pipe)", "type": type_name,
+               "purpose": lambda row: extra(row, "purpose") or "(no purpose)", "none": lambda row: ""}[edits["schedule_by"]]
+    for part in sorted({part_of(row) for row in rows}, key=lambda name: (name.startswith("("), natural(name))):
+        members = sorted((row for row in rows if part_of(row) == part), key=lambda row: (natural(row["id"]), row["name"].casefold()))
         heavy, draw = sum(row["weight"] for row in members), sum(row["power"] for row in members)
         about = [f"{len(members)} fixture{'s' if len(members) != 1 else ''}"] + [text for text in (weight(heavy, units), power(draw)) if text]
-        table.append(("group", [f"{layer or '(no layer)'}   -   " + ", ".join(about)]))
+        if part:
+            table.append(("group", [f"{part}   -   " + ", ".join(about)]))
         for row in members:
             placed = plot["places"].get(row["uuid"])
             at = [length(value, units) for value in placed[1][9:12]] if placed else ["", "", ""]
@@ -1598,12 +2127,22 @@ def schedule(lists, rows, plot, units, mass, mass_unit, watts, remarks, extra, f
                (f"X{unit}", 8, "right"), (f"Y{unit}", 8, "right"), (f"Z{unit}", 8, "right"), (mass_unit, 7, "right"), ("W", 7, "right")]
     columns += [({"focus": "Focus", "purpose": "Purpose", "colour": "Colour", "note": "Note"}[key], shares[key], "left") for key in written]
     columns.append(("Remarks", 13 - squeeze * 0.5, "left"))
-    lists.table(columns, table)
-    lists.lines(["X is toward stage left, Y upstage, Z up, from the rig file's own zero point to where each fixture hangs."], size=6.5)
+    keys = ["id", "name", "type", "mode", "patch", "x", "y", "z", "weight", "power", *written, "remarks"]
+    kept = [at for at, key in enumerate(keys) if key not in edits["schedule_hide"]]
+    lists.table([columns[at] for at in kept], [(kind, cells if kind == "group" else [cells[at] for at in kept]) for kind, cells in table])
+    if {"x", "y", "z"} - set(edits["schedule_hide"]):
+        lists.lines(["X is toward stage left, Y upstage, Z up, from the rig file's own zero point to where each fixture hangs."], size=6.5)
 
 
-def hanging_positions(lists, rows, plot, units, mass, mass_unit):
-    """What hangs on each truss and pipe, along it, with the weight and the power on it. Left out where the rig has none."""
+def hanging_positions(lists, rows, plot, units, mass, mass_unit, edits=None):
+    """What hangs on each truss and pipe, along it, with the weight and the power on it. Left out where the rig has none.
+    With PAPER_WEIGHTS given, also what the truss, the clamps and the cable weigh, and all of it together."""
+    truss_kg, pipe_kg, fitting_kg = ((edits or {}).get(key) or 0.0 for key in PAPER_WEIGHTS)
+    counted = truss_kg > 0 or pipe_kg > 0 or fitting_kg > 0
+
+    def rigging_of(one, members):
+        metres = rigging.run_metres(one)
+        return (metres or 0.0) * (pipe_kg if rigging.is_pipe(one) else truss_kg) + len(members) * fitting_kg
     here = {row["uuid"]: row for row in rows}
     found = [(one, [here[uuid] for uuid in one["fixtures"] if uuid in here]) for one in rigging.positions(plot)]
     found = [(one, members) for one, members in found if members or one["length"] > 1000.0]
@@ -1625,13 +2164,23 @@ def hanging_positions(lists, rows, plot, units, mass, mass_unit):
     for name, (one, members) in zip(names, found):
         heavy, draw = sum(row["weight"] for row in members), sum(row["power"] for row in members)
         hung += len(members)
-        table.append(("row", [name, length(one["length"], units), length(one["foot"], units), len(members) or "", mass(heavy), spread(heavy, one["length"]), f"{draw:,.0f}" if draw else ""]))
+        own = rigging_of(one, members)
+        table.append(("row", [name, length(one["length"], units), length(one["foot"], units), len(members) or "", mass(heavy), *([mass(own), mass(heavy + own)] if counted else []),
+                              spread(heavy + own, one["length"]), f"{draw:,.0f}" if draw else ""]))
     heavy, draw = sum(row["weight"] for _, members in found for row in members), sum(row["power"] for _, members in found for row in members)
-    table.append(("total", ["Total", "", "", hung, mass(heavy), "", f"{draw:,.0f}" if draw else ""]))
-    lists.table([("Position", 30, "left"), (f"Length{unit}", 11, "right"), (f"Underside{unit}", 11, "right"), ("Fixtures", 9, "right"), (f"Weight ({mass_unit})", 13, "right"),
+    own = sum(rigging_of(one, members) for one, members in found)
+    table.append(("total", ["Total", "", "", hung, mass(heavy), *([mass(own), mass(heavy + own)] if counted else []), "", f"{draw:,.0f}" if draw else ""]))
+    lists.table([("Position", 30, "left"), (f"Length{unit}", 11, "right"), (f"Underside{unit}", 11, "right"), ("Fixtures", 9, "right"),
+                 *([(f"Fixtures ({mass_unit})", 13, "right"), (f"Rigging ({mass_unit})", 13, "right"), (f"Together ({mass_unit})", 13, "right")] if counted else [(f"Weight ({mass_unit})", 13, "right")]),
                  (f"{mass_unit} per {'ft' if units == 'imperial' else 'm'}", 11, "right"), ("Power (W)", 13, "right")], table)
     unsaid = sum(1 for _, members in found for row in members if not row["weight"])
     said = "The weight is the fixtures' own, as their files state it: without clamps, cable, or the truss itself. It is no structural calculation."
+    if counted:
+        per = lambda kg: f"{kg * 0.67196898:,.2f} lb a foot" if units == "imperial" else f"{kg:,.2f} kg a metre"
+        given = ([f"truss at {per(truss_kg)}"] if truss_kg else []) + ([f"pipe at {per(pipe_kg)}"] if pipe_kg else []) + ([f"clamps and cable at {weight(fitting_kg, units)} a fixture"] if fitting_kg else [])
+        rings = [name for name, (one, _) in zip(names, found) if rigging.run_metres(one) is None]
+        said = (f"Fixtures: as their files state it. Rigging: as entered for this show, {', '.join(given)}. Motors, slings and whatever else hangs there are not counted. "
+                "It is no structural calculation." + (f" {', '.join(rings[:4])}{'…' if len(rings) > 4 else ''}: the truss itself is not counted, as its length is not known." if rings and truss_kg else ""))
     lists.lines([said + (f" {unsaid} of the fixtures state no weight and are not counted." if unsaid else "")]
                 + ([f"{len(rows) - hung} fixtures stand on the floor or hang on nothing the rig file draws."] if len(rows) > hung else []), size=6.5)
 
@@ -1640,7 +2189,7 @@ def hanging_positions(lists, rows, plot, units, mass, mass_unit):
         if not members:
             continue
         heavy, draw = sum(row["weight"] for row in members), sum(row["power"] for row in members)
-        about = [f"{len(members)} fixture{'s' if len(members) != 1 else ''}"] + [text for text in (weight(heavy, units), power(draw)) if text]
+        about = [f"{len(members)} fixture{'s' if len(members) != 1 else ''}"] + [text for text in (weight(heavy, units), weight(heavy + rigging_of(one, members), units) + " with rigging" if counted else "", power(draw)) if text]
         table.append(("group", [f"{name}   -   " + ", ".join(about)]))
         for row in members:
             at = rigging.along(one, plot["places"][row["uuid"]][1])
@@ -1649,6 +2198,27 @@ def hanging_positions(lists, rows, plot, units, mass, mass_unit):
         lists.heading("Along each position")
         lists.table([(f"From end{unit}", 11, "right"), (f"From middle{unit}", 11, "right"), ("ID", 8, "left"), ("Name", 24, "left"), ("Type", 32, "left"), ("Patch", 11, "right"), (mass_unit, 9, "right")], table)
         lists.lines(["From end: along it from its stage right end (its downstage end where it runs upstage) to where the fixture hangs; up from its foot on one that is upright. From middle: toward stage left is positive."], size=6.5)
+
+
+def circuit_list(lists, rows, extra, watts):
+    """What is plugged where: each circuit with what it feeds and what that takes with everything at full."""
+    lists.start("Circuits")
+    fed = {}
+    for row in rows:
+        if extra(row, "circuit"):
+            fed.setdefault(extra(row, "circuit"), []).append(row)
+    table = []
+    for name in sorted(fed, key=natural):
+        members = sorted(fed[name], key=lambda row: (natural(row["id"]), row["name"].casefold()))
+        about = [f"{len(members)} fixture{'s' if len(members) != 1 else ''}"] + [text for text in (power(sum(row["power"] for row in members)),) if text]
+        table.append(("group", [f"Circuit {name}   -   " + ", ".join(about)]))
+        table.extend(("row", [row["id"], row["name"], type_name(row), row["layer"], patch_of(row), watts(row)]) for row in members)
+    lists.table([("ID", 8, "left"), ("Name", 26, "left"), ("Type", 34, "left"), ("Layer", 16, "left"), ("Patch", 11, "right"), ("W", 9, "right")], table)
+    every = [row for members in fed.values() for row in members]
+    unsaid, loose = sum(1 for row in every if not row["power"]), len(rows) - len(every)
+    lists.lines([" ".join([f"{len(fed)} circuit{'s' if len(fed) != 1 else ''}. The power is what the fixtures' files state, everything at full."]
+                          + ([f"{unsaid} of the fixtures state none and are not counted."] if unsaid else [])
+                          + ([f"{loose} fixture{' has' if loose == 1 else 's have'} no circuit."] if loose else []))], size=6.5)
 
 
 def patch_list(lists, rows, detail, remarks):

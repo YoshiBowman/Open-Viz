@@ -47,6 +47,8 @@ visualizer reads it (vizcore/psn.h). The monitor file lists the trackers heard.
                                 arrives is still shown and recorded, and passed on again at once afterwards
                    "capture":   a file to write what is arriving at this moment into, once, as a recording
                    "tell":      {"port", "slots", "learn"}: tell a port of this computer when these slots change (Relay.set_tell)
+                   "own":       {"source", "address", "port"}: what Openviz itself sends to the rig (dmx_out.py) comes from this
+                                sACN source, or from this address and port: it is no console, and is passed by
 """
 from __future__ import annotations
 
@@ -104,6 +106,7 @@ class Relay:
         self.holding = False   # someone else is playing to the visualizer: nothing is passed on
         self.captured = None   # the last file asked for with "capture"
         self.told = None       # the order "tell" as it stands: who wants to know when which slots change (see set_tell)
+        self.own = None        # (sACN source id, (address, port)): Openviz's own DMX on its way to the rig, heard back
         self.psn_socket = None
         self.psn_from = psn_from
         self.psn_to = psn_to
@@ -182,6 +185,8 @@ class Relay:
                 self.other += 1
                 self.synced[("sacn", said["sync"])] = now
                 return self._release(("sacn", said["sync"]))
+            if self.own and said["source"] == self.own[0]:
+                return False
             universe = said["universe"]
             if universe > 0x7FFF:
                 return False    # no Art-Net Port-Address that high
@@ -217,6 +222,8 @@ class Relay:
             return self._send(universe, levels, now)
         if sender[0] == "127.0.0.1" and sender[1] == self.out.getsockname()[1]:
             return False    # our own, come back: never pass it round again
+        if self.own and sender == self.own[1]:
+            return False
         if is_artsync(data):
             self.other += 1
             self.synced[("artnet", sender[0])] = now
@@ -430,6 +437,13 @@ class Relay:
             if row and row["levels"]:
                 self._tell(universe, row["levels"])
 
+    def set_own(self, order):
+        """What to pass by as Openviz's own ("own" among the orders)."""
+        try:
+            self.own = (bytes.fromhex(order["source"]), (order["address"], order["port"]))
+        except (TypeError, KeyError, ValueError):
+            self.own = None
+
     def _tell(self, universe, levels):
         told = self.told
         news = []
@@ -590,6 +604,7 @@ class Relay:
                         if orders.get("tell") != tell:
                             tell = orders.get("tell")
                             self.set_tell(tell)
+                        self.set_own(orders.get("own"))
                         self.capture(orders.get("capture") if isinstance(orders.get("capture"), str) else None, now)
                 except (OSError, ValueError):
                     pass    # no orders, or half-written ones: carry on as before

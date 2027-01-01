@@ -8,7 +8,9 @@ It is kept with the cues (show_control.py), in "<show>.cues.json":
 
 `sound_start` is where in the sound the timeline's zero is (less than nothing: the sound comes in
 later), `length` how long the timeline is, 0 for as long as what is on it. A mark brings in a cue
-over the cue's own fade, or has the visualizer glide to a view stored under a number. On a timeline
+over the cue's own fade, or has the visualizer glide to a view stored under a number, or does one of the
+control panel's actions ({"at", "action", "value", "level"}; ACTIONS here: the haze, a group, OSC to a media
+server) as the playhead passes it: a jump over it leaves it out, and so does a rendered video. On a timeline
 the cues' own follow times do not count: the marks say when.
 
 Timeline is a cue engine (show_control.Engine) with a tape's controls: it plays from any place,
@@ -28,6 +30,7 @@ import wave
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
+import control  # noqa: E402
 import dmx_record  # noqa: E402
 import show_control  # noqa: E402
 import timecode  # noqa: E402
@@ -35,6 +38,8 @@ from show_control import CueError  # noqa: E402
 
 LONGEST = dmx_record.LONGEST     # four hours, as a recording's
 MOST_MARKS = 2000
+# What of the control panel's actions a mark can do: cues, views and screens have marks of their own.
+ACTIONS = ("exposure", "haze", "drift", "work_light", "group", "layer", "osc", "projection", "follow", "meter", "picture", "panorama", "record")
 AFTER_LAST = 10.0                # seconds a timeline without a sound goes on after its last mark's fade
 LOOK_BACK = 6                    # marks before a place that are run through to know the look there; older ones are laid down whole
 LATE = 1.0                       # a mark set while playing, up to this far behind the playhead, still happens
@@ -50,8 +55,15 @@ def empty():
 def check_mark(entry, cues):
     """A mark's fields, checked and tidied. `cues` are the ids there are."""
     at = round(show_control._number(entry.get("at"), 0, LONGEST, "A mark's time is from 0 seconds to four hours."), 3)
-    if sum(entry.get(kind) is not None for kind in ("cue", "view", "screen")) != 1:
-        raise CueError("A mark brings in a cue or a view, or changes what a screen shows.")
+    if sum(entry.get(kind) is not None for kind in ("cue", "view", "screen", "action")) != 1:
+        raise CueError("A mark brings in a cue or a view, changes what a screen shows, or does an action.")
+    if entry.get("action") is not None:
+        if entry["action"] not in ACTIONS or entry.get("glide") is not None:
+            raise CueError("A timeline cannot do that.")
+        try:
+            return {"at": at, **control.check_action(entry)}
+        except control.ControlError as error:
+            raise CueError(str(error)) from None
     if entry.get("screen") is not None:
         # What a screen, or a section of one, shows from here on. That it is there, and the file, is the launcher's to say.
         section = entry.get("section")
@@ -128,6 +140,7 @@ class Timeline:
         self.since = None         # the time it has been playing since, or None
         self.releasing = False
         self.views = []           # views that came up and nobody has been told of yet
+        self.deeds = []        # actions of marks that have come up
         self.set_timeline(cues, scenes, marks, length)
         self._lay_down(0.0)
 
@@ -233,6 +246,8 @@ class Timeline:
                 self.happened.add(mark["id"])
                 if "view" in mark:
                     self.views.append(self._go_to(mark))
+                elif "action" in mark:
+                    self.deeds.append({key: mark[key] for key in ("action", "value", "level")})
                 elif "cue" in mark:    # screens are changed by the visualizer itself, which has their marks and the clock
                     self.engine.start(mark["cue"], max(mark["at"], self.played))    # from its own time, so that it keeps to the music
             self.played = place
@@ -250,7 +265,8 @@ class Timeline:
         return f"{mark['view']}:{glide:g}" if "glide" in mark else mark["view"]
 
     def take_views(self):
-        views, self.views = self.views, []
+        """What the marks that came up ask of others: views, and actions as {"action", "value", "level"}."""
+        views, self.views, self.deeds = self.views + self.deeds, [], []
         return views
 
     def state(self, now):
@@ -299,6 +315,20 @@ def camera_keys(marks):
         keys += [(at_view, mark["at"]), (mark["view"], there)]
         at_view = mark["view"]
     return " ".join([str(keys[0][0])] + [f"{view}@{at:.3f}" for view, at in keys[1:]])
+
+
+def follows(marks):
+    """Whom a render's camera follows from when on, [(seconds, whom or "off")], as it is live: from a mark that has it
+    follow somebody until one that ends that, or the next view."""
+    out, on = [], False
+    for mark in sorted(marks, key=lambda mark: mark["at"]):
+        if mark.get("action") == "follow":
+            on = mark["level"] >= 0.5 and bool(mark["value"])
+            out.append((mark["at"], mark["value"] if on else "off"))
+        elif "view" in mark and on:
+            on = False
+            out.append((mark["at"], "off"))
+    return out
 
 
 # ------------------------------------------------------------------------------------- the sound

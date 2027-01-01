@@ -42,6 +42,7 @@
 #include "Modules/ModuleManager.h"
 #include "vizcore/pieces.h"
 #include "vizcore/psn.h"
+#include "vizcore/screens.h"
 #include "LvLightMeter.h"
 #include "IPAddress.h"
 #include "Sockets.h"
@@ -110,6 +111,20 @@ namespace
 			Setting.Spin = Usual.spin;
 			(*Object)->TryGetNumberField(TEXT("tilt"), Setting.Tilt);
 			(*Object)->TryGetNumberField(TEXT("spin"), Setting.Spin);
+			if (Setting.Kind == TEXT("person"))
+			{
+				const TArray<TSharedPtr<FJsonValue>>* Lower = nullptr;
+				(*Object)->TryGetNumberField(TEXT("skin"), Setting.Skin);
+				Setting.Skin = FMath::Clamp(Setting.Skin, 0, 6);
+				if ((*Object)->TryGetStringField(TEXT("pose"), Setting.Pose) && !viz::is_piece_pose(LvToStd(Setting.Pose)))
+				{
+					Setting.Pose.Empty();
+				}
+				if ((*Object)->TryGetArrayField(TEXT("lower"), Lower) && Lower->Num() == 3)
+				{
+					Setting.Lower = FLinearColor(static_cast<float>((*Lower)[0]->AsNumber()), static_cast<float>((*Lower)[1]->AsNumber()), static_cast<float>((*Lower)[2]->AsNumber()));
+				}
+			}
 			const TArray<TSharedPtr<FJsonValue>>* Colour = nullptr;
 			if ((*Object)->TryGetArrayField(TEXT("colour"), Colour) && Colour->Num() == 3)
 			{
@@ -124,6 +139,25 @@ namespace
 			}
 			Setting.Tracker = static_cast<int32>(Tracker);
 			(*Object)->TryGetBoolField(TEXT("follow_height"), Setting.bFollowHeight);
+			const TSharedPtr<FJsonObject>* Walk = nullptr;
+			const TArray<TSharedPtr<FJsonValue>>* Points = nullptr;
+			if ((*Object)->TryGetObjectField(TEXT("walk"), Walk) && (*Walk)->TryGetArrayField(TEXT("points"), Points))
+			{
+				viz::WalkPath Way;
+				for (const TSharedPtr<FJsonValue>& Point : *Points)
+				{
+					const TArray<TSharedPtr<FJsonValue>>* Two = nullptr;
+					const bool bGood = Point->TryGetArray(Two) && Two->Num() == 2;
+					Way.points.push_back({bGood ? (*Two)[0]->AsNumber() : 1e12, bGood ? (*Two)[1]->AsNumber() : 1e12});
+				}
+				(*Walk)->TryGetNumberField(TEXT("speed"), Way.speed);
+				(*Walk)->TryGetNumberField(TEXT("rest"), Way.rest);
+				(*Walk)->TryGetBoolField(TEXT("round"), Way.round);
+				if (viz::usable_walk(Way))
+				{
+					Setting.Walk = Way;
+				}
+			}
 			if (Setting.Kind == TEXT("model"))
 			{
 				// Its file is a plain name in Openviz's models folder, beside the fixture library.
@@ -208,6 +242,7 @@ void ULvShowSubsystem::Start(UWorld& InWorld)
 	FParse::Value(CommandLine, TEXT("LvExposure="), Exposure);
 	ExposureNow = FMath::Clamp(Exposure, -16.0f, 8.0f);
 	LvStage::Build(InWorld, ExposureNow);
+	FParse::Value(CommandLine, TEXT("LvFollow="), FollowOnStart, false);
 	FParse::Value(CommandLine, TEXT("LvFloor="), FloorRoughness);
 	FParse::Value(CommandLine, TEXT("LvFloorShade="), FloorShade);
 	FParse::Value(CommandLine, TEXT("LvWet="), Wet);
@@ -238,7 +273,17 @@ void ULvShowSubsystem::Start(UWorld& InWorld)
 	// And its word to this window while it is open: what is in the file now was said to an earlier one.
 	FParse::Value(CommandLine, TEXT("LvCommands="), CommandsFile, false);
 	FParse::Value(CommandLine, TEXT("LvSelection="), SelectionFile, false);
-	CommandsStamp = CommandsFile.IsEmpty() ? FDateTime::MinValue() : IFileManager::Get().GetTimeStamp(*CommandsFile);
+	if (!CommandsFile.IsEmpty())
+	{
+		// What was asked of a visualizer before this one is not this one's to do.
+		TSharedPtr<FJsonObject> Before;
+		double Serial = -1.0;
+		if (FFileHelper::LoadFileToString(CommandsText, *CommandsFile, FFileHelper::EHashOptions::None, FILEREAD_Silent) &&
+			FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(CommandsText), Before) && Before.IsValid() && Before->TryGetNumberField(TEXT("serial"), Serial))
+		{
+			CommandSerial = static_cast<int64>(Serial);
+		}
+	}
 
 	float Haze = 0.06f;
 	if (FParse::Value(CommandLine, TEXT("LvHaze="), Haze))
@@ -402,6 +447,21 @@ void ULvShowSubsystem::Start(UWorld& InWorld)
 		{
 			ReadScreenMarks(*Marks);
 		}
+		FString RenderWhom;
+		if (FParse::Value(CommandLine, TEXT("LvRenderFollow="), RenderWhom, false))
+		{
+			TArray<FString> Follows;
+			RenderWhom.ParseIntoArray(Follows, TEXT(","));
+			for (const FString& One : Follows)
+			{
+				FString How, Since;
+				if (One.Split(TEXT("@"), &How, &Since) && Since.IsNumeric() && (How == TEXT("off") || viz::parse_follow(LvToStd(How))))
+				{
+					RenderFollows.Emplace(FCString::Atod(*Since), How);
+				}
+			}
+			RenderFollows.StableSort([](const TPair<double, FString>& A, const TPair<double, FString>& B) { return A.Key < B.Key; });
+		}
 		if (FParse::Value(CommandLine, TEXT("LvRenderPath="), Path, false))
 		{
 			TArray<FString> Keys;
@@ -425,6 +485,7 @@ void ULvShowSubsystem::Start(UWorld& InWorld)
 		}
 		RenderWarmup = 2 * RenderRate;
 		RenderStage = 1;
+		GAreScreenMessagesEnabled = false;    // the engine's own notes ("Preparing Shaders") have no place in a video
 		UE_LOG(LogLvShow, Display, TEXT("LvShow: render: %s into %s at %d frames a second, from %s"), *RenderRecording, *RenderOut, RenderRate,
 			RenderView ? *FString::Printf(TEXT("view %d"), RenderView) : TEXT("the starting view"));
 	}
@@ -935,6 +996,8 @@ void ULvShowSubsystem::SpawnPieces(UWorld& World)
 	AddedPieces.Reset();
 	Followers.Reset();
 	People.Reset();
+	Performers.Reset();
+	int32 Walking = 0;
 	PiecesStamp = PiecesFile.IsEmpty() ? FDateTime::MinValue() : IFileManager::Get().GetTimeStamp(*PiecesFile);
 	const TArray<FLvPieceSetting> Settings = ReadPieceSettings(PiecesFile, LibraryFolder);
 	for (ALvSceneryActor* Piece : LvRig::SpawnPieces(World, Settings))
@@ -944,6 +1007,30 @@ void ULvShowSubsystem::SpawnPieces(UWorld& World)
 		if (Setting && (Setting->Kind == TEXT("person") || Setting->Kind == TEXT("crowd")))
 		{
 			People.Add(Piece);
+		}
+		if (Setting)
+		{
+			FPerformer& Performer = Performers.Add(Setting->Id);
+			Performer.Actor = Piece;
+			Performer.Name = Setting->Name;
+			Performer.Walk = Setting->Walk;
+			Performer.X = Setting->X;
+			Performer.Y = Setting->Y;
+			Performer.Z = Setting->Z;
+			Performer.Turn = Performer.Facing = Setting->Turn;
+			Performer.Height = Setting->Height / 10.0;
+			Performer.bPerson = Setting->Kind == TEXT("person");
+			Performer.bTracked = Setting->Tracker > 0;
+			if (Performer.bPerson && Setting->Skin > 0 && !Performer.Walk.points.empty() && !Performer.bTracked && !bEditing && Setting->Pose != TEXT("sit") && Setting->Pose != TEXT("drums") && Setting->Pose != TEXT("piano"))
+			{
+				constexpr int32 Moments = 16;
+				for (int32 Step = -1; Step < Moments; ++Step)
+				{
+					Performer.Steps.Add(LvRig::PieceMesh(*Setting, Step < 0 ? -1.0 : static_cast<double>(Step) / Moments));
+				}
+				Performer.Was = FVector2D(Performer.X, Performer.Y);
+			}
+			Walking += Performer.Walk.points.empty() || Performer.bTracked ? 0 : 1;
 		}
 		if (Setting && Setting->Tracker > 0)
 		{
@@ -961,6 +1048,169 @@ void ULvShowSubsystem::SpawnPieces(UWorld& World)
 		UE_LOG(LogLvShow, Display, TEXT("LvShow: %d set piece%s added in Openviz %s on stage"), AddedPieces.Num(), AddedPieces.Num() == 1 ? TEXT("") : TEXT("s"),
 			AddedPieces.Num() == 1 ? TEXT("is") : TEXT("are"));
 	}
+	if (Walking > 0 && !bEditing)
+	{
+		UE_LOG(LogLvShow, Display, TEXT("LvShow: %d of them walk%s a path"), Walking, Walking == 1 ? TEXT("s") : TEXT(""));
+	}
+	if (ULvScreenFeeds* Feeds = World.GetSubsystem<ULvScreenFeeds>())
+	{
+		Feeds->ForgetPerformers();    // the ones there are now are told next frame
+	}
+	if (Following.IsSet() && !Performers.Contains(LvToFString(Following->who)))
+	{
+		StopFollowing();
+	}
+}
+
+FVector ULvShowSubsystem::HomeOf(const FPerformer& Performer) const
+{
+	return LvCoordinates::FromMvr(viz::piece_place(Performer.X, Performer.Y, Performer.Z, 0.0)).GetLocation();
+}
+
+double ULvShowSubsystem::WalkTime() const
+{
+	// Where a timeline stands while one plays, so that a performer is at the same place in the song every time.
+	if (bFilmClockFollows)
+	{
+		const double Now = (FDateTime::UtcNow() - FDateTime(1970, 1, 1)).GetTotalSeconds();
+		return FMath::Min(FilmClockAt + (bFilmClockPlays ? FMath::Max(Now - FilmClockEpoch, 0.0) : 0.0), FilmClockUntil);
+	}
+	return Elapsed;
+}
+
+void ULvShowSubsystem::WalkPerformers(double Seconds, double DeltaTime)
+{
+	for (TPair<FString, FPerformer>& Entry : Performers)
+	{
+		FPerformer& One = Entry.Value;
+		if (One.Walk.points.empty() || One.bTracked || !One.Actor.IsValid())
+		{
+			continue;
+		}
+		const viz::WalkPlace There = viz::walk_at({One.X, One.Y}, One.Walk, Seconds);
+		if (One.bPerson)
+		{
+			// A figure looks along its own -Y. Turned the shorter way, in a third of a second or so.
+			const double Wanted = There.heading ? *There.heading + 90.0 : One.Turn;
+			One.Facing += FMath::FindDeltaAngleDegrees(One.Facing, Wanted) * (1.0 - FMath::Exp(-DeltaTime / 0.12));
+		}
+		One.Actor->SetActorTransform(LvCoordinates::FromMvr(viz::piece_place(There.at[0], There.at[1], One.Z, One.Facing)));
+		if (One.Steps.Num() > 1)
+		{
+			// Their steps go with the way they have come, so that a foot that stands does not slide.
+			const FVector2D Now(There.at[0], There.at[1]);
+			const double Moved = FVector2D::Distance(Now, One.Was);
+			One.Was = Now;
+			One.Still = Moved > 0.05 ? 0.0 : One.Still + DeltaTime;
+			One.Walked += Moved < 1000.0 ? Moved : 0.0;    // a jump on the timeline is not a walk
+			const int32 Moments = One.Steps.Num() - 1;
+			const int32 Wanted = One.Still > 0.12 ? 0 : 1 + FMath::FloorToInt32(One.Walked / (viz::stride_length(One.Height / 100.0) * 1000.0) * Moments) % Moments;
+			UStaticMeshComponent* Body = Wanted != One.Shown ? One.Actor->FindComponentByClass<UStaticMeshComponent>() : nullptr;
+			if (Body && One.Steps[Wanted])
+			{
+				Body->SetStaticMesh(One.Steps[Wanted]);
+				One.Shown = Wanted;
+			}
+		}
+	}
+}
+
+void ULvShowSubsystem::TellPerformers()
+{
+	ULvScreenFeeds* Feeds = GetWorld() ? GetWorld()->GetSubsystem<ULvScreenFeeds>() : nullptr;
+	if (!Feeds)
+	{
+		return;
+	}
+	for (const FString& Id : Feeds->WantedPerformers())
+	{
+		const FPerformer* One = Performers.Find(Id);
+		if (One && One->Actor.IsValid())
+		{
+			Feeds->SetPerformer(Id, One->Actor->GetActorLocation(), One->Height, HomeOf(*One));
+		}
+	}
+}
+
+void ULvShowSubsystem::StartFollowing(const FString& Value)
+{
+	APlayerController* Controller = GetWorld()->GetFirstPlayerController();
+	APawn* Pawn = Controller ? Controller->GetPawn() : nullptr;
+	const std::optional<viz::Follow> Told = viz::parse_follow(LvToStd(Value));
+	if (!Pawn || !Controller->PlayerCameraManager || !Told)
+	{
+		StopFollowing();
+		return;
+	}
+	const FPerformer* Whom = Performers.Find(LvToFString(Told->who));
+	if (!Whom || !Whom->Actor.IsValid())
+	{
+		StopFollowing();
+		UE_LOG(LogLvShow, Warning, TEXT("LvShow: note: there is nobody to follow: that set piece is not in the show any more"));
+		return;
+	}
+	LeaveOrtho();
+	bGliding = false;
+	const bool bGoesOn = Following.IsSet() && Following->who == Told->who && Following->along == Told->along;    // another shot of the same one
+	if (!Following.IsSet())
+	{
+		FollowLensBefore = FollowLens = Controller->PlayerCameraManager->GetFOVAngle();
+	}
+	Following = *Told;
+	if (!bGoesOn)
+	{
+		BeginFollow(*Told, *Whom, Pawn->GetActorLocation(), Controller->GetControlRotation(), false);
+		// One that travels along is beside them from here on: where it would stand with them at home.
+		FollowFrom = Pawn->GetActorLocation() + (Told->along ? HomeOf(*Whom) - Whom->Actor->GetActorLocation() : FVector::ZeroVector);
+	}
+	UE_LOG(LogLvShow, Display, TEXT("LvShow: camera: follows %s (%s)"), *Whom->Name, *LvToFString(viz::follow_text(*Told)));
+}
+
+void ULvShowSubsystem::BeginFollow(const viz::Follow& Follow, const FPerformer& Whom, const FVector& From, const FRotator& Turn, bool bCut)
+{
+	FollowHand.reset();
+	if (!bCut && !Follow.along)    // one that travels goes where the hand goes, so its hand is with them at once
+	{
+		// The hand begins where the camera looks now, as far off as they are, and brings it to them.
+		const FVector Looks = From + Turn.Vector() * FMath::Max(FVector::Distance(From, Whom.Actor->GetActorLocation()), 100.0);
+		FollowHand.step({Looks.X, Looks.Y, Looks.Z}, 0.0, viz::Pace::Smooth);
+	}
+}
+
+void ULvShowSubsystem::StopFollowing()
+{
+	if (!Following.IsSet())
+	{
+		return;
+	}
+	Following.Reset();
+	APlayerController* Controller = GetWorld() ? GetWorld()->GetFirstPlayerController() : nullptr;
+	if (Controller && Controller->PlayerCameraManager)
+	{
+		Controller->PlayerCameraManager->UnlockFOV();
+	}
+	UE_LOG(LogLvShow, Display, TEXT("LvShow: camera: follows nobody"));
+}
+
+void ULvShowSubsystem::PointAtPerformer(APlayerController& Controller, APawn& Pawn, const viz::Follow& Follow, FVector From, double Seconds, bool bEaseLens)
+{
+	const FPerformer* Whom = Performers.Find(LvToFString(Follow.who));
+	if (!Whom || !Whom->Actor.IsValid() || !Controller.PlayerCameraManager)
+	{
+		return;
+	}
+	FVector2D ViewSize(16.0, 9.0);
+	if (GEngine && GEngine->GameViewport)
+	{
+		GEngine->GameViewport->GetViewportSize(ViewSize);
+	}
+	double Lens = FollowLensBefore;
+	FRotator Turn = Controller.GetControlRotation();
+	ULvScreenFeeds::Point(Follow, FollowHand, Whom->Actor->GetActorLocation(), Whom->Height, HomeOf(*Whom), ViewSize.Y > 0.0 ? ViewSize.X / ViewSize.Y : 16.0 / 9.0, Seconds, From, Turn, Lens);
+	FollowLens = bEaseLens ? FMath::Exp(FMath::Lerp(FMath::Loge(FollowLens), FMath::Loge(Lens), 1.0 - FMath::Exp(-Seconds / 0.35))) : Lens;    // zoomed evenly for the eye: by proportion
+	Pawn.SetActorLocation(From);
+	Controller.SetControlRotation(Turn);
+	Controller.PlayerCameraManager->SetFOV(static_cast<float>(FMath::Clamp(FollowLens, 1.0, 120.0)));
 }
 
 void ULvShowSubsystem::SetMeter(const FString& How)
@@ -2045,6 +2295,17 @@ namespace
 					Setting.Columns = Setting.Rows = 0;    // a grid that does not add up: one piece
 					Setting.Sections.Reset();
 				}
+				for (const TPair<const TCHAR*, std::vector<double>*>& Sizes : {TPair<const TCHAR*, std::vector<double>*>(TEXT("widths"), &Setting.Widths), TPair<const TCHAR*, std::vector<double>*>(TEXT("heights"), &Setting.Heights)})
+				{
+					const TArray<TSharedPtr<FJsonValue>>* Given = nullptr;
+					if (Object.TryGetArrayField(Sizes.Key, Given))
+					{
+						for (const TSharedPtr<FJsonValue>& Size : *Given)
+						{
+							Sizes.Value->push_back(Size.IsValid() ? Size->AsNumber() : 0.0);
+						}
+					}
+				}
 			}
 			if (!Setting.Id.IsEmpty())
 			{
@@ -2071,7 +2332,16 @@ namespace
 				}
 			}
 			// Split into a grid, its sections are screens too.
-			Shape += Setting.IsSplit() ? FString::Printf(TEXT("|%dx%d;"), Setting.Columns, Setting.Rows) : TEXT(";");
+			Shape += Setting.IsSplit() ? FString::Printf(TEXT("|%dx%d"), Setting.Columns, Setting.Rows) : TEXT("");
+			for (const std::vector<double>* Sizes : {&Setting.Widths, &Setting.Heights})
+			{
+				for (const double Size : *Sizes)
+				{
+					Shape += FString::Printf(TEXT("|%.6g"), Size);
+				}
+				Shape += TEXT("/");
+			}
+			Shape += TEXT(";");
 		}
 		return Shape;
 	}
@@ -2152,8 +2422,17 @@ void ULvShowSubsystem::LeaveWallsToScreens(const TArray<FLvScreenSetting>& Setti
 			{
 				// The section in front of the fixture's middle: the screen's X runs to the picture's right, its Y down it.
 				const FVector Middle = (*Whole)->GetActorTransform().InverseTransformPosition((*Fixture)->GetComponentsBoundingBox(true).GetCenter());
-				const int32 Column = FMath::Clamp(FMath::FloorToInt32((Middle.X / (*Whole)->Size.X + 0.5) * Setting.Columns), 0, Setting.Columns - 1);
-				const int32 Row = FMath::Clamp(FMath::FloorToInt32((Middle.Y / (*Whole)->Size.Y + 0.5) * Setting.Rows), 0, Setting.Rows - 1);
+				const auto Lies = [](const std::vector<double>& Edges, double Share)
+				{
+					int32 At = 0;
+					while (At + 2 < static_cast<int32>(Edges.size()) && Share >= Edges[At + 1])
+					{
+						++At;
+					}
+					return At;
+				};
+				const int32 Column = Lies(viz::grid_edges(Setting.Columns, Setting.Widths), Middle.X / (*Whole)->Size.X + 0.5);
+				const int32 Row = Lies(viz::grid_edges(Setting.Rows, Setting.Heights), Middle.Y / (*Whole)->Size.Y + 0.5);
 				Source = Setting.Sections[Row * Setting.Columns + Column].Source;
 			}
 			if (Source != TEXT("fixtures"))
@@ -2760,6 +3039,24 @@ void ULvShowSubsystem::UpdateCamera()
 	{
 		SetProjection(TEXT("toggle"));
 	}
+	if (Following.IsSet())
+	{
+		if (UFloatingPawnMovement* Movement = Pawn->FindComponentByClass<UFloatingPawnMovement>())
+		{
+			Movement->StopMovementImmediately();
+		}
+		bool bSteered = bAlwaysLook ? false : Controller->IsInputKeyDown(EKeys::RightMouseButton);
+		for (const FKey& Key : {EKeys::W, EKeys::A, EKeys::S, EKeys::D, EKeys::Q, EKeys::E, EKeys::MiddleMouseButton, EKeys::MouseScrollUp, EKeys::MouseScrollDown})
+		{
+			bSteered |= Controller->IsInputKeyDown(Key) || Controller->WasInputKeyJustPressed(Key);
+		}
+		if (!bSteered)
+		{
+			PointAtPerformer(*Controller, *Pawn, *Following, FollowFrom, GetWorld()->GetDeltaSeconds(), true);
+			return;
+		}
+		StopFollowing();    // flown by hand: from where it is
+	}
 	if (bOrtho)
 	{
 		UpdateOrthoCamera(*Controller, *Pawn);
@@ -3124,6 +3421,7 @@ void ULvShowSubsystem::SetProjection(const FString& Which)
 	{
 		return;
 	}
+	StopFollowing();
 	const bool bWant = Which == TEXT("toggle") ? !bOrtho : Which == TEXT("orthographic");
 	if (!bWant)
 	{
@@ -3181,6 +3479,7 @@ void ULvShowSubsystem::LeaveOrtho()
 
 void ULvShowSubsystem::PlanView(const FString& Which)
 {
+	StopFollowing();
 	APlayerController* Controller = GetWorld()->GetFirstPlayerController();
 	APawn* Pawn = Controller ? Controller->GetPawn() : nullptr;
 	if (!Pawn || !Controller->PlayerCameraManager)
@@ -3340,29 +3639,52 @@ void ULvShowSubsystem::FollowCommands()
 	{
 		return;
 	}
-	const FDateTime Stamp = IFileManager::Get().GetTimeStamp(*CommandsFile);
-	if (Stamp == CommandsStamp)
-	{
-		return;
-	}
-	CommandsStamp = Stamp;
 	FString Text;
 	TSharedPtr<FJsonObject> Said;
-	if (!FFileHelper::LoadFileToString(Text, *CommandsFile) || !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text), Said) || !Said.IsValid())
+	if (!FFileHelper::LoadFileToString(Text, *CommandsFile, FFileHelper::EHashOptions::None, FILEREAD_Silent) || Text == CommandsText ||
+		!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text), Said) || !Said.IsValid())
 	{
 		return;
 	}
-	double Serial = -1.0;
-	FString Command;
-	FString Value;
-	Said->TryGetNumberField(TEXT("serial"), Serial);
-	Said->TryGetStringField(TEXT("command"), Command);
-	Said->TryGetStringField(TEXT("value"), Value);
-	if (static_cast<int64>(Serial) == CommandSerial)
+	CommandsText = Text;
+	const auto SerialOf = [](const FJsonObject& One)
+	{
+		double Serial = -1.0;
+		One.TryGetNumberField(TEXT("serial"), Serial);
+		return static_cast<int64>(Serial);
+	};
+	const auto Do = [this](const FJsonObject& One)
+	{
+		FString Command;
+		FString Value;
+		One.TryGetStringField(TEXT("command"), Command);
+		One.TryGetStringField(TEXT("value"), Value);
+		DoCommand(Command, Value);
+	};
+	const int64 Last = SerialOf(*Said), Known = CommandSerial;
+	if (Last == Known)
 	{
 		return;    // done already
 	}
-	CommandSerial = static_cast<int64>(Serial);
+	CommandSerial = Last;
+	const TArray<TSharedPtr<FJsonValue>>* All = nullptr;
+	if (Known < 0 || Last < Known || !Said->TryGetArrayField(TEXT("all"), All))
+	{
+		Do(*Said);    // the first, or an Openviz that counts anew
+		return;
+	}
+	for (const TSharedPtr<FJsonValue>& Entry : *All)
+	{
+		const TSharedPtr<FJsonObject>* One = nullptr;
+		if (Entry->TryGetObject(One) && SerialOf(**One) > Known)
+		{
+			Do(**One);
+		}
+	}
+}
+
+void ULvShowSubsystem::DoCommand(const FString& Command, const FString& Value)
+{
 	if (Command == TEXT("view"))
 	{
 		AskView(Value);
@@ -3390,6 +3712,17 @@ void ULvShowSubsystem::FollowCommands()
 	else if (Command == TEXT("projection"))
 	{
 		SetProjection(Value);
+	}
+	else if (Command == TEXT("follow"))
+	{
+		if (Value == TEXT("off"))
+		{
+			StopFollowing();
+		}
+		else
+		{
+			StartFollowing(Value);
+		}
 	}
 	else if (Command == TEXT("panorama"))
 	{
@@ -3515,6 +3848,7 @@ void ULvShowSubsystem::StoreView(int32 Index)
 
 void ULvShowSubsystem::RecallView(int32 Index)
 {
+	StopFollowing();
 	if (Index == 0)
 	{
 		if (StartView.bStored)
@@ -3927,6 +4261,19 @@ void ULvShowSubsystem::Tick(float DeltaTime)
 	{
 		FollowTrackers();
 	}
+	if (!bEditing && Performers.Num() > 0)
+	{
+		if (RenderStage == 0)    // a video has them walk by its own clock: PlaceRenderCamera
+		{
+			WalkPerformers(WalkTime(), DeltaTime);
+		}
+		TellPerformers();
+	}
+	if (!FollowOnStart.IsEmpty() && bCameraPlaced && bCameraControl && Elapsed >= 2.0)
+	{
+		StartFollowing(FollowOnStart);
+		FollowOnStart.Empty();
+	}
 	if (bMeterOnStart && bCameraPlaced && Elapsed >= 2.0)
 	{
 		bMeterOnStart = false;
@@ -4086,6 +4433,7 @@ bool ULvShowSubsystem::IsFilming() const
 
 void ULvShowSubsystem::StartPanorama(int32 Width)
 {
+	StopFollowing();
 	APlayerController* Controller = GetWorld()->GetFirstPlayerController();
 	if (PanoramaStep >= 0 || IsFilming() || !Controller || !Controller->PlayerCameraManager)
 	{
@@ -4546,4 +4894,33 @@ void ULvShowSubsystem::PlaceRenderCamera(double Seconds)
 	}
 	bGliding = false;
 	PlaceCamera(*Controller, *Pawn, viz::along_path(Keys, Seconds));
+	const double Took = RenderFollowed < 0.0 ? 0.0 : FMath::Max(Seconds - RenderFollowed, 0.0);
+	RenderFollowed = Seconds;
+	WalkPerformers(Seconds, Took);
+	// Whom it follows at this moment; it begins as it does live, but for one it has from the first picture on.
+	int32 Now = -1;
+	for (int32 Index = 0; Index < RenderFollows.Num() && RenderFollows[Index].Key <= Seconds + 1e-6; ++Index)
+	{
+		Now = Index;
+	}
+	const std::optional<viz::Follow> Follow = Now >= 0 ? viz::parse_follow(LvToStd(RenderFollows[Now].Value)) : std::nullopt;
+	const FPerformer* Whom = Follow && Follow->who != "off" ? Performers.Find(LvToFString(Follow->who)) : nullptr;
+	if (Now != RenderFollowing)
+	{
+		RenderFollowing = Now;
+		if (Whom && Whom->Actor.IsValid())
+		{
+			FollowLensBefore = FollowLens = Controller->PlayerCameraManager->GetFOVAngle();
+			BeginFollow(*Follow, *Whom, Pawn->GetActorLocation(), Controller->GetControlRotation(), Seconds <= 0.0);
+			RenderFollowShift = Follow->along ? HomeOf(*Whom) - Whom->Actor->GetActorLocation() : FVector::ZeroVector;
+		}
+		else
+		{
+			Controller->PlayerCameraManager->UnlockFOV();
+		}
+	}
+	if (Whom)
+	{
+		PointAtPerformer(*Controller, *Pawn, *Follow, Pawn->GetActorLocation() + RenderFollowShift, Took, Seconds > 0.0 && RenderFollows[Now].Key > 0.0);
+	}
 }

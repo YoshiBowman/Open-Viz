@@ -9,6 +9,7 @@
 #include <iterator>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 
 #include "text.h"
 
@@ -380,6 +381,48 @@ FixtureModel::FixtureModel(const FixtureType& fixture, size_t mode_index)
     find_clusters();
     find_pixel_rows();
     find_pixel_switches();
+    find_lumens();
+}
+
+void FixtureModel::find_lumens() {
+    const std::vector<GeometryInstance>& tree = evaluator_.geometry();
+    lumens_.assign(tree.size(), 0.0);
+    std::unordered_map<const Geometry*, int> uses;
+    for (const BeamBinding& beam : beams_) ++uses[tree[static_cast<size_t>(beam.geometry)].geometry];
+    std::vector<uint8_t> frame = evaluator_.default_frame();
+    set_full(frame);
+    std::vector<ChannelValue> values;
+    evaluator_.evaluate(frame.data(), frame.size(), values);
+    FixtureState state;
+    resolve(values, state);
+    // Dark even so (patched on a second break, say): then all that its file states.
+    const bool dark = std::none_of(state.beams.begin(), state.beams.end(), [](const BeamState& beam) { return beam.intensity > 0.0; });
+    // Light that leaves: a cell that only glows counts where the fixture has nothing else.
+    const auto total = [&](bool shared) {
+        double thrown = 0.0, glow = 0.0;
+        for (const BeamState& beam : state.beams) {
+            const Geometry& geometry = *tree[static_cast<size_t>(beam.geometry)].geometry;
+            if (geometry.laser) continue;
+            const int count = uses[&geometry];
+            const double flux = std::max(0.0, geometry.beam->luminous_flux) * (dark ? 1.0 : beam.intensity) / (shared && count >= 4 ? count : 1);
+            (geometry.beam->beam_type == BeamType::None ? glow : thrown) += std::isfinite(flux) ? flux : 0.0;
+        }
+        return thrown > 0.0 ? thrown : glow;
+    };
+    stated_lumens_ = total(false);
+    const bool shared = stated_lumens_ > kMostLumens;
+    full_lumens_ = shared ? total(true) : stated_lumens_;
+    for (const BeamBinding& beam : beams_) {
+        const Geometry& geometry = *tree[static_cast<size_t>(beam.geometry)].geometry;
+        const int count = uses[&geometry];
+        lumens_[static_cast<size_t>(beam.geometry)] = geometry.beam->luminous_flux / (shared && count >= 4 && !geometry.laser ? count : 1);
+    }
+}
+
+double FixtureModel::lumens(int geometry, const BeamSetup& beams) const {
+    if (geometry < 0 || static_cast<size_t>(geometry) >= lumens_.size()) return 0.0;
+    const double own = lumens_[static_cast<size_t>(geometry)];
+    return beams.lumens > 0.0 && full_lumens_ > 0.0 && !evaluator_.geometry()[static_cast<size_t>(geometry)].geometry->laser ? own * beams.lumens / full_lumens_ : own;
 }
 
 std::vector<Matrix4> FixtureModel::rest_places() const {
@@ -1020,6 +1063,27 @@ void FixtureModel::set_dimmers(std::vector<uint8_t>& frame, double level) const 
     }
 }
 
+bool FixtureModel::is_dimmer(const ChannelInstance& instance) const {
+    if (instance.offsets.empty()) return false;
+    const DmxChannel& channel = evaluator_.mode().channels[static_cast<size_t>(instance.channel)];
+    const ChannelInfo& info = channels_[static_cast<size_t>(instance.channel)];
+    const size_t resting = info.first_function[static_cast<size_t>(channel.initial_logical)] + static_cast<size_t>(channel.initial_function);
+    return resting < info.functions.size() && info.functions[resting].kind == Kind::Dimmer;
+}
+
+bool FixtureModel::dimmed_above(size_t channel_instance) const {
+    const std::vector<ChannelInstance>& channels = evaluator_.channels();
+    if (channel_instance >= channels.size() || !is_dimmer(channels[channel_instance])) return false;
+    const std::vector<GeometryInstance>& tree = evaluator_.geometry();
+    for (int part = channels[channel_instance].geometry_index; part >= 0 && static_cast<size_t>(part) < tree.size(); part = tree[static_cast<size_t>(part)].parent) {
+        for (size_t other = 0; other < channels.size(); ++other) {
+            if (channels[other].geometry_index != part || other == channel_instance || !is_dimmer(channels[other])) continue;
+            if (part != channels[channel_instance].geometry_index || other < channel_instance) return true;    // of two on one part the first leads
+        }
+    }
+    return false;
+}
+
 void FixtureModel::set_full(std::vector<uint8_t>& frame, double level) const {
     if (!evaluator_.valid()) return;
     set_dimmers(frame, 1.0);
@@ -1128,7 +1192,7 @@ void FixtureModel::set_dark(std::vector<uint8_t>& frame) const {
     }
 }
 
-std::vector<RestBeam> rest_beams(const FixtureType& fixture, size_t mode_index) {
+std::vector<RestBeam> rest_beams(const FixtureType& fixture, size_t mode_index, const BeamSetup& beams) {
     std::vector<RestBeam> out;
     const FixtureModel model(fixture, mode_index);
     if (!model.valid()) return out;
@@ -1137,7 +1201,7 @@ std::vector<RestBeam> rest_beams(const FixtureType& fixture, size_t mode_index) 
     std::vector<ChannelValue> values;
     model.evaluator().evaluate(frame.data(), frame.size(), values);
     FixtureState state;
-    model.resolve(values, state);
+    model.resolve(values, state, DimmerCurve::Linear, beams);
 
     // Every part's place in the fixture: its parent's, then its own rest position, then its turn
     // about its own axis where pan or tilt moves it.
@@ -1162,7 +1226,7 @@ std::vector<RestBeam> rest_beams(const FixtureType& fixture, size_t mode_index) 
         rest.geometry = beam.geometry;
         rest.world = placed[static_cast<size_t>(beam.geometry)];
         rest.beam_type = properties.beam_type;
-        rest.lumens = properties.luminous_flux;
+        rest.lumens = model.lumens(beam.geometry, beams);
         rest.beam_angle = beam.beam_angle;
         rest.field_angle = beam.field_angle;
         rest.intensity = beam.intensity;
@@ -1256,7 +1320,7 @@ bool parse_dimmer_curve(std::string_view name, DimmerCurve& out) {
     return false;
 }
 
-void FixtureModel::resolve(const std::vector<ChannelValue>& values, FixtureState& out, DimmerCurve curve) const {
+void FixtureModel::resolve(const std::vector<ChannelValue>& values, FixtureState& out, DimmerCurve curve, const BeamSetup& setup) const {
     out.axes.resize(axes_.size());
     out.beams.resize(beams_.size());
     if (!evaluator_.valid() || values.size() != evaluator_.channels().size()) return;
@@ -1322,6 +1386,7 @@ void FixtureModel::resolve(const std::vector<ChannelValue>& values, FixtureState
         beam.iris_hz = 0.0;
         beam.iris_shape = StrobeShape::Square;
         beam.frost = 0.0;
+        beam.frost_degrees = setup.frost_degrees > 0.0 ? setup.frost_degrees : kFrostDegrees;
         beam.defocus = 0.0;
         for (BladeState& blade : beam.blades) blade = BladeState();
         beam.shaper_degrees = 0.0;
@@ -1506,6 +1571,16 @@ void FixtureModel::resolve(const std::vector<ChannelValue>& values, FixtureState
                     // Degrees, as GDTF has a zoom. A file whose zoom runs no further than 0 to 1 gives no angle
                     // (the RUSH PAR 2 RGBW Zoom on GDTF Share, whose beam would otherwise be half a degree wide):
                     // the beam keeps the angles the file gives it.
+                    if (setup.zooms()) {
+                        // What the show says of it: from the channel's lowest value to its highest. Which
+                        // of its functions is in, a file's fast or fine zoom, does not matter.
+                        const double ratio = binding.properties->beam_angle > 0.0 ? std::max(1.0, binding.properties->field_angle / binding.properties->beam_angle) : 1.0;
+                        const double run = function.physical_to - function.physical_from;    // either way round: from the lowest DMX value up
+                        const double share = run != 0.0 ? clamp01((value.physical - function.physical_from) / run) : 0.0;
+                        beam.beam_angle = setup.zoom_from + (setup.zoom_to - setup.zoom_from) * share;
+                        beam.field_angle = std::min(170.0, beam.beam_angle * ratio);
+                        break;
+                    }
                     if (value.physical > 0.0 && std::max(std::fabs(function.physical_from), std::fabs(function.physical_to)) > 1.0) {
                         const double ratio = binding.properties->beam_angle > 0.0
                                                  ? binding.properties->field_angle / binding.properties->beam_angle

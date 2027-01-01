@@ -5,6 +5,7 @@
 //   vizcore_inspect --summary rig.mvr     a few facts, one per line and tab-separated, for programs
 //   vizcore_inspect --patch rig.mvr       every fixture with the patch and mode it will get, likewise
 //   vizcore_inspect --plot rig.mvr [library]   where everything is and how big, for drawing a plot
+//   vizcore_inspect --plot-lines rig.mvr library folder   the same scenery as lines, the hidden ones left out
 //   vizcore_inspect --screens rig.mvr     its video screens: where each one's picture goes, and what the file says it shows
 //   vizcore_inspect --walls rig.mvr [library]   the walls of LED panels among its fixtures, which a screen can stand in for
 //   vizcore_inspect --types rig.mvr [library]   its fixture types, which of them the file says little about, and what stands in for each
@@ -24,6 +25,7 @@
 //   vizcore_inspect --movie-sound in.mov sound.wav <start seconds> out.mov   a movie of the visualizer's again, with sound
 //   vizcore_inspect --panorama <prefix> out.png <width>   six views (<prefix>0.png to 5.png) made into a 360-degree picture
 //   vizcore_inspect --correct rig.mvr <type> <pan 0|1> <tilt 0|1> <pan offset> <tilt offset>   which way a type's pan and tilt run, and from where
+//   vizcore_inspect --beam-setup rig.mvr <type> lumens=N zoomfrom=N zoomto=N frost=N   its light output, zoom and frost in the show
 //   vizcore_inspect --dimmer-curve rig.mvr <type> <linear|square|inverse-square|s-curve>   how a type's dimmer level becomes light in the show
 //   vizcore_inspect --pixel-order rig.mvr <type> <rows inverted> <kinds swapped>   how a type's fixtures order their pixels in the show
 //   vizcore_inspect --psn packet.bin   a PosiStageNet datagram as the core reads it: its kind, then a line per tracker
@@ -54,6 +56,7 @@
 #include "vizcore/movie.h"
 #include "vizcore/mvr_export.h"
 #include "vizcore/pieces.h"
+#include "vizcore/plot_lines.h"
 #include "vizcore/programmer.h"
 #include "vizcore/psn.h"
 #include "vizcore/rig.h"
@@ -313,6 +316,11 @@ bool whole_number(const std::string& written, long long& out) {
 }
 
 // Identifiers are the same whatever the case of their letters.
+std::string lower(std::string text) {
+    for (char& c : text) c = c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c;
+    return text;
+}
+
 bool same_id(const std::string& a, const std::string& b) {
     if (a.size() != b.size()) return false;
     for (size_t i = 0; i < a.size(); ++i) {
@@ -437,7 +445,7 @@ void add_pixel_rows(const FixtureType& type, size_t mode_index, std::vector<std:
 // DMX break of every fixture on stage:
 //   frame <uuid> <universe> <address> <levels at rest: its defaults, dark> <its defaults with its dimmers full>   (hexadecimal, a byte a slot)
 //   fades <uuid> <universe> <address> <slots>    e.g. "1+2,3+4,6": from 1, the bytes of one channel joined, most significant first
-//   kinds <uuid> <universe> <address> <letters>  a letter for each of those: i intensity, p position, o the rest (fade_kind in evaluate.h)
+//   kinds <uuid> <universe> <address> <letters>  a letter for each of those: i intensity (d: that of a cell, with a dimmer over it), p position, o the rest (fade_kind in evaluate.h)
 // Whatever `fades` does not list jumps (channel_fades in evaluate.h).
 int channels_of(const std::string& path, const std::string& library_dir) {
     Archive archive;
@@ -505,11 +513,13 @@ int channels_of(const std::string& path, const std::string& library_dir) {
                     }
                     one.home = hex(dark);
                     one.full = hex(frame);
-                    for (const ChannelInstance& channel : evaluator.channels()) {
+                    for (size_t at = 0; at < evaluator.channels().size(); ++at) {
+                        const ChannelInstance& channel = evaluator.channels()[at];
                         if (channel.dmx_break != number || channel.offsets.empty() || !channel_fades(type.fixture.modes[mode].channels[static_cast<size_t>(channel.channel)])) continue;
                         if (!one.fades.empty()) one.fades += ',';
                         for (size_t i = 0; i < channel.offsets.size(); ++i) one.fades += (i ? "+" : "") + std::to_string(channel.offsets[i]);
-                        one.kinds += channel_fade_kind(type.fixture.modes[mode].channels[static_cast<size_t>(channel.channel)]);
+                        const char kind = channel_fade_kind(type.fixture.modes[mode].channels[static_cast<size_t>(channel.channel)]);
+                        one.kinds += kind == 'i' && model.dimmed_above(at) ? 'd' : kind;
                     }
                     breaks.push_back(one);
                 }
@@ -786,7 +796,7 @@ int plot(const std::string& path, const std::string& library_dir) {
                 number = numbered->second;
                 // Its beams at rest, in the rig's world: the fixture's placing is millimetres and may carry a scale.
                 size_t count = 0;
-                for (const RestBeam& beam : rest_beams(loaded.type.fixture, static_cast<size_t>(index))) {
+                for (const RestBeam& beam : rest_beams(loaded.type.fixture, static_cast<size_t>(index), fixture.beams)) {
                     const Transform& at = fixture.world;
                     const double ox = beam.world.m[0][3] * 1000.0, oy = beam.world.m[1][3] * 1000.0, oz = beam.world.m[2][3] * 1000.0;
                     const double dx = -beam.world.m[0][2], dy = -beam.world.m[1][2], dz = -beam.world.m[2][2];    // the light leaves along the beam's -Z
@@ -844,6 +854,155 @@ int plot(const std::string& path, const std::string& library_dir) {
         print_placing(placed.world);
         std::printf("\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\n", low[0] * 1000.0, low[1] * 1000.0, low[2] * 1000.0, high[0] * 1000.0, high[1] * 1000.0,
                     high[2] * 1000.0);
+    }
+    return 0;
+}
+
+// The scenery of a plot as lines with the hidden ones left out (vizcore/plot_lines.h), and its tones.
+// What to draw is asked on standard input, a line each, tabs between:
+//
+//   view <name> <across x y z> <up x y z> <toward whoever looks x y z> <left> <bottom> <right> <top> <millimetres a pixel>
+//   tone <object uuid> <0 black to 1 paper>        for its faces; 0.95 where nothing is said
+//   glass <view name> <object uuid>                hides nothing in that view, and is drawn without a tone
+//   box <uuid> <placing> <min x y z> <max x y z>   something more to draw, as --plot gives boxes: a screen added in the application
+//
+// Answered, for each view: `drawing <name> <width> <height> <file>`, the tones as a PGM picture in
+// `folder` (rows from the top, 255 the bare paper), and `lines <name> <object uuid> <x1 y1 x2 y2 ...>`
+// in millimetres along the view's two axes.
+int plot_lines(const std::string& path, const std::string& library_dir, const std::string& folder) {
+    Archive archive;
+    std::string error;
+    if (!archive.open_file(path, error)) {
+        std::printf("error\t%s\n", field(error).c_str());
+        return 1;
+    }
+    MvrResult result = load_mvr(archive);
+    if (!result.ok) {
+        std::printf("error\tits scene description cannot be read\n");
+        return 1;
+    }
+    apply_object_edits(result.scene, read_edits(path));
+
+    struct Asked {
+        std::string name;
+        DrawnView view;
+        std::set<std::string> glass;
+    };
+    std::vector<Asked> views;
+    std::map<std::string, float> tones;
+    std::vector<std::string> owners;    // for each thing its object's uuid
+    std::vector<DrawnThing> things;
+    std::map<std::string, Mesh> shapes;
+    std::vector<std::unique_ptr<Mesh>> own;
+    for (std::string line; std::getline(std::cin, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        std::vector<std::string> parts;
+        for (size_t start = 0; start <= line.size();) {
+            size_t end = line.find('\t', start);
+            if (end == std::string::npos) end = line.size();
+            parts.push_back(line.substr(start, end - start));
+            start = end + 1;
+        }
+        const auto numbers = [&](size_t first, size_t count, double* into) {
+            if (parts.size() != first + count) return false;
+            for (size_t k = 0; k < count; ++k) {
+                char* end = nullptr;
+                into[k] = std::strtod(parts[first + k].c_str(), &end);
+                if (end == parts[first + k].c_str() || *end != '\0' || !std::isfinite(into[k])) return false;
+            }
+            return true;
+        };
+        if (parts[0] == "view") {
+            double n[14];
+            if (!numbers(2, 14, n)) continue;
+            Asked asked;
+            asked.name = parts[1];
+            std::copy(n, n + 3, asked.view.across);
+            std::copy(n + 3, n + 6, asked.view.up);
+            std::copy(n + 6, n + 9, asked.view.toward);
+            asked.view.left = n[9];
+            asked.view.bottom = n[10];
+            asked.view.right = n[11];
+            asked.view.top = n[12];
+            asked.view.pixel = n[13];
+            views.push_back(std::move(asked));
+        } else if (parts[0] == "tone") {
+            double tone = 0.0;
+            if (numbers(2, 1, &tone)) tones[parts[1]] = static_cast<float>(tone);
+        } else if (parts[0] == "glass" && parts.size() == 3) {
+            for (Asked& asked : views) {
+                if (asked.name == parts[1]) asked.glass.insert(parts[2]);
+            }
+        } else if (parts[0] == "box") {
+            double n[18];
+            if (!numbers(2, 18, n)) continue;
+            SetPiece piece = default_piece("box");    // a box on its foot, the middle of its footprint at the origin
+            piece.width = std::max(0.0, n[15] - n[12]) / 1000.0;
+            piece.depth = std::max(0.0, n[16] - n[13]) / 1000.0;
+            piece.height = std::max(0.0, n[17] - n[14]) / 1000.0;
+            Transform place, middle;
+            std::copy(n, n + 3, place.u);
+            std::copy(n + 3, n + 6, place.v);
+            std::copy(n + 6, n + 9, place.w);
+            std::copy(n + 9, n + 12, place.o);
+            middle.o[0] = (n[12] + n[15]) / 2.0;
+            middle.o[1] = (n[13] + n[16]) / 2.0;
+            middle.o[2] = n[14];
+            own.push_back(std::make_unique<Mesh>(piece_mesh(piece)));
+            DrawnThing thing;
+            thing.mesh = own.back().get();
+            thing.at = compose(place, middle);
+            things.push_back(thing);
+            owners.push_back(parts[1]);
+        }
+    }
+
+    for (const MvrObject& object : result.scene.objects) {
+        for (const MvrGeometry& geometry : object.geometry) {
+            auto found = shapes.find(geometry.file);
+            if (found == shapes.end()) found = shapes.emplace(geometry.file, load_scene_mesh(archive, geometry.file).mesh).first;    // empty if it cannot be read
+            DrawnThing thing;
+            thing.mesh = &found->second;
+            thing.at = compose(object.world, geometry.local);
+            things.push_back(thing);
+            owners.push_back(object.uuid);
+        }
+    }
+    for (const PlacedPiece& placed : read_pieces(path, library_dir)) {
+        own.push_back(std::make_unique<Mesh>(placed_piece_mesh(placed)));
+        DrawnThing thing;
+        thing.mesh = own.back().get();
+        thing.at = placed.world;
+        things.push_back(thing);
+        owners.push_back("piece:" + placed.id);
+    }
+
+    int pictures = 0;
+    for (const Asked& asked : views) {
+        for (size_t k = 0; k < things.size(); ++k) {
+            const auto tone = tones.find(owners[k]);
+            things[k].tone = tone == tones.end() ? 0.95f : tone->second;
+            things[k].glass = asked.glass.count(owners[k]) != 0;
+        }
+        const Drawing drawing = draw_view(things, asked.view);
+        if (drawing.width == 0) continue;
+        const std::string file = folder + "/view-" + std::to_string(++pictures) + ".pgm";
+        const std::string head = "P5\n" + std::to_string(drawing.width) + " " + std::to_string(drawing.height) + "\n255\n";
+        std::ofstream out = write_stream(file);
+        out.write(head.data(), static_cast<std::streamsize>(head.size()));
+        out.write(reinterpret_cast<const char*>(drawing.tones.data()), static_cast<std::streamsize>(drawing.tones.size()));
+        out.close();
+        if (!out) {
+            std::printf("error\t%s cannot be written\n", field(file).c_str());
+            return 1;
+        }
+        std::printf("drawing\t%s\t%d\t%d\t%s\n", field(asked.name).c_str(), drawing.width, drawing.height, field(file).c_str());
+        for (size_t k = 0; k < things.size(); ++k) {
+            if (drawing.lines[k].empty()) continue;
+            std::printf("lines\t%s\t%s", field(asked.name).c_str(), field(owners[k]).c_str());
+            for (const float value : drawing.lines[k]) std::printf("\t%.0f", static_cast<double>(value));
+            std::printf("\n");
+        }
     }
     return 0;
 }
@@ -929,7 +1088,8 @@ struct StageShapes {
         std::snprintf(numbers, sizeof numbers, "|%.4f|%.4f|%.4f|%.2f|%.2f|%.2f|%.2f|%.2f|%d", piece.width, piece.depth, piece.height, piece.tilt, piece.color[0], piece.color[1], piece.color[2],
                       piece.picture.empty() ? piece.fullness : 0.0, piece.legs ? 1 : 0);
         for (char* c = numbers; *c; ++c) *c = *c == ',' ? '.' : *c;
-        return "piece|" + piece.kind + numbers + (piece.kind == "model" ? "|" + piece.file + "|" + piece.units + "|" + piece.up : "");
+        const std::string worn = piece.skin == 0 ? "" : "|" + piece.pose + "|" + std::to_string(piece.skin) + "|" + std::to_string(std::lround(piece.lower[0] * 1000)) + "|" + std::to_string(std::lround(piece.lower[1] * 1000)) + "|" + std::to_string(std::lround(piece.lower[2] * 1000));
+        return "piece|" + piece.kind + numbers + (piece.kind == "model" ? "|" + piece.file + "|" + piece.units + "|" + piece.up : "") + worn;
     }
 };
 
@@ -960,7 +1120,7 @@ int stage(const std::string& path, const std::string& library_dir) {
             if (found == numbers.end()) {
                 found = numbers.emplace(key + "|" + mode.name, static_cast<int>(numbers.size())).first;
                 double from[3] = {0, 0, 0}, way[3] = {0, 0, 0}, angle = 0.0;
-                const std::vector<RestBeam> beams = rest_beams(loaded->type.fixture, index);
+                const std::vector<RestBeam> beams = rest_beams(loaded->type.fixture, index, fixture.beams);
                 for (const RestBeam& beam : beams) {
                     for (int k = 0; k < 3; ++k) {
                         from[k] += beam.world.m[k][3] / static_cast<double>(beams.size());
@@ -1172,6 +1332,7 @@ int looks(const std::string& path, const std::string& library_dir) {
             options.pan_offset = fixture.pan_offset;
             options.tilt_offset = fixture.tilt_offset;
             options.curve = fixture.dimmer;
+            options.beams = fixture.beams;
             const FixtureLook look = fixture_look(*one.kind->model, one.kind->moving, dmx, size, options);
             for (size_t p = 0; p < look.parts.size(); ++p) {
                 const Matrix4& at = look.parts[p];
@@ -1205,6 +1366,149 @@ int looks(const std::string& path, const std::string& library_dir) {
     return 0;
 }
 
+// A universe's levels as a line "<universe> <hexadecimal>" has them.
+void read_levels(const std::string& line, std::map<int, std::vector<uint8_t>>& levels) {
+    const size_t space = line.find(' ');
+    long long universe = 0;
+    if (space == std::string::npos || !whole_number(line.substr(0, space), universe) || universe < 1 || universe > 32767) return;
+    std::vector<uint8_t>& data = levels[static_cast<int>(universe)];
+    auto digit = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : 0; };
+    for (size_t i = space + 1; i + 1 < line.size() && data.size() < 512; i += 2) data.push_back(static_cast<uint8_t>(digit(line[i]) * 16 + digit(line[i + 1])));
+}
+
+// What ready-made effects take of a rig that stands in some look. On the standard input the look, a line
+// "<universe> <hexadecimal>" each, then for every effect
+//   effect <name> <kind> <size> <r,g,b> <mirrored: 0 or 1> <uuid,uuid,... or type:SPEC or *>     separated by tabs; round_of in programmer.h has the kinds and what a size is
+// and any number of further looks, each begun by a line "look", with effects of its own. Prints for every channel an effect moves
+//   track <name> <uuid> <universe> <address> <slots, "1+2"> <r runs, j jumps> <part> <x> <y> <levels: hexadecimal, as many digits each as its slots take>
+// part: a number for the part of the fixture it belongs to (each pixel of a bar is one), x and y where that is on the stage,
+// millimetres (empty where the rig file gives the fixture no place).
+// `mirrored` has what stands on the audience's left of the middle of those fixtures go sideways the other way.
+int effects(const std::string& path, const std::string& library_dir) {
+    StageShapes shapes;
+    if (!shapes.open(path, library_dir)) return 1;
+    std::map<std::string, std::unique_ptr<FixtureModel>> models;
+    std::map<std::string, std::vector<RoundTrack>> known;    // what has been worked out: fixtures of one type that stand alike move alike
+    std::map<int, std::vector<uint8_t>> levels;
+    for (std::string line; std::getline(std::cin, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        if (line == "look") {
+            levels.clear();
+            continue;
+        }
+        if (line[0] >= '0' && line[0] <= '9') {
+            read_levels(line, levels);
+            continue;
+        }
+        std::vector<std::string> parts;
+        for (size_t start = 0; start <= line.size();) {
+            size_t end = line.find('\t', start);
+            if (end == std::string::npos) end = line.size();
+            parts.push_back(line.substr(start, end - start));
+            start = end + 1;
+        }
+        Round round;
+        const std::optional<Round::Kind> kind = parts.size() == 7 && parts[0] == "effect" ? round_named(parts[2]) : std::nullopt;
+        if (!kind || std::sscanf(parts[4].c_str(), "%lf,%lf,%lf", &round.color[0], &round.color[1], &round.color[2]) != 3) {
+            std::printf("error\tan effect that is not one\n");
+            return 1;
+        }
+        round.kind = *kind;
+        round.size = std::strtod(parts[3].c_str(), nullptr);
+        std::set<std::string> asked;
+        const bool all = parts[6] == "*", of_type = parts[6].rfind("type:", 0) == 0;
+        for (size_t start = 0; !all && !of_type && start < parts[6].size();) {
+            size_t end = parts[6].find(',', start);
+            if (end == std::string::npos) end = parts[6].size();
+            asked.insert(lower(parts[6].substr(start, end - start)));
+            start = end + 1;
+        }
+        std::vector<const RigFixture*> taken;
+        double low = 1e12, high = -1e12;
+        for (const RigFixture& fixture : shapes.rig) {
+            if (fixture.removed || fixture.universe <= 0 || (!all && !of_type && !asked.count(lower(fixture.uuid)))) continue;
+            if (of_type && !same_type(fixture.stood_in_for.empty() ? fixture.gdtf : fixture.stood_in_for, parts[6].substr(5))) continue;
+            taken.push_back(&fixture);
+            if (fixture.placed) {
+                low = std::min(low, fixture.world.o[0]);
+                high = std::max(high, fixture.world.o[0]);
+            }
+        }
+        for (const RigFixture* fixture : taken) {
+            std::string key;
+            const StageShapes::Loaded* loaded = shapes.type_of(*fixture, key);
+            const auto found = levels.find(fixture->universe);
+            if (!loaded || found == levels.end()) continue;    // a look that says nothing of its universe leaves it be
+            const size_t index = StageShapes::mode_of(*fixture, loaded->type.fixture);
+            key += "|" + std::to_string(index);
+            std::unique_ptr<FixtureModel>& model = models[key];
+            if (!model) model = std::make_unique<FixtureModel>(loaded->type.fixture, index);
+            if (!model->valid()) continue;
+            std::vector<uint8_t> frame = model->evaluator().default_frame();
+            const size_t first = static_cast<size_t>(fixture->address - 1);
+            if (first >= found->second.size()) continue;
+            std::copy(found->second.begin() + static_cast<std::ptrdiff_t>(first), found->second.begin() + static_cast<std::ptrdiff_t>(std::min(found->second.size(), first + frame.size())), frame.begin());
+            LookOptions options;
+            options.invert_pan = fixture->invert_pan;
+            options.invert_tilt = fixture->invert_tilt;
+            options.pan_offset = fixture->pan_offset;
+            options.tilt_offset = fixture->tilt_offset;
+            options.curve = fixture->dimmer;
+            options.beams = fixture->beams;
+            Round own = round;
+            own.mirrored = parts[5] == "1" && fixture->placed && fixture->world.o[0] < (low + high) / 2.0 - 1.0;
+            const Transform& at = fixture->world;
+            Matrix4 turned;
+            for (size_t k = 0; k < 3; ++k) {
+                turned.m[k][0] = at.u[k];
+                turned.m[k][1] = at.v[k];
+                turned.m[k][2] = at.w[k];
+                turned.m[k][3] = 0.0;
+            }
+            // How it hangs only matters to where it points.
+            if (own.kind <= Round::Kind::Ballyhoo) {
+                char how[320];
+                std::snprintf(how, sizeof how, "|%.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f|%d%d %.3f %.3f %d", at.u[0], at.u[1], at.u[2], at.v[0], at.v[1], at.v[2], at.w[0], at.w[1], at.w[2],
+                              options.invert_pan ? 1 : 0, options.invert_tilt ? 1 : 0, options.pan_offset, options.tilt_offset, own.mirrored ? 1 : 0);
+                key += how;
+            }
+            char what[160];
+            std::snprintf(what, sizeof what, "|%d %.4f %.4f %.4f %.4f|", static_cast<int>(own.kind), own.size, own.color[0], own.color[1], own.color[2]);
+            key += what;
+            key.append(reinterpret_cast<const char*>(frame.data()), frame.size());
+            auto made = known.find(key);
+            if (made == known.end()) made = known.emplace(key, round_of(*model, frame, own, options, turned)).first;
+            if (made->second.empty()) continue;
+            // Where each part is at rest: a bar's pixels each have a place of their own across the rig.
+            const std::vector<GeometryInstance>& tree = model->geometry();
+            for (const RoundTrack& track : made->second) {
+                std::string slots, data;
+                for (const int offset : track.offsets) slots += (slots.empty() ? "" : "+") + std::to_string(offset);
+                static const char digits[] = "0123456789abcdef";
+                for (const uint32_t value : track.values) {
+                    for (size_t k = track.offsets.size() * 2; k-- > 0;) data += digits[value >> (4 * k) & 15];
+                }
+                char place[64] = "\t";
+                if (fixture->placed) {
+                    Matrix4 rest;
+                    bool any = false;
+                    for (int part = track.geometry; part >= 0 && static_cast<size_t>(part) < tree.size(); part = tree[static_cast<size_t>(part)].parent) {
+                        rest = any ? multiply(tree[static_cast<size_t>(part)].local, rest) : tree[static_cast<size_t>(part)].local;
+                        any = true;
+                    }
+                    double stage[2];
+                    for (size_t k = 0; k < 2; ++k) stage[k] = at.o[k] + 1000.0 * (any ? at.u[k] * rest.m[0][3] + at.v[k] * rest.m[1][3] + at.w[k] * rest.m[2][3] : 0.0);
+                    std::snprintf(place, sizeof place, "%.0f\t%.0f", stage[0], stage[1]);
+                }
+                std::printf("track\t%s\t%s\t%d\t%d\t%s\t%c\t%d\t%s\t%s\n", field(parts[1]).c_str(), field(fixture->uuid).c_str(), fixture->universe, fixture->address, slots.c_str(), track.runs ? 'r' : 'j',
+                            track.geometry, place, data.c_str());
+            }
+        }
+    }
+    return 0;
+}
+
 // Builds a look without a console: what is asked of fixtures written into the levels of their universes.
 // On the standard input the levels as they are, a line "<universe> <hexadecimal>" each, and then
 //   set   <uuid> <key=value> ...     dimmer 0-1, color r,g,b (linear), zoom (degrees), aim x,y,z (millimetres on
@@ -1225,12 +1529,7 @@ int program(const std::string& path, const std::string& library_dir) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty()) continue;
         if (line[0] >= '0' && line[0] <= '9') {
-            const size_t space = line.find(' ');
-            long long universe = 0;
-            if (space == std::string::npos || !whole_number(line.substr(0, space), universe) || universe < 1 || universe > 32767) continue;
-            std::vector<uint8_t>& data = levels[static_cast<int>(universe)];
-            auto digit = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : 0; };
-            for (size_t i = space + 1; i + 1 < line.size() && data.size() < 512; i += 2) data.push_back(static_cast<uint8_t>(digit(line[i]) * 16 + digit(line[i + 1])));
+            read_levels(line, levels);
             continue;
         }
         std::vector<std::string> parts;
@@ -1321,6 +1620,7 @@ int program(const std::string& path, const std::string& library_dir) {
         options.pan_offset = found->pan_offset;
         options.tilt_offset = found->tilt_offset;
         options.curve = found->dimmer;
+        options.beams = found->beams;
         const CannotDo cannot = grant(*model, frame, wish, options);
         if (!cannot.empty()) {
             std::string list;
@@ -2341,6 +2641,42 @@ int types_of(const std::string& path, const std::string& library_dir) {
         }
         std::printf("glasses\t%s\t%zu\n", field(spec).c_str(), glasses);
         std::printf("curve\t%s\t%s\n", field(spec).c_str(), dimmer_curve_name(reading ? reading->dimmer : DimmerCurve::Linear));
+        // Its beams: what the show says of them, then what the file gives them: lumens with everything full (as drawn, and
+        // as its file adds up where that is more than any fixture gives), the zoom's angle at its lowest and highest
+        // value, and whether it has a zoom and a frost at all.
+        {
+            const FixtureType& read = (swap && stand_in.ok ? stand_in : type).fixture;
+            const BeamSetup set = reading ? reading->beams : BeamSetup();
+            double full = 0.0, stated = 0.0, zoom_from = 0.0, zoom_to = 0.0;
+            bool zooms = false, frosts = false;
+            size_t most = 0;
+            for (const auto& [mode, count] : used[spec]) {
+                const std::string* counterpart = swap ? swap->mode_for(mode) : nullptr;
+                const int index = read.find_mode(counterpart ? *counterpart : mode);
+                if (index < 0) continue;
+                const FixtureModel model(read, static_cast<size_t>(index));
+                if (!model.valid()) continue;
+                if (count > most) {    // the light of the mode most of them are in; a zoom and a frost in any of theirs
+                    most = count;
+                    full = model.full_lumens();
+                    stated = model.stated_lumens();
+                }
+                for (const DmxChannel& channel : read.modes[static_cast<size_t>(index)].channels) {
+                    for (const LogicalChannel& logical : channel.logical_channels) {
+                        for (const ChannelFunction& function : logical.functions) {
+                            frosts = frosts || function.attribute.compare(0, 5, "Frost") == 0;
+                            if (function.attribute != "Zoom" || zooms) continue;
+                            zooms = true;
+                            zoom_from = function.physical_from;
+                            zoom_to = function.physical_to;
+                        }
+                    }
+                }
+            }
+            if (std::max(std::fabs(zoom_from), std::fabs(zoom_to)) <= 1.0) zoom_from = zoom_to = 0.0;    // no angles
+            std::printf("beams\t%s\t%.6g\t%.6g\t%.6g\t%.6g\t%.0f\t%.0f\t%.4g\t%.4g\t%d\t%d\n", field(spec).c_str(), set.lumens, set.zoom_from, set.zoom_to, set.frost_degrees, full, stated,
+                        zoom_from, zoom_to, zooms ? 1 : 0, frosts ? 1 : 0);
+        }
         if (!pixel_rows.empty()) std::printf("pixels\t%s\t%s\t%s\n", field(spec).c_str(), field(pixel_list(pixel_rows)).c_str(), field(pixel_list(pixel_kinds)).c_str());
         if (!pixel_rows.empty() || (reading && !reading->pixels.empty())) {
             std::printf("pixelorder\t%s\t%s\t%s\n", field(spec).c_str(), reading ? field(pixel_list(reading->pixels.inverted)).c_str() : "",
@@ -2481,6 +2817,50 @@ int correct(const std::string& path, const std::string& spec, const std::string&
 
 // How a type's dimmer level becomes light in this show: "linear" (as the file has it), "square",
 // "inverse-square" or "s-curve". Kept in the types file beside the show, as the pan and tilt corrections are.
+// --beam-setup rig.mvr <type> key=value ...: what the show says of a type's beams (BeamSetup). Keys: lumens (the
+// whole fixture's, everything full), zoomfrom and zoomto (the beam angle at the zoom channel's lowest value and at its
+// highest; both or neither), frost (degrees, at full). 0: as its file has it. What is not named stays as it is.
+int set_beam_setup(const std::string& path, const std::string& spec, const std::vector<std::string>& changes) {
+    const MvrResult result = load_mvr_file(path);
+    if (!result.ok) {
+        std::printf("error\tits scene description cannot be read\n");
+        return 1;
+    }
+    bool known = false;
+    for (const MvrFixture& fixture : result.scene.fixtures) known = known || same_type(fixture.gdtf_spec, spec);
+    for (const AddedFixture& fixture : read_edits(path).added) known = known || same_type(fixture.gdtf, spec);
+    if (!known) {
+        std::printf("error\tthe show has no fixture type %s\n", field(spec).c_str());
+        return 1;
+    }
+    TypeSwaps swaps = read_swaps(path);
+    BeamSetup beams = swaps.find(spec) ? swaps.find(spec)->beams : BeamSetup();
+    for (const std::string& change : changes) {
+        const size_t equals = change.find('=');
+        const std::string key = change.substr(0, equals), written = equals == std::string::npos ? "" : change.substr(equals + 1);
+        char* end = nullptr;
+        const double value = std::strtod(written.c_str(), &end);
+        double* into = key == "lumens" ? &beams.lumens : key == "zoomfrom" ? &beams.zoom_from : key == "zoomto" ? &beams.zoom_to : key == "frost" ? &beams.frost_degrees : nullptr;
+        const double most = key == "lumens" ? 10e6 : key == "frost" ? 120.0 : 170.0;
+        if (!into || written.empty() || *end != '\0' || !(value >= 0.0) || value > most) {
+            std::printf("error\t%s cannot be set\n", field(change).c_str());
+            return 1;
+        }
+        *into = value;
+    }
+    if ((beams.zoom_from > 0.0) != (beams.zoom_to > 0.0)) {
+        std::printf("error\ta zoom has an angle at each end\n");
+        return 1;
+    }
+    swaps.set_beams(spec, beams);
+    if (!write_swaps(path, swaps)) {
+        std::printf("error\tit could not be written beside the show\n");
+        return 1;
+    }
+    std::printf("beams\t%s\t%.6g\t%.6g\t%.6g\t%.6g\n", field(spec).c_str(), beams.lumens, beams.zoom_from, beams.zoom_to, beams.frost_degrees);
+    return 0;
+}
+
 int set_curve(const std::string& path, const std::string& spec, const std::string& name) {
     const MvrResult result = load_mvr_file(path);
     if (!result.ok) {
@@ -3363,10 +3743,12 @@ int main(int argc, char** argv) {
     if (argc == 4 && std::string(argv[1]) == "--restore-type") return remove_or_restore_type(argv[2], argv[3], true);
     if (argc == 4 && std::string(argv[1]) == "--patch") return patch(argv[2], argv[3]);
     if ((argc == 3 || argc == 4) && std::string(argv[1]) == "--channels") return channels_of(argv[2], argc == 4 ? argv[3] : "");
+    if (argc == 5 && std::string(argv[1]) == "--plot-lines") return plot_lines(argv[2], argv[3], argv[4]);
     if ((argc == 3 || argc == 4) && std::string(argv[1]) == "--plot") return plot(argv[2], argc == 4 ? argv[3] : "");
     if ((argc == 3 || argc == 4) && std::string(argv[1]) == "--stage") return stage(argv[2], argc == 4 ? argv[3] : "");
     if ((argc == 3 || argc == 4) && std::string(argv[1]) == "--stage-shapes") return stage_shapes(argv[2], argc == 4 ? argv[3] : "");
     if ((argc == 3 || argc == 4) && std::string(argv[1]) == "--looks") return looks(argv[2], argc == 4 ? argv[3] : "");
+    if ((argc == 3 || argc == 4) && std::string(argv[1]) == "--effects") return effects(argv[2], argc == 4 ? argv[3] : "");
     if ((argc == 3 || argc == 4) && std::string(argv[1]) == "--program") return program(argv[2], argc == 4 ? argv[3] : "");
     if ((argc == 3 || argc == 4) && std::string(argv[1]) == "--shift") return shift(argv[2], argc == 4 ? argv[3] : "");
     if (argc == 4 && std::string(argv[1]) == "--copy") return copy_fixtures(argv[2], argv[3]);
@@ -3383,6 +3765,7 @@ int main(int argc, char** argv) {
     if (argc == 6 && std::string(argv[1]) == "--stand-in") return stand_in(argv[2], argv[3], argv[4], argv[5]);
     if (argc == 4 && std::string(argv[1]) == "--no-stand-in") return no_stand_in(argv[2], argv[3]);
     if (argc == 8 && std::string(argv[1]) == "--correct") return correct(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]);
+    if (argc >= 5 && std::string(argv[1]) == "--beam-setup") return set_beam_setup(argv[2], argv[3], std::vector<std::string>(argv + 4, argv + argc));
     if (argc == 5 && std::string(argv[1]) == "--dimmer-curve") return set_curve(argv[2], argv[3], argv[4]);
     if (argc == 6 && std::string(argv[1]) == "--pixel-order") return set_pixel_order(argv[2], argv[3], argv[4], argv[5]);
     if (argc >= 6 && std::string(argv[1]) == "--set") return set_fixtures(argv[2], argv[3], argv[4], std::vector<std::string>(argv + 5, argv + argc));

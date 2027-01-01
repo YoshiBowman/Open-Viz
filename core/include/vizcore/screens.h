@@ -55,6 +55,9 @@ VIZCORE_API ScreenFace standing_screen(double x, double y, double z, double widt
 // it toward whoever looks. Texture coordinates run from 0, 0 at the picture's top left along the
 // surface to 1, 1. Flat for a curve of 0.
 VIZCORE_API Mesh curved_face(double width, double height, double curve);
+// Where the sections of a split screen begin and end along it, as shares from 0 to 1: `count` of them, as wide as
+// `sizes` has them in proportion (128, 1152, 128: pixels, panels, metres), or all alike where there are not as many sizes.
+VIZCORE_API std::vector<double> grid_edges(int count, const std::vector<double>& sizes);
 // The part of a face between those shares of its width and height (0 left and top, 1 right and
 // bottom), as a face of its own; it bends by its share of the curve.
 VIZCORE_API ScreenFace face_part(const ScreenFace& face, double curve, double left, double top, double right, double bottom);

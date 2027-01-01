@@ -70,31 +70,33 @@ function Find-VisualStudio {
 
 function Find-Unreal {
     if ($env:UE_ROOT -and (Test-Path -LiteralPath (Join-Path $env:UE_ROOT 'Engine\Binaries\Win64\UnrealEditor.exe'))) { return $env:UE_ROOT }
-    try {
-        $folder = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\EpicGames\Unreal Engine\5.8' -Name InstalledDirectory -ErrorAction Stop).InstalledDirectory
-        if ($folder -and (Test-Path -LiteralPath (Join-Path $folder 'Engine\Binaries\Win64\UnrealEditor.exe'))) { return $folder }
-    } catch { }
-    try {
-        $list = Get-Content -Raw -LiteralPath (Join-Path $env:ProgramData 'Epic\UnrealEngineLauncher\LauncherInstalled.dat') | ConvertFrom-Json
-        foreach ($entry in $list.InstallationList) {
-            if ($entry.AppName -eq 'UE_5.8' -and (Test-Path -LiteralPath (Join-Path $entry.InstallLocation 'Engine\Binaries\Win64\UnrealEditor.exe'))) { return $entry.InstallLocation }
+    foreach ($version in @('5.8', '5.9')) {
+        try {
+            $folder = (Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\EpicGames\Unreal Engine\$version" -Name InstalledDirectory -ErrorAction Stop).InstalledDirectory
+            if ($folder -and (Test-Path -LiteralPath (Join-Path $folder 'Engine\Binaries\Win64\UnrealEditor.exe'))) { return $folder }
+        } catch { }
+        try {
+            $list = Get-Content -Raw -LiteralPath (Join-Path $env:ProgramData 'Epic\UnrealEngineLauncher\LauncherInstalled.dat') | ConvertFrom-Json
+            foreach ($entry in $list.InstallationList) {
+                if ($entry.AppName -eq "UE_$version" -and (Test-Path -LiteralPath (Join-Path $entry.InstallLocation 'Engine\Binaries\Win64\UnrealEditor.exe'))) { return $entry.InstallLocation }
+            }
+        } catch { }
+        # The rebuilt launcher (October 2026) has a list of its own: a line each time something changes, the last about an installation holds.
+        try {
+            $latest = @{}
+            foreach ($line in Get-Content -LiteralPath (Join-Path $env:LOCALAPPDATA 'com.epicgames.eglv2\installations.jsonl') -Encoding UTF8 -ErrorAction Stop) {
+                try { $record = $line | ConvertFrom-Json } catch { continue }
+                if ($record.installationId) { $latest[$record.installationId] = $record }
+            }
+            foreach ($record in $latest.Values) {
+                if ($record.artifactId -eq "UE_$version" -and $record.complete -and -not $record.deleted -and (Test-Path -LiteralPath (Join-Path $record.dir 'Engine\Binaries\Win64\UnrealEditor.exe'))) { return $record.dir }
+            }
+        } catch { }
+        foreach ($root in @($env:ProgramFiles, $env:USERPROFILE)) {
+            if (-not $root) { continue }
+            $usual = Join-Path $root "Epic Games\UE_$version"
+            if (Test-Path -LiteralPath (Join-Path $usual 'Engine\Binaries\Win64\UnrealEditor.exe')) { return $usual }
         }
-    } catch { }
-    # The rebuilt launcher (October 2026) has a list of its own: a line each time something changes, the last about an installation holds.
-    try {
-        $latest = @{}
-        foreach ($line in Get-Content -LiteralPath (Join-Path $env:LOCALAPPDATA 'com.epicgames.eglv2\installations.jsonl') -Encoding UTF8 -ErrorAction Stop) {
-            try { $record = $line | ConvertFrom-Json } catch { continue }
-            if ($record.installationId) { $latest[$record.installationId] = $record }
-        }
-        foreach ($record in $latest.Values) {
-            if ($record.artifactId -eq 'UE_5.8' -and $record.complete -and -not $record.deleted -and (Test-Path -LiteralPath (Join-Path $record.dir 'Engine\Binaries\Win64\UnrealEditor.exe'))) { return $record.dir }
-        }
-    } catch { }
-    foreach ($root in @($env:ProgramFiles, $env:USERPROFILE)) {
-        if (-not $root) { continue }
-        $usual = Join-Path $root 'Epic Games\UE_5.8'
-        if (Test-Path -LiteralPath (Join-Path $usual 'Engine\Binaries\Win64\UnrealEditor.exe')) { return $usual }
     }
     return $null
 }
@@ -142,7 +144,7 @@ try {
         Say 'NOT READY  Visual Studio is here, but without its C++ tools: open the Visual Studio Installer, Modify, tick "Game development with C++" and "Desktop development with C++", and Modify.'
     } else {
         Say 'NOT FOUND  Visual Studio with C++: the visualizer and Openviz''s core are built with it (several GB).'
-        Say '           Use the version Epic lists for Unreal 5.8; this offers Visual Studio 2022 Community.'
+        Say '           Use the version Epic lists for your Unreal; this offers Visual Studio 2022 Community.'
         if (YesNo 'Install Visual Studio 2022 Community with the C++ game development tools now (with winget; it takes a while)?' $true) {
             $override = '--wait --passive --add Microsoft.VisualStudio.Workload.NativeGame --add Microsoft.VisualStudio.Workload.NativeDesktop --includeRecommended'
             [void](Install-WithWinget 'Microsoft.VisualStudio.2022.Community' @('--override', $override))
@@ -153,13 +155,13 @@ try {
 
     $unreal = Find-Unreal
     if ($unreal) {
-        Say "ok         Unreal Engine 5.8 ($unreal)"
+        Say "ok         Unreal Engine ($unreal)"
     } else {
-        Say 'later      Unreal Engine 5.8 is not installed. Openviz installs without it, but needs it to show a rig.'
+        Say 'later      Unreal Engine 5.8 or 5.9 is not installed. Openviz installs without it, but needs it to show a rig.'
         if (-not (Find-EpicLauncher) -and (YesNo 'Install the Epic Games Launcher now (with winget)? Unreal Engine is installed from it.' $true)) {
             [void](Install-WithWinget 'EpicGames.EpicGamesLauncher' @())
         }
-        Say '           In the Epic Games Launcher: sign in and, under Unreal Engine, install version 5.8.'
+        Say '           In the Epic Games Launcher: sign in and, under Unreal Engine, install version 5.8 or 5.9 (if a newer one is suggested, choose it from the version menu).'
         Say '           Then run this installer again: it builds the visualizer once Unreal is there.'
     }
 
@@ -236,7 +238,7 @@ try {
 
     Step 'Done'
     if ($inPlace) { Say "Openviz $tag is set up in $dest." } elseif ($updating) { Say "Openviz is updated to $tag, in $dest." } else { Say "Openviz $tag is installed in $dest." }
-    if (-not $unreal) { Say 'Install Unreal Engine 5.8 in the Epic Games Launcher, then run this installer again to build the visualizer.' }
+    if (-not $unreal) { Say 'Install Unreal Engine 5.8 or 5.9 in the Epic Games Launcher, then run this installer again to build the visualizer.' }
     elseif ($setupCode -ne 0) { Say 'The setup did not finish everything: what it listed under "What came of it" says what to put right; then run this installer again.' }
     $shortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Openviz.lnk'
     if ((Test-Path -LiteralPath $shortcut) -and (YesNo 'Open Openviz now?' $true)) { Start-Process -FilePath $shortcut }

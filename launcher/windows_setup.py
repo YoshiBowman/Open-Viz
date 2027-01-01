@@ -9,7 +9,7 @@ Started by double-clicking launcher\\setup_windows.bat. What it does:
   5. runs tools\\windows_check.py, which writes windows-check.txt for sending back.
 
 What it needs installed first, and cannot install itself (each asks for your Epic or Microsoft
-account, or an administrator's yes): Unreal Engine 5.8 from the Epic Games Launcher, Visual Studio
+account, or an administrator's yes): Unreal Engine 5.8 or 5.9 from the Epic Games Launcher, Visual Studio
 with the "Game development with C++" workload, Git with Git LFS, and Python. README.md lists
 them.
 
@@ -130,7 +130,7 @@ def unreal(steps, skip):
     engine = oslayer.default_engine()
     editor = oslayer.editor_binary(engine)
     if not os.path.isfile(editor) and not steps.dry_run:
-        steps.result("unreal", "NOT DONE", f"Unreal Engine 5.8 was not found ({editor}): install it with the Epic Games Launcher, or set UE_ROOT to where it is")
+        steps.result("unreal", "NOT DONE", f"Unreal Engine {oslayer.ENGINES} was not found ({editor}): install it with the Epic Games Launcher, or set UE_ROOT to where it is")
         return
     if oslayer.project_open(PROJECT):
         steps.result("unreal", "NOT DONE", "Unreal has the project open: close it, then run this again")

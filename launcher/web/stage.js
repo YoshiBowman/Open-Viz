@@ -92,6 +92,9 @@ function stagePanel(row) {
     rail: [["width", "Length", 0], ["depth", "Pipe Diameter", null], ["height", "Height", 2]],
     mirror: [["width", "Width", 0], ["height", "Height", 2]], ball: [["width", "Diameter", null]], model: [],
   };
+  const measuresOf = (kind) => MEASURES[kind] || [["width", "Width", 0], ["depth", "Depth", 1], ["height", "Height", 2]];    // band gear, furniture: a box of measures
+  // Where somebody goes who plays or uses a thing, and what they do there: beside its middle, in its own directions (millimetres), and how they are turned to it.
+  const PLACES = { drums: ["drums", 20, 690, 0], piano: ["piano", -1330, 0, 90], keys: ["keys", 0, 440, 0], chair: ["sit", 0, -10, 0], mic: ["speak", 0, 330, 0], lectern: ["speak", 0, 480, 0], musicstand: ["stand", 0, 520, 0], mixdesk: ["keys", 0, -760, 180] };
   // The rig lit in a look, while that is asked for: the lamps with where their fixtures stood when it was worked out.
   let light = null, lightTimer = null;
   const PLAIN = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
@@ -495,7 +498,7 @@ function stagePanel(row) {
   const pivot = () => { const some = picked(); if (!some.length) return null; if (some.length === 1 && some[0].kind === "fixture") return some[0].m.slice(12, 15); const [low, high] = boxAll(some); return times(add(low, high), 0.5); };
   const measures = (item) => {    // the sizes of one thing that can be drawn out: [{key, axis, value (m), sides, symmetric}]
     if (item.fixed) return [];
-    if (item.kind === "piece") return (MEASURES[item.what] || []).filter(([, , axis]) => axis !== null).map(([key, label, axis]) => ({ key, label, axis, value: item.piece[key] / 1000,
+    if (item.kind === "piece") return measuresOf(item.what).filter(([, , axis]) => axis !== null).map(([key, label, axis]) => ({ key, label, axis, value: item.piece[key] / 1000,
       sides: axis === 2 || item.what === "corner" ? [1] : [-1, 1], symmetric: item.what === "circle", still: axis === 2 || item.what === "corner" }));
     if (item.kind === "screen" && item.added && !item.screen.replaces.length) return [{ key: "width", label: "Width", axis: 0, value: item.screen.width / 1000, sides: [-1, 1] }, { key: "height", label: "Height", axis: 2, value: item.screen.height / 1000, sides: [1], still: true }];
     if (item.kind === "object" || (item.kind === "screen" && !item.added)) {
@@ -600,6 +603,7 @@ function stagePanel(row) {
     if (event.button !== 0) return;
     if (aiming && lamps().length) { drag = { what: "aim", x, y, started: true }; aimFrom(x, y); return; }
     if (measuring) { drag = { what: "measure", x, y, to: [x, y], started: false }; return; }
+    if (walking) { const point = steps(x, y, event.altKey); if (point && event.detail < 2) { walking.points.push(point); drawInspector(); } wake(); return; }
     const held = more ? null : grip(x, y);
     if (held && held.what === "size") { drag = { ...held, x, y, started: false, was: held.measure.value, m: held.item.m.slice() }; return; }
     if (held) {
@@ -620,7 +624,8 @@ function stagePanel(row) {
     pointer = [x, y];
     if (!drag) {
       if (!data) return;
-      const held = measuring || aiming ? null : grip(x, y);
+      const held = measuring || aiming || walking ? null : grip(x, y);
+      if (walking) { walking.next = steps(x, y, event.altKey); scene.style.cursor = "crosshair"; wake(); return; }
       if (aiming && lamps().length) { scene.style.cursor = "crosshair"; wake(); return; }
       if (measuring) { scene.style.cursor = "crosshair"; wake(); return; }
       const index = held ? -1 : at(x, y);
@@ -724,6 +729,24 @@ function stagePanel(row) {
     if (from && tape) { const other = tape[0], [a, b] = axes, keep = Math.abs(point[a] - other[a]) > Math.abs(point[b] - other[b]) ? b : a; point[keep] = other[keep]; }
     return point;
   };
+  // A path that a performer walks: click after click on the floor, from where they stand; Enter ends it.
+  let walking = null;    // { item, points: [[x, y] in metres...], next }
+  const steps = (x, y, free) => {
+    const point = drawer.meet(x, y, [0, 0, walking.item.piece.z / 1000], [0, 0, 1]);
+    if (!point || Math.hypot(point[0], point[1]) > 400) return null;
+    return [0, 1].map((k) => free || !kept.snap ? point[k] : round(point[k], kept.snap));
+  };
+  const walkMode = (item, keep = false) => {
+    const was = walking;
+    walking = item ? { item, points: [], next: null } : null;
+    if (item) { measureMode(false); if (!["plan", "orbit"].includes(drawer.view.mode)) look("plan"); say(""); }
+    scene.style.cursor = walking ? "crosshair" : "default";
+    if (was && keep && was.points.length) {
+      const before = was.item.piece.walk || {};
+      change("/api/piece/set", { id: was.item.id, changes: { walk: { points: was.points.map((point) => point.map(mm)), speed: before.speed || 1200, rest: before.rest ?? 1, round: before.round || false } } });
+    }
+    drawInspector(); wake();
+  };
   const measureMode = (on) => { measuring = on; if (!on) tape = null; scene.style.cursor = on ? "crosshair" : "default"; drawBar(); wake(); };
   const letGoOf = (cancelled) => {
     const was = drag;
@@ -793,7 +816,8 @@ function stagePanel(row) {
     if (command && key === "a" && inStage) { event.preventDefault(); choose(shown.filter((item) => !kept.locked[lockOf(item)]).map((item) => item.key), false); return; }
     if (command && key === "d") { event.preventDefault(); duplicate(); return; }
     if (command || event.altKey) return;
-    if (key === "escape") { if (drag) letGoOf(true); else if (aiming) aimMode(false); else if (measuring) measureMode(false); else if (chosen.size || loose.size) choose([], false); else if (kept.wide) widen(false); return; }
+    if (walking && (key === "enter" || key === "backspace" || key === "delete")) { event.preventDefault(); if (key === "enter") walkMode(null, true); else { walking.points.pop(); drawInspector(); wake(); } return; }
+    if (key === "escape") { if (drag) letGoOf(true); else if (walking) walkMode(null); else if (aiming) aimMode(false); else if (measuring) measureMode(false); else if (chosen.size || loose.size) choose([], false); else if (kept.wide) widen(false); return; }
     if (key === "delete" || key === "backspace") { event.preventDefault(); remove(); return; }
     if (key === "f") return frameChosen();
     if (key === "m") return measureMode(!measuring);
@@ -848,6 +872,13 @@ function stagePanel(row) {
           for (let z = ph; z < h - 0.001; z += ph) for (let n = 1; n < across.length; n += 1) lines.push({ from: front(across[n - 1], z), to: front(across[n], z), colour, when: "on" });
         }
       }
+    }
+    // The paths that performers walk; the one being drawn as far as the pointer.
+    for (const item of shown) {
+      const mine = walking && walking.item.id === item.id, walk = item.kind === "piece" && (mine ? { points: [...walking.points, walking.next].filter(Boolean).map((point) => point.map(mm)), round: (item.piece.walk || {}).round } : item.piece.walk);
+      if (!walk || !walk.points.length) continue;
+      const lift = item.piece.z / 1000 + 0.02, at = item.m.slice(12, 14), spots = [at, ...walk.points.map((point) => point.map((part) => part / 1000)), ...(walk.round ? [at] : [])];
+      for (let n = 1; n < spots.length; n += 1) lines.push({ from: [...spots[n - 1], lift], to: [...spots[n], lift], colour: [...AMBER, mine || chosen.has(item.key) ? 0.95 : 0.4], when: "over" });
     }
     if (drag && drag.lines) for (const { axis, value } of drag.lines) {
       const { out } = drawer.axes(), other = [0, 1, 2].filter((k) => k !== axis && Math.abs(out[k]) < 0.9)[0] ?? (axis + 1) % 3, base = middleOf(drag.item);
@@ -916,6 +947,15 @@ function stagePanel(row) {
     if (aimedAt && aiming) {
       const spotted = drawer.project(aimedAt);
       if (spotted) { pen.strokeStyle = "#f2a93b"; pen.lineWidth = 1.5; pen.beginPath(); pen.arc(spotted[0], spotted[1], 9, 0, Math.PI * 2); for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) { pen.moveTo(spotted[0] + dx * 5, spotted[1] + dy * 5); pen.lineTo(spotted[0] + dx * 15, spotted[1] + dy * 15); } pen.stroke(); }
+    }
+    for (const item of walking ? [walking.item] : picked().filter((one) => one.kind === "piece" && one.piece.walk)) {
+      const points = walking ? walking.points : item.piece.walk.points.map((point) => point.map((part) => part / 1000));
+      points.forEach((point, n) => {
+        const p = drawer.project([...point, item.piece.z / 1000]);
+        if (!p) return;
+        pen.fillStyle = "#16181d"; pen.strokeStyle = "#f2a93b"; pen.lineWidth = 1.5; pen.beginPath(); pen.arc(p[0], p[1], 8, 0, Math.PI * 2); pen.fill(); pen.stroke();
+        pen.fillStyle = "#f7d59b"; pen.textAlign = "center"; pen.fillText(String(n + 1), p[0], p[1] + 0.5);
+      });
     }
     if (tape) {
       const a = drawer.project(tape[0]), b = drawer.project(tape[1]), by = sub(tape[1], tape[0]), parts = [0, 1, 2].filter((k) => Math.abs(by[k]) > 0.0005);
@@ -1011,7 +1051,7 @@ function stagePanel(row) {
   // --------------------------------------------------------------------------- adding things
   const here = () => { const c = drawer ? drawer.view.centre : [0, 0, 0]; const step = kept.snap || 0.1; return [mm(round(c[0], step)), mm(round(c[1], step))]; };
   const added = (kind) => (answer) => { chosen = new Set([`${kind}|${answer.added}`]); };
-  const capital = (text) => text.replace(/\b\w/g, (letter) => letter.toUpperCase());
+  const capital = (text) => text.replace(/\b\w/g, (letter) => letter.toUpperCase()).replace(/ (On|A|Of) /g, (word) => word.toLowerCase()).replace(" A ", " a ");
   const addPiece = (kind, more) => { const [x, y] = here(), flat = drawer && drawer.view.mode !== "front" && drawer.view.mode !== "side"; change("/api/piece/add", { kind, changes: Object.assign(flat ? { x, y } : { x }, more) }, added("piece")); };
   // A guard rail goes where one is wanted: along the upstage edge of the deck that is selected, as long as the deck is wide.
   const addRail = () => {
@@ -1020,6 +1060,20 @@ function stagePanel(row) {
     const turn = deck.turn * Math.PI / 180, out = deck.depth / 2 - 30;
     change("/api/piece/add", { kind: "rail", changes: { x: deck.x - Math.sin(turn) * out, y: deck.y + Math.cos(turn) * out, z: deck.z + deck.height, turn: deck.turn, width: deck.width } }, added("piece"));
   };
+  // Somebody on stage, in what they do; at the drums, the piano or the lectern where one is selected.
+  const personDialog = () => dialog("Add a Person", (close) => {
+    const thing = picked().length === 1 && picked()[0].kind === "piece" && PLACES[picked()[0].what] ? picked()[0] : null, told = el("div");
+    const add = (pose, at) => { close(); if (!at) { addPiece("person", { pose }); return; } const p = thing.piece, turn = p.turn * Math.PI / 180, [, x, y, way] = PLACES[thing.what]; change("/api/piece/add", { kind: "person", changes: { pose, x: p.x + x * Math.cos(turn) - y * Math.sin(turn), y: p.y + x * Math.sin(turn) + y * Math.cos(turn), z: p.z, turn: p.turn + way > 360 ? p.turn + way - 360 : p.turn + way } }, added("piece")); };
+    return [[thing ? el("button", { class: "primary", onclick: () => add(PLACES[thing.what][0], true) }, `At ${thing.name}`) : null, thing ? el("p", { class: "help" }, "Or in the middle of the view:") : null,
+      el("div", { class: "pick-grid" }, data.poses.map((one) => el("button", { onclick: () => add(one.pose) }, one.label))), el("p", { class: "help" }, thing ? "" : "Select a drum kit, a keyboard, a piano, a lectern, a chair or a mixing desk first to put somebody at it. Clothes and skin tone are set afterwards."), told], [el("button", { onclick: close }, "Cancel")]];
+  });
+  // What a band, a speaker and a crew bring on. It stays open: a stage needs several.
+  const gearDialog = () => dialog("Add Band and Stage Gear", (close) => {
+    const groups = [...new Set(data.kinds.map((entry) => entry.group).filter(Boolean))], told = el("div");
+    const add = (entry) => busy(null, async () => { await addPiece(entry.kind); put(told, notice(`${capital(entry.label)} added.`, "ok")); }, told);
+    return [[groups.map((group) => [el("h4", {}, group), el("div", { class: "pick-grid" }, data.kinds.filter((entry) => entry.group === group).map((entry) => el("button", { onclick: add(entry) }, capital(entry.label))))]), told],
+      [el("button", { class: "primary", onclick: close }, "Done")]];
+  }, { wide: true });
   // Truss as it is hired: a make's profile, a length, and as many as are wanted, one behind the other.
   const trussDialog = () => dialog("Add Truss", (close) => {
     const PROFILES = [["truss|290", "Box truss, 29 cm"], ["truss|305", "Box truss, 30.5 cm (12 in)"], ["truss|400", "Box truss, 40 cm"], ["truss|520", "Box truss, 52 cm (20.5 in)"], ["triangle|290", "Triangle truss, 29 cm"], ["triangle|220", "Triangle truss, 22 cm"], ["pipe|48", "Pipe, 48 mm"]];
@@ -1050,7 +1104,8 @@ function stagePanel(row) {
       { label: "LED Wall…", hint: "By its panels, or as one screen", run: () => wallDialog() }, "-",
       { label: "Truss or Pipe…", hint: "By its type and length, one or several", run: trussDialog },
       ...["corner", "circle", "boom"].map((kind) => ({ label: label(kind), run: () => addPiece(kind) })), "-",
-      ...kinds.filter((entry) => !RIGGING.includes(entry.kind)).map((entry) => entry.kind === "rail" ? { label: capital(entry.label), hint: "On the edge of the deck selected", run: addRail } : { label: capital(entry.label), run: () => addPiece(entry.kind) }),
+      { label: "Person…", hint: "Speaking, singing, playing; at the drums or lectern selected", run: personDialog }, { label: "Band and Stage Gear…", hint: "Drums, piano, amps, lectern, line arrays, barriers", run: gearDialog }, "-",
+      ...kinds.filter((entry) => !RIGGING.includes(entry.kind) && !entry.group && entry.kind !== "person").map((entry) => entry.kind === "rail" ? { label: capital(entry.label), hint: "On the edge of the deck selected", run: addRail } : { label: capital(entry.label), run: () => addPiece(entry.kind) }),
       ...data.models.slice(0, 12).map((file) => ({ label: file, hint: "3D model from your library", run: () => addPiece("model", { file }) })), "-",
       { label: "Projector", run: () => { const [x] = here(); change("/api/projector/add", { projector: { x } }, added("projector")); } },
       { label: "Focus Point", run: () => { const [x, y] = here(); let n = 1; while (items.some((item) => item.kind === "focus" && item.name === `Focus ${n}`)) n += 1; change("/api/focus/add", { point: `Focus ${n}`, place: [x, y, 1600] }, (answer) => { if (answer.added) chosen = new Set([`focus|${answer.added}`]); }); } },
@@ -1278,15 +1333,26 @@ function stagePanel(row) {
         if (one.moved && !one.added) actions.prepend(el("button", { onclick: () => send({ reset: "place" }) }, "Reset Position"));
         body.push(el("p", { class: "help" }, toTab("patch", "Edit its patch, mode, type and more on the Patch tab")));
       } else if (one.kind === "piece") {
-        const send = setter("/api/piece/set"), sizes = MEASURES[one.what] || [];
+        const send = setter("/api/piece/set"), sizes = measuresOf(one.what);
         body.push(text("Name", one.name, (value) => send({ name: value })),
           sizes.length ? [el("h4", {}, `Size (${U()})`), el("div", { class: "grid3" }, sizes.map(([key, label]) => length(label, one.piece[key] / 1000, (value) => send({ [key]: mm(value) }), label, 0.001, 100)))] : null,
           position((axis, value) => send({ [axis]: value })), el("div", { class: "grid3" }, number("Rotation (°)", degrees(one.piece.turn), (value) => send({ turn: value }), "Rotation", -360, 360),
             one.what === "mirror" ? number("Tilt (°)", degrees(one.piece.tilt), (value) => send({ tilt: value }), "Tilt", -90, 90) : one.what === "ball" ? number("Speed (rpm)", degrees(one.piece.spin), (value) => send({ spin: value }), "Speed", -60, 60) : null));
         const choice = (label, key, options) => { const box = el("select", { "aria-label": label }, options.map(([value, words]) => el("option", { selected: (one.piece[key] ?? options[0][0]) === value }, words))); box.addEventListener("change", () => send({ [key]: options[box.selectedIndex][0] })); return labelled(label, box); };
+        const tone = (value) => value ? `Clothed, Skin Tone ${value}` : "Plain Figure";
+        if (one.what === "person") body.push(el("div", { class: "grid2" }, one.piece.skin ? choice("Pose", "pose", data.poses.map((each) => [each.pose, each.label])) : null, choice("Figure", "skin", [0, 1, 2, 3, 4, 5, 6].map((value) => [value, tone(value)]))));
         const looks = [one.what === "drape" && !one.piece.picture ? choice("Folds", "fullness", FULLNESS.some(([value]) => value === one.piece.fullness) ? FULLNESS : [...FULLNESS, [one.piece.fullness, `${Math.round(one.piece.fullness * 100)}%`]]) : null,
           one.what === "deck" ? choice("Underneath", "legs", UNDER) : null, ["model", "mirror", "ball"].includes(one.what) ? null : choice("Finish", "finish", FINISHES)].filter(Boolean);
         if (looks.length) body.push(el("div", { class: "grid2" }, looks));
+        if (["person", "box", "deck", "model"].includes(one.what) && !one.piece.tracker) {
+          const walk = one.piece.walk, set = (changes) => send({ walk: Object.assign({}, walk, changes) });
+          if (walking && walking.item.id === one.id) body.push(el("h4", {}, "Path"), el("p", { class: "help" }, `Click on the stage where ${one.name} goes next. ${walking.points.length ? `${plural(walking.points.length, "point")} so far; Delete takes the last one back.` : ""}`),
+            el("div", { class: "fields tight" }, el("button", { class: "primary", disabled: !walking.points.length, title: "Enter", onclick: () => walkMode(null, true) }, "Finish Path"), el("button", { title: "Escape", onclick: () => walkMode(null) }, "Cancel")));
+          else body.push(el("h4", {}, "Path"), walk ? [el("div", { class: "grid2" }, length(Lengths.feet ? "Speed (ft/s)" : "Speed (m/s)", walk.speed / 1000, (value) => set({ speed: mm(value) }), "Speed", 0.05, 10), number("Rest (s)", String(walk.rest), (value) => set({ rest: value }), "Rest at each point", 0, 3600)),
+              el("div", { class: "seg", role: "group", "aria-label": "Which way" }, [[false, "There and Back"], [true, "Round"]].map(([value, label]) => el("button", { class: walk.round === value ? "on" : "", "aria-pressed": String(walk.round === value), onclick: () => set({ round: value }) }, label))),
+              el("div", { class: "fields tight" }, el("button", { onclick: () => walkMode(one) }, "Draw Again…"), el("button", { class: "subtle", onclick: () => send({ walk: null }) }, "Remove Path"))]
+            : el("p", { class: "help" }, el("button", { onclick: () => walkMode(one) }, one.what === "person" ? "Draw a Walk…" : "Draw a Path…"), " Moves along it while the show is watched; cameras can follow."));
+        }
         body.push(el("p", { class: "help" }, toTab("pieces", "Colour, picture, tracker and more on the Set Pieces tab")));
       } else if (one.kind === "screen" && one.added) {
         const send = setter("/api/screen/set"), screen = one.screen, stands = screen.replaces.length > 0;
@@ -1348,7 +1414,7 @@ function stagePanel(row) {
     const out = [el("h4", {}, "Shows"), el("select", { "aria-label": `Source for ${nameOf(item)}`, class: "wide", onchange: (event) => send(event.target.value === "pixels" ? { source: "pixels", value: `1.1 ${Math.max(1, Math.min(1024, Math.round(screen.width / 100)))}x${Math.max(1, Math.min(1024, Math.round(screen.height / 100)))}` } : { source: event.target.value, value: "" }) },
       kinds.map(([key, label]) => el("option", { value: key, selected: key === screen.source }, label)))];
     if (screen.source === "picture" || screen.source === "film") out.push(el("div", { class: "fields tight" }, el("button", { title: screen.value, onclick: busy(null, async () => { const found = await api("/api/screen/choose", { json: { kind: screen.source } }); if (found.path) await send({ value: found.path }); }, said) }, screen.value ? screen.value.split(/[\\/]/).pop() : "Browse…")));
-    else if (screen.source === "view") out.push(el("div", { class: "fields tight" }, cameraFields(screen, nameOf(item), data.views, (chosen) => send(chosen))));
+    else if (screen.source === "view") out.push(el("div", { class: "fields tight" }, cameraFields(screen, nameOf(item), data.views, (chosen) => send(chosen), items.filter((one) => one.kind === "piece" && (one.what === "person" || one.piece.walk || one.piece.tracker)).map((one) => ({ id: one.id, name: one.name })))));
     else if (isStream(screen.source)) { const names = el("datalist", { id: "stage-streams" }); findStreams(screen.source).then(() => names.replaceChildren(...(STREAMS[screen.source].found || []).map((one) => el("option", { value: one })))).catch(() => {}); out.push(names, el("input", { type: "text", class: "wide", list: "stage-streams", "aria-label": "Stream", placeholder: STREAMS[screen.source].placeholder, value: screen.value, onchange: (event) => send({ value: event.target.value.trim() }) })); }
     return out;
   };

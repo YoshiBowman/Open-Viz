@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "Subsystems/WorldSubsystem.h"
+#include "vizcore/follow.h"
 #include "LvScreenFeeds.generated.h"
 
 class FSocket;
@@ -52,6 +53,10 @@ struct FLvStageCamera
 	float Lens = 0.0f;     // how wide it sees, in degrees across the picture
 	int32 Users = 0;
 	double Taken = -1.0;   // when its last picture was taken
+
+	// Whom it follows, if anybody, and the hand that holds it (vizcore/follow.h).
+	TOptional<viz::Follow> Follow;
+	viz::Hand Hand;
 };
 
 /**
@@ -120,6 +125,7 @@ public:
 	 * are small, come at most 30 times a second and every other frame, one camera a frame, and are smaller
 	 * still while the show runs slowly. A video rendered frame by frame gets them full size and every frame. Null if Value
 	 * names no view. Dark until that view is stored. Given back with GiveBack(TEXT("view"), Value).
+	 * "5@20>piece-3:waist:smooth:stay": the camera there follows a performer (vizcore/follow.h).
 	 */
 	UTexture* TakeView(const FString& Value);
 
@@ -127,8 +133,20 @@ public:
 	void SetView(int32 Number, bool bStored, const FVector& Location, const FRotator& Rotation);
 	bool HasView(int32 Number) const { return Number >= 1 && Number <= 9 && Places[Number - 1].bStored; }
 
-	/** The view and the lens of "5@20"; false if it is neither. */
+	/** The view and the lens of "5@20", whoever its camera follows; false if it is neither. */
 	static bool ReadView(const FString& Value, int32& OutView, float& OutLens);
+
+	/** Where a performer stands now, their feet, how tall they are, and where their own place is: for the cameras that follow them. Told every frame of those that are Wanted. */
+	void SetPerformer(const FString& Id, const FVector& Foot, double Height, const FVector& Home);
+	void ForgetPerformers() { Performers.Reset(); }
+	TArray<FString> WantedPerformers() const;
+
+	/**
+	 * Where a camera that follows somebody stands and looks, and how wide its lens is: From is where it would
+	 * stand without them, Home where they are at home (their own place, for one that travels along), Aspect its
+	 * picture's. LensNow is the lens it has, which a shot that frames them changes.
+	 */
+	static void Point(const viz::Follow& Follow, viz::Hand& Hand, const FVector& Foot, double Height, const FVector& Home, double Aspect, double Seconds, FVector& From, FRotator& OutTurn, double& LensNow);
 
 	/** One datagram of a stream's pictures, as it arrived. False if it is not one, or of no stream that is taken. */
 	bool TakePacket(const uint8* Data, int32 Size);
@@ -190,6 +208,14 @@ private:
 		FRotator Rotation = FRotator::ZeroRotator;
 	};
 	FPlace Places[9];
+
+	struct FPerformer
+	{
+		FVector Foot = FVector::ZeroVector;
+		FVector Home = FVector::ZeroVector;    // their own place, which they set out from
+		double Height = 175.0;
+	};
+	TMap<FString, FPerformer> Performers;
 
 	void StepCameras(float DeltaTime);
 

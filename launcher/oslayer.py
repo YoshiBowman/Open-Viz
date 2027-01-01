@@ -17,11 +17,13 @@ WINDOWS = sys.platform == "win32"
 MAC = sys.platform == "darwin"
 
 
-ENGINE_VERSION = "5.8"
+# The versions of Unreal Engine that Openviz has been tried with, the one to take first where there are several.
+ENGINE_VERSIONS = ("5.8", "5.9")
+ENGINES = " or ".join(ENGINE_VERSIONS)
 
 
 def default_engine():
-    """Where Unreal Engine 5.8 is installed unless told otherwise."""
+    """Where Unreal Engine is installed unless told otherwise."""
     if os.environ.get("UE_ROOT"):
         return os.environ["UE_ROOT"]
     if not (MAC or WINDOWS):
@@ -30,21 +32,29 @@ def default_engine():
 
 
 def find_engine(exists=os.path.exists, read=None):
-    """The folder of Unreal Engine 5.8, wherever Epic's launcher has put it, or "" if it is nowhere to be found.
+    """The folder of an Unreal Engine that Openviz works with, wherever Epic's launcher has put it, or "" if there is none.
 
     There are two of those launchers since October 2026: the rebuilt one takes the old one's place, keeps a list of
     its own and installs where the person says. So both lists are read, then the usual folders are tried, and only a
     folder with the editor in it counts. `exists` and `read` are how the files are looked at (tests give their own)."""
-    if not (MAC or WINDOWS):
-        return ""
-    for folder in [installed_engines(read).get(ENGINE_VERSION, ""), _engine_from_registry() if WINDOWS else "", *_usual_engines()]:
-        if folder and exists(editor_binary(folder)):
-            return folder
-    return ""
+    return next(iter(working_engines(exists, read).values()), "")
 
 
-def _usual_engines():
-    name = os.path.join("Epic Games", "UE_" + ENGINE_VERSION)
+def working_engines(exists=os.path.exists, read=None):
+    """{version: folder} of every Unreal Engine on this computer that Openviz works with, in the order of ENGINE_VERSIONS."""
+    out = {}
+    if MAC or WINDOWS:
+        listed, arriving = installed_engines(read), set(engines_arriving(read).values())
+        for version in ENGINE_VERSIONS:
+            for folder in [listed.get(version, ""), _engine_from_registry(version) if WINDOWS else "", *_usual_engines(version)]:
+                if folder and folder not in arriving and exists(editor_binary(folder)):
+                    out[version] = folder
+                    break
+    return out
+
+
+def _usual_engines(version=ENGINE_VERSIONS[0]):
+    name = os.path.join("Epic Games", "UE_" + version)
     if WINDOWS:
         return [os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), name), os.path.join(os.path.expanduser("~"), name)]
     return [os.path.join("/Users/Shared", name), os.path.join(os.path.expanduser("~"), name)]
@@ -60,24 +70,26 @@ def _launcher_lists():
             os.path.join(support, "com.epicgames.eglv2", "installations.jsonl"))
 
 
+def _from_disk(path):
+    try:
+        with open(path, encoding="utf-8-sig", errors="replace") as file:
+            return file.read()
+    except OSError:
+        return ""
+
+
 def installed_engines(read=None):
     """{version: folder} of every Unreal Engine that Epic's launchers say they have installed. The rebuilt launcher has
     the last word: it takes over what the old one had."""
-    def from_disk(path):
-        try:
-            with open(path, encoding="utf-8-sig", errors="replace") as file:
-                return file.read()
-        except OSError:
-            return ""
     old, rebuilt = _launcher_lists()
-    read = read or from_disk
+    read = read or _from_disk
     return {**engines_in_old_list(read(old)), **engines_in_new_list(read(rebuilt))}
 
 
-def _engine_from_registry():
+def _engine_from_registry(version):
     try:
         import winreg
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, "SOFTWARE\\EpicGames\\Unreal Engine\\" + ENGINE_VERSION) as key:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, "SOFTWARE\\EpicGames\\Unreal Engine\\" + version) as key:
             return winreg.QueryValueEx(key, "InstalledDirectory")[0]
     except (ImportError, OSError):
         return ""
@@ -100,8 +112,21 @@ def engines_in_old_list(text):
 
 def engines_in_new_list(text):
     """{version: folder} from the rebuilt launcher's list (installations.jsonl): a JSON object a line, of which the last
-    about an installation is the one that holds; `complete` says that it is all there, `deleted` that it is gone. Epic
-    does not document it: this follows what people have written down of it (Unofficial-EGL-Documentation, LocalData.md)."""
+    about an installation is the one that holds; `complete` says that it is all there, `deleted` that it is gone. One
+    being updated is not complete, but says which `version` it has: it is there. One being installed for the first time
+    says only which is to come (both seen on this Mac, launcher 0.139.0, 2026-12-31). Epic does not document any of it:
+    the rest follows what people have written down (Unofficial-EGL-Documentation, LocalData.md)."""
+    return {version: folder for version, (folder, there) in _new_list(text).items() if there}
+
+
+def engines_arriving(read=None):
+    """{version: folder} of every Unreal Engine the rebuilt launcher is still installing. It writes the files where they
+    are to stay, so the editor may be there long before the rest is."""
+    return {version: folder for version, (folder, there) in _new_list((read or _from_disk)(_launcher_lists()[1])).items() if not there}
+
+
+def _new_list(text):
+    """{version: (folder, whether it can be used)} from installations.jsonl."""
     latest = {}
     for line in text.splitlines():
         try:
@@ -113,8 +138,8 @@ def engines_in_new_list(text):
     out = {}
     for record in latest.values():
         version = _engine_version(record.get("artifactId")) or _engine_version(record.get("mainArtifactId"))
-        if version and record.get("complete") is True and not record.get("deleted") and isinstance(record.get("dir"), str) and record["dir"]:
-            out[version] = record["dir"]
+        if version and not record.get("deleted") and isinstance(record.get("dir"), str) and record["dir"]:
+            out[version] = (record["dir"], record.get("complete") is True or bool(record.get("version")))
     return out
 
 
@@ -125,6 +150,23 @@ def editor_binary(engine, platform=None):
     if platform == "win32":
         return os.path.join(engine, "Engine", "Binaries", "Win64", "UnrealEditor.exe")
     return os.path.join(engine, "Engine/Binaries/Linux/UnrealEditor")
+
+
+def engine_build_id(folder, platform=None):
+    """What Unreal goes by to tell whether a module was built for an engine: the BuildId beside the modules in
+    `folder`/Binaries (an engine's Engine folder, or a plugin's), or "". Patch releases of one version share it."""
+    system = {"darwin": "Mac", "win32": "Win64"}.get(platform or sys.platform, "Linux")
+    try:
+        said = json.loads(_from_disk(os.path.join(folder, "Binaries", system, "UnrealEditor.modules")))
+        return str(said.get("BuildId", ""))
+    except (ValueError, AttributeError):
+        return ""
+
+
+# Unreal sends Epic a report of every error it notices, its log included, without asking, unless it is started with
+# these. The first stops what it goes on from; the second what ends a run with nobody at it (the person's own setting,
+# Editor Preferences, Privacy, is left as it is). What went wrong is kept here instead: error_reports.py.
+NO_REPORTS = ("-nocrashreports", "-ini:EditorSettings:[/Script/UnrealEd.CrashReportsPrivacySettings]:bSendUnattendedBugReports=False")
 
 
 def build_command(engine, project, platform=None):
@@ -249,6 +291,20 @@ def local_addresses():
         except OSError:
             pass
     return found
+
+
+def broadcast_address(address):
+    """The address that reaches everybody on the network one of this computer's addresses is on. Where the
+    system does not say, the one for "this network": it goes out where the sending socket is bound."""
+    if not WINDOWS:
+        try:
+            out = subprocess.run(["ifconfig"], capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            out = ""
+        found = re.search(rf"\binet (?:addr:)?{re.escape(address)}\b.*?\b(?:broadcast |Bcast:)(\d+\.\d+\.\d+\.\d+)", out)
+        if found:
+            return found.group(1)
+    return "255.255.255.255"
 
 
 def windows_command_line(arguments):

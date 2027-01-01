@@ -116,6 +116,22 @@ def positions(plot):
     return found
 
 
+def run_metres(position):
+    """How many metres of truss or pipe a position is, for its weight; None for a ring or a corner, whose length its box does not say."""
+    return position["length"] / 1000.0 if position["line"] or position["upright"] else None
+
+
+def is_pipe(position):
+    """Whether it is a pipe and no truss: called so, or thinner than 12 cm both ways across."""
+    if re.search(r"\bpipe", position["name"], re.IGNORECASE):
+        return True
+    for box in position["boxes"]:
+        sizes = sorted((box["high"][a] - box["low"][a]) * box["scale"][a] for a in range(3))
+        if sizes[1] >= 120.0:
+            return False
+    return True
+
+
 def along(position, placing):
     """How far along a position a fixture hangs, from its first end; from its foot on one that stands or
     hangs upright, and from the stage's centre line for a ring or a corner."""

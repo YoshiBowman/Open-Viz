@@ -34,10 +34,12 @@ set(VIZCORE_THIRD_PARTY_DEFINITIONS
 add_library(vizcore STATIC
     src/archive.cpp
     src/camera_path.cpp
+    src/follow.cpp
     src/dmx_recording.cpp
     src/evaluate.cpp
     src/fixture_state.cpp
     src/gdtf.cpp
+    src/gear.cpp
     src/image.cpp
     src/json.cpp
     src/laser.cpp
@@ -47,6 +49,7 @@ add_library(vizcore STATIC
     src/mvr.cpp
     src/mvr_export.cpp
     src/pieces.cpp
+    src/plot_lines.cpp
     src/programmer.cpp
     src/psn.cpp
     src/rig.cpp
@@ -79,7 +82,7 @@ endif()
 target_compile_options(vizcore PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${VIZCORE_NO_EXCEPTIONS}>)
 # All of this for our own sources only.
 set_source_files_properties(
-    src/archive.cpp src/camera_path.cpp src/dmx_recording.cpp src/evaluate.cpp src/fixture_state.cpp src/gdtf.cpp src/image.cpp src/json.cpp src/laser.cpp src/mesh.cpp src/model_formats.cpp src/movie.cpp src/mvr.cpp src/mvr_export.cpp src/pieces.cpp src/programmer.cpp src/psn.cpp src/rig.cpp src/screens.cpp src/show_edits.cpp src/stage.cpp src/text.cpp src/types.cpp
+    src/archive.cpp src/camera_path.cpp src/dmx_recording.cpp src/evaluate.cpp src/fixture_state.cpp src/follow.cpp src/gdtf.cpp src/gear.cpp src/image.cpp src/json.cpp src/laser.cpp src/mesh.cpp src/model_formats.cpp src/movie.cpp src/mvr.cpp src/mvr_export.cpp src/pieces.cpp src/plot_lines.cpp src/programmer.cpp src/psn.cpp src/rig.cpp src/screens.cpp src/show_edits.cpp src/stage.cpp src/text.cpp src/types.cpp
     PROPERTIES COMPILE_OPTIONS "${VIZCORE_WARNINGS}")
 
 if(VIZCORE_BUILD_TOOLS)
@@ -99,6 +102,8 @@ if(VIZCORE_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/main.cpp")
         tests/main.cpp
         tests/test_archive.cpp
         tests/test_camera_path.cpp
+        tests/test_follow.cpp
+        tests/test_plot_lines.cpp
         tests/test_dmx_value.cpp
         tests/test_evaluate.cpp
         tests/test_files.cpp

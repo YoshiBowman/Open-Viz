@@ -61,10 +61,11 @@ struct TypeSwap {
     DimmerCurve dimmer = DimmerCurve::Linear;                  // how its dimmer's level becomes light
     PixelOrder pixels;                                         // how its fixtures order their pixels
     std::vector<GoboSwap> gobos;                               // the show's own glasses in its wheels
+    BeamSetup beams;                                           // its light output, zoom and frost
 
     bool stands_in() const { return !file.empty(); }
     bool corrects() const {
-        return invert_pan || invert_tilt || pan_offset != 0.0 || tilt_offset != 0.0 || dimmer != DimmerCurve::Linear || !pixels.empty() || !gobos.empty();
+        return invert_pan || invert_tilt || pan_offset != 0.0 || tilt_offset != 0.0 || dimmer != DimmerCurve::Linear || !pixels.empty() || !gobos.empty() || !beams.empty();
     }
     VIZCORE_API const std::string* mode_for(std::string_view mode) const;    // null if the mode has no counterpart
     VIZCORE_API const std::string* mode_back(std::string_view mode) const;   // the other way, for an export
@@ -89,6 +90,8 @@ struct TypeSwaps {
     VIZCORE_API void correct(std::string_view gdtf_spec, bool invert_pan, bool invert_tilt, double pan_offset, double tilt_offset);
     // Sets a type's dimmer curve and leaves the rest as it is.
     VIZCORE_API void set_dimmer_curve(std::string_view gdtf_spec, DimmerCurve curve);
+    // Sets a type's light output, zoom and frost and leaves the rest as it is.
+    VIZCORE_API void set_beams(std::string_view gdtf_spec, const BeamSetup& beams);
     // Sets the pixel order of a type's fixtures and leaves the rest as it is.
     VIZCORE_API void set_pixel_order(std::string_view gdtf_spec, PixelOrder order);
     // Puts a glass of the show's own into a type's wheel, or with no file takes it out again.
@@ -154,6 +157,7 @@ struct RigFixture {
     double pan_offset = 0.0;
     double tilt_offset = 0.0;
     DimmerCurve dimmer = DimmerCurve::Linear;    // its type's dimmer curve in this show
+    BeamSetup beams;              // its type's light output, zoom and frost in this show
     PixelOrder pixels;            // how it orders its pixels: its own setting, else its type's in this show
     std::vector<GoboSwap> gobos;  // the show's own glasses in its type's wheels
     bool own_pixels = false;      // the setting is its own (an edit), not its type's

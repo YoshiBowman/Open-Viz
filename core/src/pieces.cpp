@@ -6,6 +6,7 @@
 #include <fstream>
 #include <iterator>
 
+#include "gear.h"
 #include "json.h"
 #include "text.h"
 #include "vizcore/files.h"
@@ -460,8 +461,12 @@ std::vector<MirrorTile> mirror_tiles(const SetPiece& piece) {
     return tiles;
 }
 
+double stride_length(double height) { return gear::kStep * 4.0 * std::clamp(height, 0.3, 3.0); }
+
+bool is_piece_pose(std::string_view pose) { return gear::is_pose(pose); }
+
 bool is_piece_kind(std::string_view kind) {
-    return kind == "deck" || kind == "drape" || kind == "truss" || kind == "box" || kind == "person" || kind == "circle" || kind == "corner" || kind == "model" ||
+    return gear::is_kind(kind) || kind == "deck" || kind == "drape" || kind == "truss" || kind == "box" || kind == "person" || kind == "circle" || kind == "corner" || kind == "model" ||
            kind == "triangle" || kind == "pipe" || kind == "boom" || kind == "crowd" || kind == "stairs" || kind == "rail" || kind == "mirror" || kind == "ball";
 }
 
@@ -469,6 +474,7 @@ SetPiece default_piece(std::string_view kind) {
     SetPiece piece;
     piece.kind = std::string(is_piece_kind(kind) ? kind : std::string_view("box"));
     auto shade = [&piece](float grey) { piece.color[0] = piece.color[1] = piece.color[2] = grey; };
+    if (gear::usual(piece.kind, piece)) return piece;
     if (piece.kind == "deck") {    // a riser of two decks, 2.44 m by 2.44 m, 60 cm up
         piece.width = 2.44, piece.depth = 2.44, piece.height = 0.6;
         shade(0.03f);
@@ -523,6 +529,8 @@ SetPiece default_piece(std::string_view kind) {
 Mesh piece_mesh(const SetPiece& piece) {
     Mesh mesh;
     if (piece.kind == "model") return mesh;    // its file is its shape: placed_piece_mesh
+    if (gear::is_kind(piece.kind)) return gear::shape(piece);
+    if (piece.kind == "person" && piece.skin > 0) return gear::dressed_person(piece);
     const double width = held(piece.width, 0.001, 100.0, 1.0);
     const double depth = held(piece.depth, 0.001, 100.0, 1.0);
     const double height = held(piece.height, 0.001, 100.0, 1.0);
@@ -580,6 +588,11 @@ void piece_bounds(const SetPiece& piece, double low[3], double high[3]) {
         low[k] = mesh.min[k];
         high[k] = mesh.max[k];
     }
+}
+
+bool usable_walk(const WalkPath& walk) {
+    if (walk.points.empty() || walk.points.size() > 50 || !(walk.speed >= 50.0 && walk.speed <= 10000.0) || !(walk.rest >= 0.0 && walk.rest <= 3600.0)) return false;
+    return std::all_of(walk.points.begin(), walk.points.end(), [](const auto& point) { return std::fabs(point[0]) <= 500000.0 && std::fabs(point[1]) <= 500000.0; });
 }
 
 std::vector<PlacedPiece> parse_pieces(std::string_view text) {
@@ -643,6 +656,15 @@ std::vector<PlacedPiece> parse_pieces(std::string_view text) {
         if (const json::Value* finish = entry.get("finish")) {
             if (finish->type == json::Value::Type::String) placed.piece.finish = finish->string;
         }
+        if (placed.piece.kind == "person") {
+            placed.piece.skin = static_cast<int>(number("skin", 0.0, 0.0, 6.0));
+            if (const json::Value* pose = entry.get("pose")) {
+                if (pose->type == json::Value::Type::String && is_piece_pose(pose->string)) placed.piece.pose = pose->string;    // one not known: standing
+            }
+            if (const json::Value* trousers = entry.get("lower"); trousers && trousers->size() == 3) {
+                for (size_t k = 0; k < 3; ++k) placed.piece.lower[k] = static_cast<float>(std::min(std::max(trousers->array[k].num(0.0), 0.0), 1.0));
+            }
+        }
         if (placed.piece.kind == "mirror") placed.piece.tilt = number("tilt", placed.piece.tilt, -90.0, 90.0);
         if (placed.piece.kind == "ball") placed.piece.spin = number("spin", placed.piece.spin, -60.0, 60.0);
         const double x = number("x", 0.0, -500000.0, 500000.0);
@@ -663,6 +685,18 @@ std::vector<PlacedPiece> parse_pieces(std::string_view text) {
         placed.tracker = static_cast<int>(number("tracker", 0.0, 0.0, 65535.0));
         if (const json::Value* follow = entry.get("follow_height")) placed.follow_height = follow->type == json::Value::Type::Bool && follow->boolean;
         if (!usable) continue;
+        if (const json::Value* walk = entry.get("walk")) {
+            const json::Value* points = walk->get("points");
+            WalkPath way;
+            for (size_t k = 0; points && k < points->array.size(); ++k) {
+                const json::Value& point = points->array[k];
+                way.points.push_back({point.size() == 2 ? point.array[0].num(1e12) : 1e12, point.size() == 2 ? point.array[1].num(1e12) : 1e12});
+            }
+            if (const json::Value* speed = walk->get("speed")) way.speed = speed->num(-1.0);
+            if (const json::Value* rest = walk->get("rest")) way.rest = rest->num(-1.0);
+            if (const json::Value* round = walk->get("round")) way.round = round->type == json::Value::Type::Bool && round->boolean;
+            if (usable_walk(way)) placed.walk = way;    // otherwise it stands where it is put
+        }
         placed.world = piece_place(x, y, z, turn);
         out.push_back(std::move(placed));
     }

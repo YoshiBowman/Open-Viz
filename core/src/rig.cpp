@@ -182,6 +182,22 @@ void TypeSwaps::set_dimmer_curve(std::string_view gdtf_spec, DimmerCurve curve) 
     if (swap.corrects()) swaps.push_back(std::move(swap));
 }
 
+void TypeSwaps::set_beams(std::string_view gdtf_spec, const BeamSetup& beams) {
+    const std::string key = type_key(gdtf_spec);
+    if (key.empty()) return;
+    for (size_t index = 0; index < swaps.size(); ++index) {
+        TypeSwap& have = swaps[index];
+        if (type_key(have.type) != key) continue;
+        have.beams = beams;
+        if (!have.stands_in() && !have.corrects()) swaps.erase(swaps.begin() + static_cast<std::ptrdiff_t>(index));
+        return;
+    }
+    TypeSwap swap;
+    swap.type = std::string(gdtf_spec);
+    swap.beams = beams;
+    if (swap.corrects()) swaps.push_back(std::move(swap));
+}
+
 void TypeSwaps::set_pixel_order(std::string_view gdtf_spec, PixelOrder order) {
     const std::string key = type_key(gdtf_spec);
     if (key.empty()) return;
@@ -268,6 +284,14 @@ TypeSwaps parse_type_swaps(std::string_view xml) {
         if (text::parse_double(node.attribute("PanOffset").value(), degrees) && degrees > -360.0 && degrees < 360.0) swap.pan_offset = degrees;
         if (text::parse_double(node.attribute("TiltOffset").value(), degrees) && degrees > -360.0 && degrees < 360.0) swap.tilt_offset = degrees;
         parse_dimmer_curve(text::trim(node.attribute("DimmerCurve").value()), swap.dimmer);    // one not known: as the file has it
+        double number = 0.0;
+        if (text::parse_double(node.attribute("Lumens").value(), number) && number > 0.0 && number <= 10e6) swap.beams.lumens = number;
+        double narrow = 0.0, wide = 0.0;
+        if (text::parse_double(node.attribute("ZoomFrom").value(), narrow) && text::parse_double(node.attribute("ZoomTo").value(), wide) && narrow > 0.0 && narrow <= 170.0 && wide > 0.0 && wide <= 170.0) {
+            swap.beams.zoom_from = narrow;
+            swap.beams.zoom_to = wide;
+        }
+        if (text::parse_double(node.attribute("FrostAngle").value(), number) && number > 0.0 && number <= 120.0) swap.beams.frost_degrees = number;
         swap.pixels.inverted = parse_pixel_list(node.attribute("PixelInvert").value());
         swap.pixels.swapped = parse_pixel_list(node.attribute("PixelSwap").value());
         for (pugi::xml_node node_ : node.children("Gobo")) {
@@ -304,6 +328,9 @@ std::string write_type_swaps(const TypeSwaps& swaps) {
         if (swap.pan_offset != 0.0) out += " PanOffset=\"" + degrees(swap.pan_offset) + "\"";
         if (swap.tilt_offset != 0.0) out += " TiltOffset=\"" + degrees(swap.tilt_offset) + "\"";
         if (swap.dimmer != DimmerCurve::Linear) out += std::string(" DimmerCurve=\"") + dimmer_curve_name(swap.dimmer) + "\"";
+        if (swap.beams.lumens > 0.0) out += " Lumens=\"" + degrees(swap.beams.lumens) + "\"";
+        if (swap.beams.zooms()) out += " ZoomFrom=\"" + degrees(swap.beams.zoom_from) + "\" ZoomTo=\"" + degrees(swap.beams.zoom_to) + "\"";
+        if (swap.beams.frost_degrees > 0.0) out += " FrostAngle=\"" + degrees(swap.beams.frost_degrees) + "\"";
         if (!swap.pixels.inverted.empty()) out += " PixelInvert=\"" + xml_escaped(pixel_list(swap.pixels.inverted)) + "\"";
         if (!swap.pixels.swapped.empty()) out += " PixelSwap=\"" + xml_escaped(pixel_list(swap.pixels.swapped)) + "\"";
         if ((swap.modes.empty() || !swap.stands_in()) && swap.gobos.empty()) {
@@ -577,6 +604,7 @@ std::vector<RigFixture> merge_rig(const MvrScene& scene, const ShowEdits& edits,
             fixture.pan_offset = entry->pan_offset;
             fixture.tilt_offset = entry->tilt_offset;
             fixture.dimmer = entry->dimmer;
+            fixture.beams = entry->beams;
             if (!fixture.own_pixels) fixture.pixels = entry->pixels;
             fixture.gobos = entry->gobos;
         }
@@ -606,6 +634,7 @@ std::vector<RigFixture> merge_rig(const MvrScene& scene, const ShowEdits& edits,
             fixture.pan_offset = correction->pan_offset;
             fixture.tilt_offset = correction->tilt_offset;
             fixture.dimmer = correction->dimmer;
+            fixture.beams = correction->beams;
             fixture.pixels = correction->pixels;
             fixture.gobos = correction->gobos;
         }

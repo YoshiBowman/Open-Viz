@@ -116,8 +116,11 @@ TEMPLATES = [
                                     "zoom_min": 0, "zoom_max": 0, "color_temperature": 3000, "width": 0.6, "depth": 0.2, "height": 0.3, "weight": 6, "power": 1300,
                                     "colors": 0, "gobos": 0, "prism_facets": 0, "layout": "dimmer"}),
     ("bar", "LED Bar with Pixels", {"kind": "bar", "lamp": "LED", "beam_type": "Wash", "lumens": 6000, "beam_angle": 15, "field_angle": 25, "zoom_min": 0,
-                                    "zoom_max": 0, "color_temperature": 6500, "width": 1.0, "depth": 0.1, "height": 0.16, "weight": 9, "power": 250, "pixels": 16,
+                                    "zoom_max": 0, "color_temperature": 6500, "width": 1.0, "depth": 0.1, "height": 0.16, "weight": 9, "power": 250, "pixels": 16, "pixel_rows": 1,
                                     "tilt_range": 180, "colors": 0, "gobos": 0, "prism_facets": 0, "layout": "bar"}),
+    ("panel", "Pixel Panel or Matrix", {"kind": "bar", "lamp": "LED", "beam_type": "Wash", "lumens": 12000, "beam_angle": 30, "field_angle": 50, "zoom_min": 0,
+                                        "zoom_max": 0, "color_temperature": 6500, "width": 0.62, "depth": 0.6, "height": 0.16, "weight": 14, "power": 500, "pixels": 5,
+                                        "pixel_rows": 5, "tilt_range": 180, "colors": 0, "gobos": 0, "prism_facets": 0, "layout": "bar"}),
 ]
 
 DEFAULT_COLORS = [("Red", "#e8182b"), ("Orange", "#ff7a12"), ("Yellow", "#ffd60a"), ("Green", "#21c25e"), ("Cyan", "#16c7e8"),
@@ -171,6 +174,24 @@ def _number(spec, key, low, high, what):
     return value
 
 
+def all_pixels(spec):
+    """How many pixels a bar or a panel has: so many along it, in one row or several."""
+    return spec["pixels"] * (spec.get("pixel_rows") or 1)
+
+
+def pixel_grid(spec, count):
+    """How a mode's pixels lie on the fixture: (across, down). All of them as the fixture has them; fewer as blocks of
+    those, so that a 16 by 8 panel's mode of 32 is 8 by 4; what makes no blocks in as many rows, or in one.
+
+    They count from the corner at -X, -Y, across first: a panel that hangs face down and is tilted toward the
+    audience then begins at its top left, as they see it."""
+    across, down = spec["pixels"], spec.get("pixel_rows") or 1
+    blocks = [(c, count // c) for c in range(1, count + 1) if count % c == 0 and across % c == 0 and down % (count // c) == 0]
+    if blocks:
+        return min(blocks, key=lambda grid: abs(grid[0] * down - grid[1] * across))    # as nearly of the panel's own proportions as can be
+    return (count // down, down) if count % down == 0 else (count, 1)
+
+
 def mode_slots(mode):
     """How many DMX channels a mode takes: a row each, and the pixels as many as they have."""
     each = len(PIXELS[mode["pixel"]][1]) * mode["pixels"] if "pixels" in mode["channels"] else 0
@@ -205,6 +226,9 @@ def check(spec):
     for key, what in (("width", "Width"), ("depth", "Depth"), ("height", "Height")):
         out[key] = _number(spec, key, 0.03, 3, what)
     out["pixels"] = int(_number(dict(spec, pixels=spec.get("pixels") or 16), "pixels", 1, MOST_PIXELS, "Number of pixels"))
+    out["pixel_rows"] = int(_number(dict(spec, pixel_rows=spec.get("pixel_rows") or 1), "pixel_rows", 1, MOST_PIXELS, "Rows of pixels"))    # more than one: a panel
+    if out["kind"] == "bar" and all_pixels(out) > MOST_PIXELS:
+        raise BuildError(f"A bar or panel can have up to {MOST_PIXELS} pixels in all.")
     out["weight"] = _number(spec, "weight", 0, 500, "Weight")
     out["power"] = _number(spec, "power", 0, 10000, "Power")
     colors = spec.get("colors") or []
@@ -247,14 +271,14 @@ def check(spec):
             if fine in channels and coarse not in channels:
                 raise BuildError(f"The mode {name} has {FUNCTIONS[fine][0]} without {FUNCTIONS[coarse][0]}.")
         if "pixels" in channels and out["kind"] != "bar":
-            raise BuildError(f"The mode {name} has pixels, but the fixture is not an LED bar. Set its kind to LED bar.")
+            raise BuildError(f"The mode {name} has pixels, but the fixture is not an LED bar. Set its kind to LED bar or panel.")
         if out["kind"] == "static" and any(key in channels for key in ("pan", "tilt", "speed")):
             raise BuildError(f"The mode {name} has pan or tilt, but the fixture is static. Make it a moving head.")
         if out["kind"] == "bar" and "pan" in channels:
             raise BuildError(f"The mode {name} has pan, but an LED bar only tilts.")
         entry = {"name": name, "channels": list(channels)}
         if "pixels" in channels:
-            entry["pixels"] = int(_number(dict(mode, pixels=mode.get("pixels") or out["pixels"]), "pixels", 1, MOST_PIXELS, f"The mode {name}: number of pixels"))
+            entry["pixels"] = int(_number(dict(mode, pixels=mode.get("pixels") or all_pixels(out)), "pixels", 1, MOST_PIXELS, f"The mode {name}: number of pixels"))
             entry["pixel"] = mode.get("pixel") if mode.get("pixel") in PIXELS else "rgb"
         if mode_slots(entry) > 512:
             raise BuildError(f"The mode {name} takes {mode_slots(entry)} channels, and a DMX universe has 512.")
@@ -405,6 +429,10 @@ def thumbnail_png(spec, size=128):
     moving = spec["kind"] == "moving"
 
     def shade(x, y):    # x, y from -1 to 1, y up; 0 is black, 255 white
+        if spec["kind"] == "bar" and spec.get("pixel_rows", 1) > 1:    # a panel, seen from its face
+            if abs(x) < 0.72 and abs(y) < 0.72:
+                return 215 if max(abs((part + 0.72) / 0.36 % 1 - 0.5) for part in (x, y)) < 0.4 else 45
+            return 45 if max(abs(x), abs(y)) < 0.8 or 0.86 < abs(x) < 0.94 and -0.1 < y < 0.94 or abs(x) < 0.94 and 0.88 < y < 0.94 else 255
         if spec["kind"] == "bar":
             if abs(y) < 0.1 and abs(x) < 0.8:
                 return 215 if abs((x + 0.8) * 5 % 1 - 0.5) < 0.38 else 45
@@ -550,8 +578,8 @@ def _models(spec):
 
 # ---------------------------------------------------------------------------------- GDTF writing
 
-def _matrix(z=0.0, x=0.0):
-    return "{1.000000,0.000000,0.000000,%.6f}{0.000000,1.000000,0.000000,0.000000}{0.000000,0.000000,1.000000,%.6f}{0,0,0,1}" % (x, z)
+def _matrix(z=0.0, x=0.0, y=0.0):
+    return "{1.000000,0.000000,0.000000,%.6f}{0.000000,1.000000,0.000000,%.6f}{0.000000,0.000000,1.000000,%.6f}{0,0,0,1}" % (x, y, z)
 
 
 def _dmx(value, size):
@@ -770,15 +798,17 @@ def build_description(spec):
         ET.SubElement(models, "Model", {"Name": "Base", "File": "Base", "Length": f"{spec['width']:.6f}", "Width": f"{spec['depth'] * 0.4:.6f}",
                                          "Height": f"{layout['pivot'] + 0.02:.6f}", "PrimitiveType": "Undefined"})
         ET.SubElement(models, "Model", {"Name": "Head", "File": "Head", "Length": f"{hw:.6f}", "Width": f"{hd:.6f}", "Height": f"{hh:.6f}", "PrimitiveType": "Undefined"})
-        for count in sorted({mode.get("pixels", spec["pixels"]) for mode in spec["modes"]}):
-            pitch = hw * 0.98 / count
-            ET.SubElement(models, "Model", {"Name": f"Pixel of {count}", "Length": f"{pitch * 0.88:.6f}", "Width": f"{layout['pixel']:.6f}", "Height": "0.004000", "PrimitiveType": "Cube"})
+        for count in sorted({mode.get("pixels", all_pixels(spec)) for mode in spec["modes"]}):
+            across, down = pixel_grid(spec, count)
+            pitch, step = hw * 0.98 / across, hd * 0.96 / down
+            wide = step * 0.88 if spec["pixel_rows"] > 1 else layout["pixel"]
+            ET.SubElement(models, "Model", {"Name": f"Pixel of {count}", "Length": f"{pitch * 0.88:.6f}", "Width": f"{wide:.6f}", "Height": "0.004000", "PrimitiveType": "Cube"})
             root = ET.SubElement(geometries, "Geometry", {"Name": f"Bar {count}", "Model": "Base", "Position": _matrix()})
             head = ET.SubElement(root, "Axis", {"Name": f"Head {count}", "Model": "Head", "Position": _matrix(-layout["pivot"])})
             for k in range(count):
                 ET.SubElement(head, "Beam", dict(beam_attributes, Name=f"LED {k + 1} ({count})", Model=f"Pixel of {count}", LuminousFlux=f"{spec['lumens'] / count:.6f}",
-                                                 PowerConsumption=f"{spec['power'] / count:.6f}", BeamRadius=f"{min(pitch * 0.44, layout['pixel'] / 2):.6f}",
-                                                 Position=_matrix(-hh / 2 - 0.003, (k - (count - 1) / 2) * pitch)))
+                                                 PowerConsumption=f"{spec['power'] / count:.6f}", BeamRadius=f"{min(pitch * 0.44, wide / 2):.6f}",
+                                                 Position=_matrix(-hh / 2 - 0.003, (k % across - (across - 1) / 2) * pitch, (k // across - (down - 1) / 2) * step)))
             trees[count] = (f"Bar {count}", f"Head {count}")
         root, carriers = "", {}
     elif moving:
@@ -801,7 +831,7 @@ def build_description(spec):
         root, carriers = "Body", {}
     modes = ET.SubElement(fixture, "DMXModes")
     for mode in spec["modes"]:
-        count = mode.get("pixels", spec["pixels"])
+        count = mode.get("pixels", all_pixels(spec))
         root, head = trees.get(count, (root, "Beam"))
         element = ET.SubElement(modes, "DMXMode", {"Name": mode["name"], "Geometry": root, "Description": ""})
         channels = ET.SubElement(element, "DMXChannels")
@@ -948,7 +978,7 @@ def from_template(key, spec=None, keep_modes=False):
     if not (keep_modes and spec and spec.get("modes")):
         out["modes"] = [{"name": "Standard" if found["layout"] != "dimmer" else "1 Channel", "channels": list(LAYOUTS[found["layout"]])}]
         if found["layout"] == "bar":
-            out["modes"][0].update(pixels=found["pixels"], pixel="rgb")
+            out["modes"][0].update(pixels=found["pixels"] * found.get("pixel_rows", 1), pixel="rgb")
     elif found["layout"] == "bar":
         out["modes"] = [_bar_mode(mode) for mode in out["modes"]]
     return out

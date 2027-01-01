@@ -58,6 +58,16 @@ def parse_sacn(data):
     return said["universe"], said["priority"], said["source"], said["slots"], said["terminated"], said["name"]
 
 
+def sacn(universe, sequence, levels, source, name="Openviz", priority=100, ended=False):
+    """An E1.31 data packet with a universe's levels; with `ended`, one that says the stream is over."""
+    slots = bytes(levels)[:512]
+    dmp = struct.pack(">HBBHHH", 0x7000 | (11 + len(slots)), 0x02, 0xA1, 0x0000, 0x0001, len(slots) + 1) + b"\x00" + slots
+    framing = struct.pack(">HI", 0x7000 | (77 + len(dmp)), 0x00000002) + name.encode("utf-8")[:63].decode("utf-8", "ignore").encode("utf-8").ljust(64, b"\0")
+    framing += struct.pack(">BHBBH", priority, 0, sequence & 0xFF, 0x40 if ended else 0x00, universe)
+    root = struct.pack(">HI", 0x7000 | (22 + len(framing) + len(dmp)), 0x00000004) + bytes(source)[:16].ljust(16, b"\0")
+    return struct.pack(">HH", 0x0010, 0x0000) + ACN_ID + root + framing + dmp
+
+
 def sacn_sync(source, sync, sequence=0):
     """An E1.31 synchronisation packet: the levels sent with this synchronisation address are to be used now."""
     framing = struct.pack(">HIBHH", 0x7000 | 11, 0x00000001, sequence & 0xFF, sync, 0)

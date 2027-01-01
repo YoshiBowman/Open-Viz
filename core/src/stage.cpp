@@ -256,7 +256,7 @@ FixtureLook fixture_look(const FixtureModel& model, const std::vector<int>& movi
     std::vector<ChannelValue> values;
     model.evaluator().evaluate(frame.data(), frame.size(), values);
     FixtureState state;
-    model.resolve(values, state, options.curve);
+    model.resolve(values, state, options.curve, options.beams);
 
     // Every part's place, as rest_beams has it, with the show's corrections on pan and tilt as the visualizer applies them.
     const std::vector<GeometryInstance>& tree = model.geometry();
@@ -293,10 +293,10 @@ FixtureLook fixture_look(const FixtureModel& model, const std::vector<int>& movi
         weight += 1.0;
         for (size_t k = 0; k < 3; ++k) out.glow[k] += color[k] * beam.intensity;
         if (!(beam.intensity > 0.001) || properties.beam_type == BeamType::None) continue;
-        const double frost = 20.0 * beam.frost;    // as the visualizer spreads it (kFrostDegrees)
+        const double frost = beam.frost_degrees * beam.frost;
         const double field = std::min(170.0, std::hypot(std::max(1.0, beam.field_angle * beam.iris), frost)), inner = std::min(field, std::hypot(beam.beam_angle * beam.iris, frost));
         const double solid = 2.0 * kPi * (1.0 - std::cos(field * kPi / 360.0));
-        const double candela = properties.luminous_flux * beam.intensity * beam.iris * beam.iris / solid;
+        const double candela = model.lumens(beam.geometry, options.beams) * beam.intensity * beam.iris * beam.iris / solid;
         if (!(candela > 0.0) || !std::isfinite(candela)) continue;
         double from[3], way[3];
         for (size_t k = 0; k < 3; ++k) {
